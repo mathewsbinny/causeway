@@ -1,0 +1,227 @@
+# 3. Technique specification
+
+Round CW0, 2026-12-03. The coordinator's proposed design is checked here component by component; each section
+says **kept**, **refined** or **overturned**, and why. Parameters marked [O] come from the game's data, [M] from
+CW0's measurements (doc 04), [E] are estimates to be measured in later rounds.
+
+## 3.0 What we take from where
+
+| Source | Licence | What we take |
+|---|---|---|
+| Recast / Detour / DetourTileCache (Mononen) | zlib | The ideas: span heightfield, walkable filters, compact heightfield, distance field, watershed / monotone / layer regions, contour tracing and simplification, polygon mesh with tiles, detail mesh, BV tree per tile, tile cache layers. **We write our own code**, not a port: the per-span part tags (3.4), integer-only deterministic outputs, Z-up, `forbid(unsafe)`, i686 fit and the chunked format all cut across Recast's data layout, and a line-by-line port would be as much work with none of those. zlib permits reuse; we credit Recast in NOTICE for the ideas. |
+| HPA* (Botea, Mueller, Schaeffer 2004) | paper | The abstract graph over tile borders for long routes and cheap replanning. |
+| Hybrid A* (Dolgov, Thrun et al. 2008/2010), Reeds-Shepp (1990), Dubins (1957), Dubins airplane (Chitsaz, LaValle 2007) | papers | Heading-aware vehicle search, analytic expansions, 3-D curves for fixed wing. |
+| The user's BF1943 NavKit (`bf1943-tool-suite`: `rsnvhybrid.py` / rsnav's `rsn_hybrid_plan`, `groundnav1943`, `seanav1943`, `airnav1943`, transfers / OFFM) | the user's own code | Direct reuse of designs and parameters: lattice hybrid A* with 16 headings and integer costs, per-class tables (car 4.5 m radius / boat 8 m / tracked pivot), corridor-constrained search, landing zones, launch lanes, take-off / landing lanes, parachute drops, BOARD / ALIGHT transfers. Ported to Rust in causeway. |
+| SVO navigation (Brewer, "3D Flight Navigation Using Sparse Voxel Octrees", GDC 2015 / Game AI Pro 3) | talk / book | Considered for air; deferred (3.7). |
+| ORCA / RVO2 (van den Berg, Guy, Lin, Manocha 2011) | paper (RVO2 is Apache-2.0) | Local avoidance; our own implementation. |
+| Pure pursuit (Coulter 1992), Stanley (Hoffmann et al. 2007) | papers | Path tracking for wheeled / tracked / boats. |
+| NavKit / k-navbuild (the suite) | the user's | What to keep: the BFBC2 readers, the exclusion rules, ladders, island pruning, botmeasure. What not to repeat: section 3.12. |
+
+## 3.1 Agent classes and layers (kept, refined)
+
+One navmesh **layer per agent class**, not per vehicle. Classes for BFBC2 (radius r, height h, step s, max slope,
+water limit):
+
+| Class | Members | r (m) | h (m) | step (m) | slope | water | Notes |
+|---|---|---|---|---|---|---|---|
+| `infantry` | soldiers | 0.4 [E] | 1.8 standing, 1.2 crouch, 0.6 prone [E] | 0.5 [E] | 45 deg [E] | wade 1.2 m [O: XVAL-PLACE-2's 1.2 m] | crouch / prone areas tagged, not separate layers |
+| `light_vehicle` | quad, Vodnik, HMMWV, Cobra, UAZ | 1.5 [E] | 2.4 | 0.35 | 25-30 deg [E from BF1943 wheel grip 25] | ford 0.8 m [E] | |
+| `heavy_vehicle` | tanks, APCs, BMD | 2.5 [O: DICE's Kynapse vehicle radius 2.5 m, KYNAPSE_SPEC 4.3] | 3.2 | 0.6 | 35 deg [E; BF1943 tanks 25/52 grip] | ford 1.2 m [E] | runs over fences / bushes / small props (BF1943 groundnav's "pushes through or flattens" set) |
+| `boat` | RHIB patrol boat (and WW2 LCVP) | 2.2 [E] | - | - | - | draft 0.6 m [E] | water layer (3.6) |
+| `heli` | AH-64, Mi-28, UH-60, Mi-24, UH-1 | 8 [E rotor] | - | - | - | - | air layer (3.7) |
+| `fixed_wing` | WW2 Corsair / Zero, B-25 (side goals) | 6 / 10 [O: BF1943 wingspan 11.9 m] | - | - | - | - | air layer + Dubins (3.7) |
+
+Infantry and vehicle layers share one voxelisation pass when their cell sizes are multiples (the vehicle layer
+reads the infantry heightfield at 2x or 3x cells with its own filters and erosion), so the expensive rasterisation
+runs once per level (doc 04 measures it).
+
+## 3.2 Ground voxel pipeline (kept: Recast's stages, our implementation)
+
+Per tile, per class:
+1. **Rasterise** solids and the terrain grid into a span heightfield (cell `cs`, height `ch`), tile border of
+   `ceil(r / cs) + 3` cells so erosion is seamless. Each span carries an area id and a **part tag** (3.4).
+2. **Filter**: low-hanging obstacles (step), ledges (drop > step on any side), low clearance (< class height; a
+   crouch / prone area id instead of removal when the clearance fits those heights).
+3. **Compact** heightfield, neighbour connections (step-limited), **erode** by `r`, mark areas (water depth
+   classes, forbid volumes, material costs, crouch / prone, stairs).
+4. **Regions**: watershed on the distance field (best polygons for open terrain), with **layer partitioning** for
+   tiles with many stacked floors (BFBC2's multi-storey houses, harbour cranes) where watershed spills.
+5. **Contours** (max edge error 1.3 cs, max edge length 12 m), **polygons** (up to 6 vertices, quantised to cells),
+   **detail mesh** (sample distance 6 cs, max error 1 ch) for accurate heights on terrain.
+6. **Tile assembly**: BV tree, portals to neighbours, off-mesh links (ladders, jumps, drops), area costs.
+
+Parameters (to be confirmed by CW2 against botmeasure; doc 04 has the timings):
+
+| | infantry | light / heavy vehicle (shared) |
+|---|---|---|
+| cell `cs` | **0.2 m** everywhere | 0.6 m (r 1.5 / 2.5 m erode 3 / 5 cells) |
+| cell height `ch` | 0.1 m | 0.2 m |
+| tile | 128 x 128 cells = 25.6 m | 128 x 128 = 76.8 m |
+| min region | 8 m^2 (removes 1 m^2 specks; connected to a link kept) | 20 m^2 |
+
+The 0.2 m choice: Recast's rule of thumb `cs = r / 2 .. r / 3` gives 0.13-0.2 m for r = 0.4 m (DICE's infantry
+radius: NavKit's fit puts DICE's nodes 0.35-0.45 m from collision, KYG); DICE's own detailed sectors use 0.2 m
+(KYG-DET-1). With r = 0.4 m, erosion takes 2 cells (0.4 m) each side, so a 1.0 m opening keeps one cell; at 0.25 m
+it would take 2 cells (0.5 m) each side and close it. doc 04 measured 0.2 m everywhere at 1-2.3 s per level for the
+first stages (4 threads), so a coarser infantry grid buys nothing worth the lost openings.
+
+## 3.3 Long routes: HPA* over tiles (added)
+
+A two-level graph per class: abstract nodes on each tile's border portals (merged per portal span), intra-tile edges
+with exact costs from a local A* inside the tile. Queries search the abstract graph between the start and goal
+tiles, then refine leg by leg (only the tiles on the route are searched at polygon level). A rebuilt tile
+recomputes only its own intra-tile edges, so a destroyed wall costs one tile's rebuild plus a few dozen local
+searches, not a global re-bake. Polygon-level search is A* with a deterministic tie-break (f, then g, then poly
+id), costs in integer millimetres, and the funnel for string pulling. D* Lite was considered for replanning and
+rejected: per-agent search state for up to 64 agents and frequent goal changes costs more than an HPA* re-query,
+which is sub-millisecond on the abstract graph.
+
+## 3.4 Destruction (overturned in part: per-part tags, not per-state tile variants)
+
+**What the data says (doc 04, spec DSTR-*):** BFBC2 destruction is per *part*: 599 destructible blueprints, 1-107
+parts each, almost every part has two states (intact, then gone: 2,720 of 3,135 parts; 64 have three), and objects
+collapse into a `ruin` / `ruin_downed` part when 75 % of their parts are gone. Most static model-group members are
+destructible (80 %). A level holds hundreds to thousands of destructible instances (doc 04).
+
+**Why per-state tile variants fail:** a tile with k independent parts has 2^k states; a single house with 20 wall
+parts already gives 10^6 variants. Pre-baking "intact" and "fully destroyed" per tile is cheap but wrong for every
+partial state - exactly the states that matter (one blown wall, an opened shortcut).
+
+**The design instead: part-tagged tile cache + exact local rebuild.**
+- During the bake every solid span records the destructible part that produced it (a 16-bit part index into the
+  `PART` table, 0 = static; a span merged from several parts keeps a small overflow list). The tile cache stores the
+  rasterised, *pre-filter* spans per tile, compressed (our own LZ-style codec), with these tags.
+- Also baked into the tile cache: the spans of each part's **later states** (a damaged state's mesh, the
+  `ruin_downed` collision), tagged with (part, state) and initially inactive.
+- `PartState { object, part, state }` deactivates the part's previous-state spans and activates the new state's, in
+  the tiles the part's bounds touch (usually 1-2), and queues those tiles. Rebuild = filters, compact, erode,
+  regions, contours, polys from the cached spans: no triangle rasterisation at run time.
+- Collapse (`ObjectCollapsed`) applies every remaining part at once plus the ruin state.
+- **Breach links (added):** at bake time, for each destructible part that separates two walkable regions (its spans
+  block a gap at least 1 m wide between them), the baker adds an inactive `Breach { part }` link with a cost
+  (time to destroy with the class's means + exposure). The planner may route through a breach when the agent can
+  destroy it (engineer, tank, explosive) - this is how bots "open" routes deliberately, nemesis phase 11.2's
+  breaching made geometric. When the part is destroyed the rebuild makes the link real ground and drops it.
+- **Craters:** BFBC2's terrain has a destruction layer (DSTR-TERR-1..3, crater width 1-13 m, depth 0.1-2 m per
+  material pair); *whether craters deform the collision height field is not known* (DSTR open questions). If they
+  do, `Crater` patches the cached terrain spans in a disc and rebuilds; if not, craters only change cover. RE first.
+- **Bangers and wrecks** (loose physics objects, vehicle wrecks) are `DynamicBlocker`s: carved into the tile as
+  obstacle cylinders / boxes in the compact stage (DetourTileCache's obstacle idea), never rasterised.
+
+Expected rebuild cost per tile: doc 04's per-tile pass time without the rasterisation, run on the host's worker
+under a per-tick budget, at most a few tiles per explosion.
+
+## 3.5 Doors, gates and lifts (kept, but BFBC2 has almost none)
+
+A door is an off-mesh `Door { id }` link plus a swept volume carved like a dynamic blocker when closed. BFBC2's
+levels have essentially no openable doors (doc 04 counts door-named objects: doorways are holes, door leaves are
+destructible parts), so this is generic machinery for other engines and WW2 maps, not a BFBC2 priority.
+
+## 3.6 Ground vehicles and boats (kept, refined)
+
+- **Long range:** the class layer's navmesh + HPA* gives a corridor (a polygon chain).
+- **Short range:** a **lattice hybrid A*** inside the corridor, a Rust port of the user's `rsnvhybrid` /
+  `rsn_hybrid_plan` (state = cell, one of 16 headings, last direction; primitives = straight and arcs of the class's
+  turn radius, reverse at a cost factor, direction switch cost; integer costs in 1/16 m; swept-cell collision test
+  with the body's reach). Added: a **Reeds-Shepp analytic expansion** every N expansions toward the goal pose
+  (Dolgov's speed-up; Dubins for classes that may not reverse), and a **planning horizon** of 60-100 m along the
+  corridor, re-planned as the vehicle advances (receding horizon), so a long route never runs a big hybrid search.
+- Parameters per class (from BF1943's table, BFBC2 values [E] until measured in game): car turn radius 4.5 m,
+  pitch 0.5 m, 16 headings, reverse x2, switch 3 m; tracked: pivot turns allowed (radius 0) at a cost, reverse
+  x1.5; boat: radius 8 m, pitch 2 m, reverse x3.
+- **Boats:** the water layer is a 2-D navmesh built from the WaterMesh surface where `water height - bottom >=
+  draft` (bottom = terrain height field or collision under the surface), eroded by the boat's radius, cut by any
+  collision crossing the waterline band (BF1943 seanav's rule: `sea - draft - 0.3 .. sea + 2 m`). Multi-level water
+  (BFBC2 levels have one sea level plus small ponds / rivers: doc 04) is separate water bodies.
+- **Speed profiles:** each corridor point gets a speed limit from curvature (v^2 / R <= lateral grip) and slope.
+
+## 3.7 Air (refined: 2.5-D flight field first, SVO only if needed)
+
+**Overturned: a sparse voxel octree is not the first tool for BFBC2.** SVO pays when obstacles float in free space
+in every direction (space stations, caves, forests of overhangs). On BFBC2's levels every obstacle is attached to
+the ground: terrain, buildings, cranes, towers, trees, with a few overhangs (bridges, hangars, harbour cranes) that
+aircraft must not fly *under* anyway. doc 04 measures that stacked open space (columns with more than one span) is
+a small fraction of the level. So:
+- **Flight floor field** (2.5-D): on a 4 m grid over the level plus a margin (600 m for jets, 300 m for helicopters,
+  as BF1943 airnav), the highest solid top per cell (terrain or collision, from the same voxelisation at coarse
+  resolution) grown by the class's clearance radius (25 m jets, 10 m helicopters [E]). A ceiling field (the level's
+  vertical limit, the "too high" boundary) bounds it.
+- **Helicopters:** A* over (cell, altitude band) with bands every 10 m above the floor, costs that prefer low
+  terrain-following altitude when threatened and higher when transiting (a tactical knob), path smoothed into a
+  3-D spline; the existing `drive_rotary_wing` follows it. Landing spots = helipads + flat open infantry-mesh areas
+  of >= 15 m radius (precomputed), each a `Land` transition.
+- **Fixed wing / bombers:** a coarse route graph on the cruise surface (floor + cruise AGL, climb-limited, BF1943
+  airnav's envelope rule: <= 0.12 m/m), then **Dubins-airplane** curves between waypoints (min turn radius from
+  speed and max bank, climb-rate limit) checked against the floor field; attack and bombing runs are generated as
+  Dubins paths ending on a run-in heading. Take-off / landing lanes from spawn poses (BF1943 airnav's lane search)
+  as `TakeOff` / `Land` links.
+- **SVO:** kept behind the same `AirLayer` trait for a map with real free-space obstacles (a carrier's island is
+  still ground-attached: floor field handles it). Decide in CW8 with a measurement, not now.
+
+## 3.8 The multimodal graph and planner (kept, refined)
+
+- **Nodes**: the per-class HPA* abstract nodes, plus **transition nodes**: `Board` (a vehicle seat's entry point;
+  *dynamic*: its position is the vehicle's live pose x the seat's local entry offset), `Dismount` (anywhere a
+  vehicle can stop with a seat exit point landing on the infantry layer; realised as "stop points" sampled along
+  vehicle corridors near the goal), `Beach` (water cells within the bow distance of beachable infantry ground: BF1943
+  seanav's landing zones), `Dock`, `TakeOff` / `Land` (lanes, helipads, carrier decks), `Parachute` (any air node
+  above infantry ground, with a drift cone), `Ladder`, `JumpUp` / `Drop`, `Breach`, `Door`.
+- **Search state**: (node, mode, vehicle id or none). Mode changes only on transition edges; each transition has a
+  fixed cost (time to mount, 2 s; to dismount, 1.5 s [E]) and a precondition evaluated at query time: seat free and
+  not reserved by another agent, vehicle class allowed for the agent's team, the agent may drive it.
+- **Time awareness**: edge costs are times (distance / class speed + link times), so "walk 300 m" competes with "run
+  60 m to a jeep, drive 400 m, dismount". Moving vehicles: board nodes use the vehicle's predicted position at the
+  agent's arrival time (constant-velocity prediction, replanned when it diverges). Vehicles driven by other bots can
+  be *passengers' rides*: a bot may plan to board a vehicle whose driver's plan passes near it (reservation of a
+  passenger seat + a meeting point) - a later round, but the graph supports it.
+- **Reservations**: seats are reserved with a deadline (`reserve(vehicle, seat, agent, until)`); a plan through a
+  reserved seat is invalid for other agents; deterministic arbitration (earliest request, then agent id).
+- **Hierarchy**: the multimodal search runs on the abstract level (tile portals + transition nodes), so a
+  cross-map plan touching three domains searches a few thousand nodes; legs are refined lazily (only the current leg
+  is refined to polygons / hybrid poses; later legs at execution time).
+- **Replanning**: plans carry tile version stamps and reservation tokens; invalidation from `NavEvent`s marks only
+  agents whose corridor crossed a changed tile; budgeted re-queries (nemesis's `WorkBudget`).
+- **Seamless transitions** are the leg executor's job (doc 02, 2.4): the infantry leg ends at the seat entry with
+  the vehicle's heading known, the executor emits `SeatCommand::Mount`, waits for `IN_VEHICLE` (timeout -> replan
+  without that vehicle), then starts the vehicle leg with its controller; dismount emits `Dismount` at the stop
+  point and the infantry leg starts from the seat's exit point (snapped to the infantry mesh).
+
+## 3.9 Steering (kept, refined)
+
+- **Infantry:** ORCA (reciprocal velocity obstacles) against nearby agents, with the navmesh boundary edges near the
+  agent as static ORCA lines (Detour's crowd idea), then the desired velocity -> `move_dir` + speed.
+- **Wheeled / tracked:** pure pursuit on the hybrid-A* pose sequence (look-ahead proportional to speed), Stanley at
+  low speed / reversing; a velocity-obstacle check against other vehicles that only *slows / stops*, never swerves
+  off the planned poses (car-like ORCA is unstable). Output: throttle / steer / brake axes through a per-vehicle
+  input model (identified in game: steady-state speed per throttle, turn radius per steer).
+- **Boats:** pure pursuit with drift compensation.
+- **Aircraft:** trajectory tracking (cross-track + altitude PID) feeding nemesis's `drive_rotary_wing` /
+  `drive_fixed_wing` instead of raw goals.
+
+## 3.10 Tactical layer (kept, refined)
+
+From the same voxels: **cover points** along navmesh boundary edges where the solid next to the edge rises to
+half-cover (0.9-1.4 m) or full cover (>= 1.6 m), with the cover normal; tagged with the part that provides them, so
+a destroyed wall removes its cover points in the same rebuild. **Visibility**: per tile a set of observer points
+(cover points + 4 m grid samples, eye heights 1.6 / 1.0 / 0.4 m), visibility between cluster pairs by ray marching
+the solid heightfield, stored as sparse bit sets per tile pair within 300 m (computed offline, invalidated by part
+tags); exact rays at run time through the same structure (`visible()`). **Vantage / exposure** for nemesis's perches
+and flanking derive from those sets.
+
+## 3.11 Determinism and the 32-bit host
+
+Integer quantisation of all baked geometry (cells), fixed iteration orders, no float-dependent sort keys, no
+`HashMap` iteration in outputs, identical results single-threaded and parallel (tiles are independent; outputs
+merged in tile order). Run-time crates build for `i686-pc-windows-msvc` and keep resident data small: tiles loaded
+with u16 vertices, the tile cache kept compressed and decompressed per rebuild.
+
+## 3.12 What the legacy NavKit / k-navbuild teach (and what not to repeat)
+
+Keep: the BFBC2 readers and exclusion rules (`ExcludeFromPathfinding`, `ForbidPathfinding`, stairs, ladders,
+body letters), island pruning from spawns and objectives, the botmeasure gate, BF1943's vehicle / sea / air
+designs and transfers. Do not repeat: (1) reproducing a 2008 middleware's byte layout as the goal (DICE parity of
+`.hpd` cost months and bought a format nothing but Kynapse reads; the user ruled MP bots are Nemesis); (2) a
+0.8 m sample grid with a 0.2 m pass bolted on for detailed sectors - one voxel pipeline at the right resolution
+instead; (3) Python-shaped Rust (the bc2-navbuild port keeps Python's float semantics and function shapes, 36k
+lines); (4) sampling collision in game (`navsample`); (5) static-only data with destruction left to the runtime's
+local obstacle layer.

@@ -1,0 +1,23 @@
+# causeway
+
+A navigation-data builder and multimodal navigation runtime, written in Rust: tiled voxel navmeshes per agent
+class, destruction-aware rebuilds, vehicle, boat and aircraft planning, and one graph that joins them through
+transitions (boarding, dismounting, beaching, take-off, landing, parachuting, ladders, breaches).
+
+It is engine-agnostic. Its first user is Project OPFOR's offline Battlefield: Bad Company 2 host, where it replaces the
+legacy NavKit / k-navbuild path data for the Nemesis bots.
+
+**Status:** design (round CW0, 2026-12-03). No code yet.
+
+| Document | What |
+|---|---|
+| [docs/01-nemesis-analysis.md](docs/01-nemesis-analysis.md) | What the nemesis framework's navigation does and needs |
+| [docs/02-integration.md](docs/02-integration.md) | The boundary between causeway and nemesis, the data formats, the run-time update API, the BFBC2 adapter |
+| [docs/03-techniques.md](docs/03-techniques.md) | The techniques, component by component, with parameters |
+| [docs/04-bfbc2-feasibility.md](docs/04-bfbc2-feasibility.md) | Measurements on real BFBC2 levels and build-time estimates |
+| [docs/05-plan.md](docs/05-plan.md) | Phased rounds with hours, retirement of NavKit, risks, open questions |
+
+Licence: not chosen yet (an open question in docs/05-plan.md).
+
+Credits: the voxel pipeline follows the ideas of Recast / Detour by Mikko Mononen (zlib licence); causeway's code is
+its own.
