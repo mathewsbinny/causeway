@@ -17,7 +17,8 @@ legacy NavKit / k-navbuild path data for the Nemesis bots.
 | [docs/04-bfbc2-feasibility.md](docs/04-bfbc2-feasibility.md) | Measurements on real BFBC2 levels and build-time estimates |
 | [docs/05-plan.md](docs/05-plan.md) | Phased rounds with hours, retirement of NavKit, risks, open questions |
 
-Licence: not chosen yet (an open question in docs/05-plan.md).
+Licence: MIT OR Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)); decided
+2026-12-03 (docs/05-plan.md, 5.6).
 
 Credits: the voxel pipeline follows the ideas of Recast / Detour by Mikko Mononen (zlib licence); causeway's code is
 its own.

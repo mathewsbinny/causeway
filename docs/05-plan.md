@@ -57,9 +57,9 @@ least building the fallback grid at the level's ground height, would give the cu
   AI spawners) is no longer the MP bot path either.
 - **Keep until CW14 passes:** NavKit builds and botmeasure as the baseline causeway must beat; NavKit's readers and
   exclusion rules move into `bc2-causeway` (CW4) as shared code.
-- **CW15:** remove the MP path's use (bfo's HPD and traversal-v3 loaders, stock-MP Kynapse layers for MP). Whether
-  `bc2-navbuild`'s builder and `k-navbuild` are deleted or frozen depends on whether DICE's campaign / Onslaught AI
-  still needs regenerated `.hpd` (open question 4). Deletion follows the retired-tools policy (RETIRED.md record).
+- **CW15:** remove the MP path's use (bfo's HPD and traversal-v3 loaders, stock-MP Kynapse layers for MP).
+  `bc2-navbuild`'s builder and `k-navbuild` are **frozen**, not deleted: kept as-is for DICE's campaign and Onslaught
+  AI (`.hpd`), with no further parity work (decision of 2026-12-03, 5.6).
 
 ## 5.4 Risks
 
@@ -67,7 +67,7 @@ least building the fallback grid at the level's ground height, would give the cu
 |---|---|---|
 | Destruction events are not observable cheaply in the host (CW-RE1 fails) | Rebuilds never fire; bots walk into rubble or miss openings | Fallback: poll part health of nearby objects every few seconds (the world snapshot), or detect by collision raycasts at part bounds; breach links still let bots open walls on purpose |
 | Craters deform collision and are frequent | Many small rebuilds | Crater rebuild touches 1 tile; budget per tick; ignore craters shallower than step height |
-| Infantry cell size too coarse for doorways / stairs | Missing connections in houses | 0.2 m detailed tiles chosen automatically (stacked floors, narrow openings), measured by botmeasure |
+| Infantry cell size too coarse for doorways / stairs | Missing connections in houses | 0.2 m cells everywhere (doc 04), checked by botmeasure; off-mesh stair links where risers exceed the step |
 | Vehicle input response unknown (BFBC2 throttle / steer mapping) | Vehicles oscillate or crash | Per-vehicle input model identified in game (CW13), conservative pure-pursuit gains; BF1943 data as the start |
 | Bake time or memory on the 15 GB PC | Slow iteration | Tiles stream (one tile's spans in memory per worker); doc 04's measured rates |
 | 32-bit host memory | Large levels do not fit | u16 tiles, compressed tile cache, load only the classes a mode uses |
@@ -90,3 +90,19 @@ least building the fallback grid at the level's ground height, would give the cu
 6. **Zero dependencies:** causeway's run-time crates follow nemesis's zero-dependency rule; may the offline build
    crate use `rayon` (behind a feature, identical bytes single-threaded)?
 7. **The quick early fix:** let a bfo round hand the already-decoded HPD graph to Nemesis now (doc 01, 1.6)?
+
+All seven are answered in 5.6.
+
+## 5.6 Decisions (the user, 2026-12-03)
+
+| # | Question | Decision |
+|---|---|---|
+| 1 | Licence | **MIT OR Apache-2.0** (`LICENSE-MIT`, `LICENSE-APACHE`, the workspace `license` field). |
+| 2 | Repository layout | As proposed: causeway is its own repository; the `causeway-nemesis` bridge crate joins it to nemesis; the BFBC2 adapter is `bc2-causeway` in the suite; battlefield-opfor's host feeds the run-time events. |
+| 3 | Crate names | As proposed: `causeway-format`, `causeway-build`, `causeway-runtime`, `causeway-steer`, `causeway-nemesis`. |
+| 4 | NavKit's future | NavKit / k-navbuild are **frozen** for DICE's campaign and Onslaught AI (`.hpd`): kept as-is, no further parity work. The DICE-parity rounds are dropped in the suite's registry (A3 dropped; A2-rest and NKG-rest were already dropped; NKM0-NKMn was already done and gets no follow-up). CW15 removes only the MP bot path's use of them. |
+| 5 | nemesis changes | Approved: CW12 may add the `NavWorld` trait to nemesis-nav, put `TacticalAgentManager` on it, and add a recorded nav-event variant to nemesis-proto. |
+| 6 | Dependencies | Approved: `rayon` in the offline build crate (behind a feature, identical bytes single-threaded); the run-time crates stay dependency-free. |
+| 7 | Early fix | Approved: the bfo bot-pathing fix (use the decoded HPD graph or a ground-height grid) runs as its own small round, outside causeway's plan. |
+
+Recorded in the suite's `tasks/registry.toml` (`decisions` of CW0, CW1, CW12, CW15, A3, A2-rest, NKG-rest, NKM0-NKMn).
