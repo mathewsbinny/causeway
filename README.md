@@ -11,14 +11,16 @@ legacy NavKit / k-navbuild path data for the Nemesis bots.
 rasterisation, a synthetic corpus and the golden ratchet), the ground navmesh pipeline (CW2), and the run-time
 queries with HPA* (CW3: nearest polygon, A* with off-mesh links, the funnel, raycasts, cost overlays, version stamps,
 the `HPA0` abstract graph and a time-sliced planner) and the dynamic layer (CW5: a part-tagged tile cache of the
-tiles that can change, part-state / collapse / blocker events, budgeted rebuilds equal to a fresh bake). Vehicles /
-boats / air are next.
+tiles that can change, part-state / collapse / blocker events, budgeted rebuilds equal to a fresh bake) and the
+tactical layer (CW11: cover points, observer clusters with part-aware visibility and exposure, role-scored perches,
+spawn -> objective lanes and chokes in the `TACT` chunk; exact run-time lines of sight; a danger cost overlay).
+Vehicles / boats / air are next.
 
 | Crate | What | Dependencies |
 |---|---|---|
 | `causeway-format` | the on-disk containers, zero-copy views, the `CWLZ1` codec, JSON / OBJ debug export | none |
-| `causeway-build` | the baker (`cwtool`), the synthetic corpus, vehicle and steering scenes, the goldens, `cwvbench`, `cwsbench` | `causeway-runtime` (for `HPA0`), `rayon` behind `parallel` |
-| `causeway-runtime` | load a `.cwnav` in place, tile revisions, hot-swap; nearest, A*, funnel, raycast, cost overlays, HPA*, time-sliced planner; ground vehicle planning (CW6: lattice hybrid A*, shots, receding horizon, speed profiles) | none |
+| `causeway-build` | the baker (`cwtool`, `cwtool tbench`), the tactical bake, the synthetic corpus and tactical scene, vehicle and steering scenes, the goldens, `cwvbench`, `cwsbench` | `causeway-runtime` (for `HPA0`), `rayon` behind `parallel` |
+| `causeway-runtime` | load a `.cwnav` in place, tile revisions, hot-swap; nearest, A*, funnel, raycast, cost overlays, HPA*, time-sliced planner; ground vehicle planning (CW6: lattice hybrid A*, shots, receding horizon, speed profiles); the tactical layer's queries (CW11: `tact`) | none |
 | `causeway-steer` | steering: infantry follower, ORCA crowd with navmesh walls, ground and aircraft trackers, `SteerOutput` (CW10) | `causeway-format`, `causeway-runtime` |
 | `causeway-nemesis` | the bridge to nemesis (CW12; stubs) | the two above |
 
@@ -31,7 +33,7 @@ Checks: `powershell -File scripts\ci.ps1` (fmt, clippy `-D warnings`, tests on x
 | [docs/03-techniques.md](docs/03-techniques.md) | The techniques, component by component, with parameters |
 | [docs/04-bfbc2-feasibility.md](docs/04-bfbc2-feasibility.md) | Measurements on real BFBC2 levels and build-time estimates |
 | [docs/05-plan.md](docs/05-plan.md) | Phased rounds with hours, retirement of NavKit, risks, open questions |
-| [docs/06-format.md](docs/06-format.md) | The on-disk formats as built (rounds CW1-CW3) |
+| [docs/06-format.md](docs/06-format.md) | The on-disk formats as built (rounds CW1-CW11) |
 
 Licence: MIT OR Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)); decided
 2026-12-03 (docs/05-plan.md, 5.6).

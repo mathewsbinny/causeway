@@ -196,7 +196,8 @@ impl PolySearch {
                 return;
             }
             let Some((p, _, _)) = poly_rec(w, m, gid) else { continue };
-            let Some(f_from) = cost.poly(p.area, p.flags, p.part) else { continue };
+            let pref = crate::PolyRef { class: self.class as u16, id: gid };
+            let Some(f_from) = cost.poly_at(pref, p.area, p.flags, p.part) else { continue };
             let pos = pool.pos[k];
             let (si, conns) = m.conns_of(gid);
             let c0 = m.slots[si as usize].conn_first[(gid - m.slots[si as usize].poly_base) as usize];
@@ -221,7 +222,8 @@ impl PolySearch {
                     (c.target, c.target)
                 };
                 let Some((q, _, _)) = poly_rec(w, m, c.to) else { continue };
-                let Some(f_to) = cost.poly(q.area, q.flags, q.part) else { continue };
+                let qref = crate::PolyRef { class: self.class as u16, id: c.to };
+                let Some(f_to) = cost.poly_at(qref, q.area, q.flags, q.part) else { continue };
                 let mut ng = g + mm(dist(pos, entry)) * f_from as u64 / 1000 + extra;
                 if let Some((gg, gp)) = self.goal
                     && gg == c.to

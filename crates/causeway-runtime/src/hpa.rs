@@ -63,10 +63,10 @@ impl Ent {
     fn key(&self) -> EKey {
         (self.a.1, self.a.0, self.kind, self.owner.1, self.owner.0, self.ord)
     }
-    fn side(&self, s: u32) -> (i32, i32, u32) {
+    pub(crate) fn side(&self, s: u32) -> (i32, i32, u32) {
         if s == 0 { self.a } else { self.b }
     }
-    fn pos(&self, s: u32) -> P3 {
+    pub(crate) fn pos(&self, s: u32) -> P3 {
         let p = if s == 0 { self.pos_a } else { self.pos_b };
         [p[0] as f64 / 1000.0, p[1] as f64 / 1000.0, p[2] as f64 / 1000.0]
     }
@@ -89,11 +89,11 @@ pub struct AbstractGraph {
     /// Directed intra-tile edges (from vertex, to vertex, cost), sorted.
     pub edges: Vec<(u32, u32, u32)>,
     adj_first: Vec<u32>,
-    tile_verts: BTreeMap<(i32, i32), Vec<u32>>,
+    pub(crate) tile_verts: BTreeMap<(i32, i32), Vec<u32>>,
 }
 
 /// Polygon id of a vertex side, if its tile and polygon exist.
-fn side_gid(m: &ClassMesh<'_>, s: (i32, i32, u32)) -> Option<u32> {
+pub(crate) fn side_gid(m: &ClassMesh<'_>, s: (i32, i32, u32)) -> Option<u32> {
     let &si = m.by_tile.get(&(s.0, s.1))?;
     let sl = &m.slots[si as usize];
     (s.2 < sl.poly_count).then_some(sl.poly_base + s.2)
@@ -432,7 +432,7 @@ impl AbstractGraph {
         self.edges.len()
     }
 
-    fn adj(&self, v: u32) -> &[(u32, u32, u32)] {
+    pub(crate) fn adj(&self, v: u32) -> &[(u32, u32, u32)] {
         match (self.adj_first.get(v as usize), self.adj_first.get(v as usize + 1)) {
             (Some(&a), Some(&b)) => &self.edges[a as usize..b as usize],
             _ => &[],
@@ -440,7 +440,7 @@ impl AbstractGraph {
     }
 
     /// The crossing from vertex v to its partner, if allowed now: its cost.
-    fn crossing(&self, w: &World<'_>, v: u32) -> Option<u64> {
+    pub(crate) fn crossing(&self, w: &World<'_>, v: u32) -> Option<u64> {
         let e = &self.ents[(v / 2) as usize];
         let (bit, c) = if v.is_multiple_of(2) { (CROSS_AB, e.cost_ab) } else { (CROSS_BA, e.cost_ba) };
         if e.flags & bit == 0 {
@@ -946,7 +946,7 @@ impl<C: CostModel> Planner<C> {
     fn end_cost(&self, w: &World<'_>, gid: u32, pos: P3) -> Option<u64> {
         let m = &w.meshes[self.class];
         let (q, _, _) = poly_rec(w, m, gid)?;
-        let f = self.cost.poly(q.area, q.flags, q.part)?;
+        let f = self.cost.poly_at(PolyRef { class: self.class as u16, id: gid }, q.area, q.flags, q.part)?;
         Some(self.pool.g[gid as usize] + mm(dist(self.pool.pos[gid as usize], pos)) * f as u64 / 1000)
     }
 
@@ -1070,7 +1070,7 @@ impl<C: CostModel> Planner<C> {
     }
 }
 
-fn tile_key(m: &ClassMesh<'_>, gid: u32) -> (i32, i32) {
+pub(crate) fn tile_key(m: &ClassMesh<'_>, gid: u32) -> (i32, i32) {
     let k = m.slots[m.slot_of(gid) as usize].key;
     (k.tx, k.ty)
 }

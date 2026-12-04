@@ -19,6 +19,7 @@ use causeway_format::hash::{Hash128, hex};
 use causeway_format::nav::{CacheTile, LinkKind, NavData, NavTile, NavTileHeader};
 use causeway_format::ptil::PartTiles;
 use causeway_format::scene::SceneView;
+use causeway_format::tact::CoverPoint;
 use causeway_format::{FormatError, OwnedTileRecord};
 
 use crate::links::{self, BreachCandidate};
@@ -26,9 +27,11 @@ use crate::pipeline::field::{FineGrid, PartStates, coarse_cache, has_parts};
 use crate::pipeline::params::ClassParams;
 use crate::pipeline::{Source, TileStats, tile_from_cache};
 use crate::raster::{Grid, Tri, rasterise_tile, scene_tris};
+use crate::tactical;
 
 /// The baker's identity, part of every `.cwnav` source hash: bump the algorithm tag when output bytes change.
-pub const BAKER_VERSION: &str = concat!("causeway-build ", env!("CARGO_PKG_VERSION"), " navmesh-1 hpa-1 cache-2");
+pub const BAKER_VERSION: &str =
+    concat!("causeway-build ", env!("CARGO_PKG_VERSION"), " navmesh-1 hpa-1 cache-2 tact-1");
 
 /// Bake options.
 #[derive(Clone, Copy, Debug)]
@@ -196,7 +199,7 @@ fn tile_jobs(g: &Grid, tris: &[Tri]) -> Vec<((i32, i32), Vec<u32>)> {
 }
 
 /// Map `f` over `items` on `threads` workers (rayon with the `parallel` feature), results in item order.
-fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
+pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
     #[cfg(feature = "parallel")]
     if threads > 1 {
         use rayon::prelude::*;
@@ -310,6 +313,30 @@ pub fn bake(scene_bytes: &[u8], opts: BakeOptions) -> Result<(Vec<u8>, BakeRepor
 /// an intact bake's). This is the reference a run-time rebuild after the same events must equal (round CW5's
 /// destruction gate).
 pub fn bake_states(scene_bytes: &[u8], opts: BakeOptions, states: &[u8]) -> Result<(Vec<u8>, BakeReport), FormatError> {
+    bake_timed(scene_bytes, opts, states, &mut BakeTimes::default())
+}
+
+/// Wall-clock times of a bake's phases, milliseconds (for benchmarks; never part of the output).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BakeTimes {
+    /// The whole bake.
+    pub total_ms: f64,
+    /// The tactical layer's visibility field and cover points (inside the class loop).
+    pub tact_prep_ms: f64,
+    /// The tactical bake on the finished world (round CW11).
+    pub tact_ms: f64,
+    /// Its phases ([`tactical::Phases`]).
+    pub tact_phases: [f64; 5],
+}
+
+/// [`bake_states`], recording phase times in `times`.
+pub fn bake_timed(
+    scene_bytes: &[u8],
+    opts: BakeOptions,
+    states: &[u8],
+    times: &mut BakeTimes,
+) -> Result<(Vec<u8>, BakeReport), FormatError> {
+    let t_all = std::time::Instant::now();
     let s = SceneView::open(scene_bytes)?;
     let mut report = BakeReport::default();
     let classes = s.classes.to_vec();
@@ -325,6 +352,10 @@ pub fn bake_states(scene_bytes: &[u8], opts: BakeOptions, states: &[u8]) -> Resu
     let mut cache_parts: CacheParts = BTreeMap::new();
     let mut tiles: Vec<OwnedTileRecord> = Vec::new();
     let mut raster_classes: Vec<String> = Vec::new();
+    // The tactical layer (round CW11): its class's visibility field and cover points come from the fine cache tiles.
+    let tclass = tactical::tactical_class(&classes);
+    let mut tfield: Option<tactical::field::Field> = None;
+    let mut tcovers: BTreeMap<(i32, i32), Vec<CoverPoint>> = BTreeMap::new();
     for (leader, members) in &groups {
         let g = Grid::of(leader);
         let tris = scene_tris(&s, &g);
@@ -347,6 +378,11 @@ pub fn bake_states(scene_bytes: &[u8], opts: BakeOptions, states: &[u8]) -> Resu
         }
         let map: BTreeMap<(i32, i32), &CacheTile> = fine.iter().map(|t| ((t.header.tx, t.header.ty), t)).collect();
         let tagged: BTreeSet<(i32, i32)> = kept.iter().map(|t| (t.header.tx, t.header.ty)).collect();
+        if tclass.is_some_and(|t| t.id == leader.id) {
+            let t0 = std::time::Instant::now();
+            tfield = Some(tactical::field::build(leader, &map, opts.threads));
+            times.tact_prep_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
         for c in members {
             let own = c.id == leader.id;
             let p = ClassParams::of(c, !own);
@@ -381,6 +417,24 @@ pub fn bake_states(scene_bytes: &[u8], opts: BakeOptions, states: &[u8]) -> Resu
             let job = ClassJob { class: *c, p, src, breach };
             let list: Vec<(i32, i32)> = list.into_iter().collect();
             let built = par_map(&list, opts.threads, |&(ty, tx)| class_tile(&job, &s, (states, &open_states), tx, ty));
+            if own && tclass.is_some_and(|t| t.id == c.id) {
+                let t0 = std::time::Instant::now();
+                let covers = par_map(&built, opts.threads, |b| match b {
+                    Some((t, _)) => match map.get(&(t.header.tx, t.header.ty)) {
+                        Some(cache) => tactical::tile_covers(c, t, cache, states),
+                        None => Vec::new(),
+                    },
+                    None => Vec::new(),
+                });
+                for (b, cv) in built.iter().zip(covers) {
+                    if let Some((t, _)) = b
+                        && !cv.is_empty()
+                    {
+                        tcovers.insert((t.header.tx, t.header.ty), cv);
+                    }
+                }
+                times.tact_prep_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            }
             for (tile, stats) in built.into_iter().flatten() {
                 report.tiles += 1;
                 report.polys += tile.polys.len() as u64;
@@ -437,6 +491,25 @@ pub fn bake_states(scene_bytes: &[u8], opts: BakeOptions, states: &[u8]) -> Resu
     report.hpa_entrances = nav.hpa.entrances.len() as u64;
     report.hpa_edges = nav.hpa.edges.len() as u64;
     meta.push(("report".to_string(), report.line()));
+    // The tactical layer (TACT) from the world with its abstract graph (lanes plan over it).
+    if let (Some(tc), Some(field)) = (tclass, &tfield) {
+        let t0 = std::time::Instant::now();
+        nav.meta = meta.clone();
+        let second = nav.to_bytes();
+        let world = causeway_runtime::World::load(&second)?;
+        let input = tactical::Input { class: tc, field, covers: &tcovers, states, threads: opts.threads };
+        let (tact, trep, ph) = tactical::bake(&world, &s, &input).map_err(|e| FormatError::Malformed {
+            id: causeway_format::tact::TACT,
+            what: format!("tactical bake: {e:?}"),
+        })?;
+        drop(world);
+        nav.tact = tact;
+        times.tact_phases = ph.ms;
+        meta.push(("tact_report".to_string(), trep.line()));
+        times.tact_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    }
     nav.meta = meta;
-    Ok((nav.to_bytes(), report))
+    let out = nav.to_bytes();
+    times.total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+    Ok((out, report))
 }

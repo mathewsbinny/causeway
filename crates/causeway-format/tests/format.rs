@@ -17,6 +17,10 @@ use causeway_format::nav::{
 use causeway_format::ptil::PartTiles;
 use causeway_format::scene::{self, Heightfield, Piece, PieceKind, Scene, SceneView, Seed};
 use causeway_format::spancodec;
+use causeway_format::tact::{
+    COVER_FULL, Cluster, CoverPoint, ObsPoint, TactData, TactParams, TactTile, VisBlock, VisIval, block_record,
+    vis_entries,
+};
 use causeway_format::tiles::{OwnedTileRecord, TileKey};
 
 fn class(id: u16, name: &str) -> AgentClass {
@@ -154,7 +158,76 @@ fn sample_nav() -> NavData {
             ..Default::default()
         }],
         hpa: sample_hpa(),
+        tact: sample_tact(),
         meta: vec![("baker".into(), "test".into()), ("note".into(), "a=b is fine in values".into())],
+    }
+}
+
+fn sample_tact() -> TactData {
+    let mut cols = vec![0u32; 32 * 32 + 1];
+    for c in cols.iter_mut().skip(1) {
+        *c = 2;
+    }
+    let block = VisBlock {
+        bx: 0,
+        by: 0,
+        n: 32,
+        cols,
+        ivals: vec![
+            VisIval { lo: -5, hi: 0, mask: 0x1FF, part: 0xFFFF, state: 0 },
+            VisIval { lo: 1, hi: 20, mask: 0x7, part: 0, state: 0 },
+        ],
+    };
+    let cluster = |i: i32, vis_off| Cluster {
+        pos: [1000 * i, 0, 0],
+        point_first: i as u32,
+        point_count: 1,
+        vis_off,
+        vis_len: 1,
+        exposure: [1, 1, 1],
+        ..Default::default()
+    };
+    TactData {
+        params: TactParams {
+            cell_mm: 600,
+            cell_h_mm: 100,
+            sub: 3,
+            block: 32,
+            range_mm: 300_000,
+            exposure_range_mm: 150_000,
+            sample_mm: 4267,
+            eye_mm: [1600, 1000, 400],
+            cluster_div: 2,
+            ring: 47,
+            exposure_max: [1, 1, 1],
+            ..Default::default()
+        },
+        tiles: vec![TactTile {
+            tx: 0,
+            ty: 0,
+            cover_first: 0,
+            cover_count: 1,
+            point_first: 0,
+            point_count: 2,
+            cluster_first: 0,
+            cluster_count: 2,
+        }],
+        covers: vec![CoverPoint {
+            pos: [500, 0, 0],
+            dir: [30000, 0],
+            height_cm: 180,
+            kind: COVER_FULL,
+            part: 0xFFFF,
+            ..Default::default()
+        }],
+        points: vec![
+            ObsPoint { pos: [0, 0, 0], cluster: 0, exposure: [1, 1, 1], kind: 1, posture: 7 },
+            ObsPoint { pos: [1000, 0, 0], cluster: 1, exposure: [1, 1, 1], kind: 1, posture: 7 },
+        ],
+        clusters: vec![cluster(0, 0), cluster(1, 1)],
+        vis: vec![(1 << 3) | 7, 7],
+        blocks: vec![block_record(&block)],
+        ..Default::default()
     }
 }
 
@@ -462,6 +535,26 @@ fn hpa_chunk_round_trips_and_is_optional() {
     let v = NavView::open(&b).unwrap();
     assert!(v.hpa.is_none());
     assert!(v.container.chunk(causeway_format::hpa::HPA0).is_none());
+}
+
+#[test]
+fn tact_chunk_round_trips_and_is_optional() {
+    let d = sample_nav();
+    let b = d.to_bytes();
+    let v = NavView::open(&b).unwrap();
+    let t = v.tact.unwrap();
+    assert_eq!(t.to_owned_data(), d.tact);
+    assert_eq!(vis_entries(&t.vis[..1]).collect::<Vec<_>>(), vec![(1, 7)]);
+    assert_eq!(vis_entries(&t.vis[1..]).collect::<Vec<_>>(), vec![(0, 7)]);
+    let blk = t.block(0, 0).unwrap().unwrap();
+    assert_eq!(blk.column(0, 0).len(), 2);
+    assert!(t.block(1, 0).is_none());
+    // Without a tactical layer the chunk is not written at all.
+    let d = NavData { tact: TactData::default(), ..sample_nav() };
+    let v2 = d.to_bytes();
+    let v = NavView::open(&v2).unwrap();
+    assert!(v.tact.is_none());
+    assert!(v.container.chunk(causeway_format::tact::TACT).is_none());
 }
 
 #[test]

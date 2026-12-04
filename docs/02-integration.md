@@ -85,6 +85,13 @@ breaching behaviour of nemesis phase 11.2, at a leg boundary it swaps the domain
 receives the leg's 3-D waypoints instead of a bare goal). `CostOverlay` is how the four learning layers reach the
 planner (a callback over area ids / positions, quantised to integers for determinism).
 
+As built (CW11), `cover` and `visible` are `causeway_runtime::tact::Tactical::cover` (a `CoverQuery`: centre, radius,
+threat, kind, optional exact check against the threat's eye) and `Tactical::visible` (exact rays through the
+part-tagged visibility field under the world's part states); alongside them `vantage_points` (role, team, the front's
+objectives), `lane` / `lanes_for` / `lane_open`, `chokes_near`, `cluster_visibility` / `exposure_at`, and the cost
+overlays `DangerCost` (CW9's danger term) and `LaneCost` (follow a lane). After `World::rebuild`, the bridge passes
+the rebuilt tiles to `Tactical::refresh` so cover follows destruction (doc 03, 3.10.2).
+
 The trait is nemesis's to design and own; causeway's bridge follows it. Until it exists, the bridge implements the
 old `NavBackend` (single-domain, points only) so battlefield-opfor can switch from the flat grid to causeway at once.
 

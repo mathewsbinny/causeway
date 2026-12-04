@@ -19,7 +19,9 @@ pub mod pipeline;
 pub mod raster;
 pub mod rebuild;
 pub mod scorpus;
+pub mod tactical;
+pub mod tcorpus;
 pub mod vcorpus;
 
-pub use bake::{BAKER_VERSION, BakeOptions, BakeReport, bake, bake_states};
+pub use bake::{BAKER_VERSION, BakeOptions, BakeReport, BakeTimes, bake, bake_states, bake_timed};
 pub use rebuild::Rebuilder;

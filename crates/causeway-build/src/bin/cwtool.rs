@@ -15,11 +15,16 @@
 //!                                              collapsing object, the part carrying the most walkable area):
 //!                                              rebuild and swap times, memory, and (unless --no-verify) the
 //!                                              rebuilt world against a fresh bake of the same part states
+//! cwtool tbench [<in.cwscene>] [--threads N] [--runs N] [--out <file.cwnav>]
+//!                                              the tactical layer (round CW11): bake time split (total,
+//!                                              visibility field + cover, tactical bake), TACT bytes and counts,
+//!                                              and whether the runs' bytes are identical (the tactical corpus
+//!                                              scene when no file is given)
 //! ```
 
 use std::process::ExitCode;
 
-use causeway_build::{BakeOptions, bake, corpus};
+use causeway_build::{BakeOptions, BakeTimes, bake, bake_timed, corpus, tcorpus};
 use causeway_format::debug::{nav_to_json, nav_to_obj, scene_to_json, scene_to_obj};
 use causeway_format::{NavView, SceneView, nav, scene};
 
@@ -28,7 +33,7 @@ fn usage() -> ExitCode {
         "usage: cwtool corpus <dir> | bake <in.cwscene> <out.cwnav> [--threads N] | json <file> [--full] | \
          obj <file> [--spans] | check <file> | bench [--runs N] [--threads N] | \
          qbench [<file.cwnav>] [--grid M] [--pairs N] [--threads N] [--class ID] [--seed S] | \
-         dynbench <in.cwscene> [--nav <file.cwnav>] [--threads N] [--no-verify] [--churn N]"
+         dynbench <in.cwscene> [--nav <file.cwnav>] [--threads N] [--no-verify] [--churn N] |          tbench [<in.cwscene>] [--threads N] [--runs N] [--out <file.cwnav>]"
     );
     ExitCode::from(2)
 }
@@ -69,6 +74,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         Some("qbench") => qbench(args, &num)?,
         Some("dynbench") => dynbench(args, &num)?,
+        Some("tbench") => tbench(args, &num)?,
         Some("corpus") => {
             let dir = args.get(1).ok_or("missing <dir>")?;
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -439,4 +445,43 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn tbench(args: &[String], num: &dyn Fn(&str, usize) -> Result<usize, String>) -> Result<(), String> {
+    let (threads, runs) = (num("--threads", 4)?, num("--runs", 1)?.max(1));
+    let (name, sb) = match args.get(1).filter(|a| !a.starts_with("--")) {
+        Some(p) => (p.clone(), read(p)?),
+        None => ("tactics".to_string(), tcorpus::tactics().to_bytes()),
+    };
+    let mut first: Option<Vec<u8>> = None;
+    let mut same = true;
+    for run in 0..runs {
+        let mut t = BakeTimes::default();
+        let (bytes, _) = bake_timed(&sb, BakeOptions { threads }, &[], &mut t).map_err(|e| format!("{name}: {e}"))?;
+        let v = NavView::open(&bytes).map_err(|e| e.to_string())?;
+        let vis = v.tact.as_ref().map_or(0, |c| c.vis.len() + c.dyn_vis.len());
+        let rep = v.meta().into_iter().find(|(k, _)| k == "tact_report").map(|x| x.1).unwrap_or_default();
+        println!(
+            "{name} run {run}: total {:.0} ms, tactical {:.0} ms (field + cover {:.0} ms; points {:.0}, sweeps {:.0}, \
+             pairs + cover {:.0}, lanes + chokes {:.0}, perches {:.0} ms), file {} bytes; {rep}; visibility streams {vis} bytes",
+            t.total_ms,
+            t.tact_prep_ms + t.tact_ms,
+            t.tact_prep_ms,
+            t.tact_phases[0],
+            t.tact_phases[1],
+            t.tact_phases[2],
+            t.tact_phases[3],
+            t.tact_phases[4],
+            bytes.len()
+        );
+        match &first {
+            None => first = Some(bytes),
+            Some(f) => same &= *f == bytes,
+        }
+    }
+    if let (Some(f), Some(p)) = (&first, args.iter().position(|a| a == "--out").and_then(|k| args.get(k + 1))) {
+        std::fs::write(p, f).map_err(|e| format!("{p}: {e}"))?;
+    }
+    println!("runs identical: {same}");
+    Ok(())
 }

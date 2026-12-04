@@ -1,9 +1,9 @@
 # 6. On-disk formats, as built (round CW1)
 
 Round CW1, 2026-12-03. The code is `crates/causeway-format`; this page is the spec it implements. Both files are
-little-endian, Z-up, metres. Format version **1.0** for `.cwscene`, **1.2** for `.cwnav` (1.1, round CW3: the `HPA0`
+little-endian, Z-up, metres. Format version **1.0** for `.cwscene`, **1.3** for `.cwnav` (1.1, round CW3: the `HPA0`
 abstract graph, 6.3.4; 1.2, round CW5: the `PTIL` and `BRCH` chunks, 6.3.5 / 6.3.6, and tile-cache payload
-version 2, 6.3.2; older readers skip the chunks).
+version 2, 6.3.2; 1.3, round CW11: the `TACT` tactical layer, 6.3.7; older readers skip the chunks).
 
 Design rules (the user's refinements of 2026-12-03):
 
@@ -128,8 +128,9 @@ and state exist, reserved fields zero.
 | `PTIL` | 6.3.5 | part -> tile-cache records (written with the cache; after `TCAC`) | CW5 (file 1.2) |
 | `BRCH` | 6.3.6 | breach candidates (written when there are any; after `PTIL`) | CW5 (file 1.2) |
 | `HPA0` | 6.3.4 | abstract graph for HPA* (written when there are navmesh tiles; before `META`) | CW3 |
+| `TACT` | 6.3.7 | tactical layer: cover, observer clusters and visibility, perches, lanes, chokes, visibility field (written when the scene has a foot class; after `HPA0`) | CW11 (file 1.3) |
 | `META` | 6.4.3 | provenance, no clocks | CW1 |
-| `WATR`, `AIRF`, `XLNK`, `TACT` | reserved ids | water layer, flight field, transitions, tactical layer | CW7-CW11 |
+| `WATR`, `AIRF`, `XLNK` | reserved ids | water layer, flight field, transitions | CW7-CW9 |
 
 ### 6.3.1 Navmesh tile payload (`TILE` record, payload version 1)
 
@@ -263,6 +264,37 @@ boundary: `part u32, axis u8 (0 x, 1 y: the thin axis the link crosses), reserve
 half_thick f32, long f32, zmin f32, reserved u32`, strictly ascending by part. One per destructible non-ruin part
 with the footprint of its intact pieces; the bake and the run-time rebuild place a tile's breach links from these
 and the tile's compact heightfields (current states against all breaches open), so they agree.
+
+### 6.3.7 Tactical layer (`TACT`, chunk version 1.0, since file 1.3)
+
+Baked from the finished world by `causeway_build::tactical` (doc 03, 3.10.2); read in place by
+`causeway_runtime::tact::Tactical`. Positions are world millimetres; directions are unit plan vectors times 30000
+(i16).
+
+Payload: a 128-byte header (16 u32 counts: tiles, covers, points, clusters, visibility bytes, part-blocked bytes,
+perches, sight bytes, lanes, lane points, lane refs, chokes, field bytes, three reserved zero; then `TactParams`,
+64 B), then thirteen sections at 16-byte boundaries in that order, padded to 16:
+
+| Section | Record / encoding |
+|---|---|
+| params | `TactParams` (64 B): `class u16, layer u16` (the tactical class), `cell_mm u32` (field column, 3 class cells), `cell_h_mm u32, sub u8 (3), block u8 (32), reserved u16, origin_mm [i32; 3], range_mm u32 (300 m), sample_mm u32` (observer grid spacing), `eye_mm [u16; 3]` (1600, 1000, 400), `cluster_div u8 (2), ring u8` (the sweep's ring radius), `exposure_max [u16; 3], reserved` |
+| tiles | `TactTile` (32 B): `tx, ty i32`, then (first, count) u32 pairs into covers, points and clusters; sorted by (ty, tx), ranges contiguous in tile order |
+| covers | `CoverPoint` (32 B): `pos [i32; 3], dir [i16; 2]` (towards the cover), `height_cm u16, kind u8` (1 half, 2 full), `state u8, part u16` (the solid making the cover's top; `0xFFFF` static), `flags u16, cluster u32, exposure u16, reserved u16` |
+| points | `ObsPoint` (24 B): `pos [i32; 3], cluster u32, exposure [u16; 3]` (clusters seeing a body at 1.6 / 1.0 / 0.4 m), `kind u8` (1 grid, 2 centroid), `posture u8` (the polygon's posture flags) |
+| clusters | `Cluster` (48 B): `pos [i32; 3]` (representative), `tile u32, point_first u32, point_count u16, floor u8, flags u8` (1 objective, 2 road, 4 lane), `vis_off, vis_len, dyn_off, dyn_len u32, exposure [u16; 3], reserved u16` |
+| visibility | per cluster, entries in ascending target order: LEB128 `(target - previous - 1) << 3 \| mask` (previous starts at -1; mask bit k: both see each other at posture k's eye height); symmetric |
+| part-blocked | the same, each entry followed by LEB128 `part + 1`: pairs blocked at those postures only by that part's intact solid |
+| perches | `Perch` (64 B): `pos, point u32, cluster u32, part u16, flags u8` (1 upper floor), `roles u8` (bit per role: sniper, MG, AT), `hadv_dm u16, cover u8, escape u8` (octants), `exposure u16, reserved, base [u16; 3]` (0-1000 per role), `reserved, sight_off u32, sight_len u32, area [u16; 3]` (clusters seen in each role's band), reserved |
+| sights | per perch, sorted by (role, kind, index): LEB128 `index << 3 \| kind << 2 \| role` (kind 0 objective number, 1 lane index), then LEB128 per mille of its clusters seen in the role's band (zeros not stored) |
+| lanes | `Lane` (48 B): `class u16, team u8, rank u8, spawn u32, objective u32` (seed ids), `point_first u32, point_count u32, ref_first u32, part_count u16, choke_count u16, cost_m u32, length_dm u32, overlap_pm u16, stretch_pm u16, reserved [u32; 2]` |
+| lane points | `LanePoint` (16 B): `pos [i32; 3], flags u32` (bit 0: an off-mesh link starts here) |
+| lane refs | u32: per lane `part_count` part indices then `choke_count` choke indices |
+| chokes | `Choke` (48 B): `pos, dir [i16; 2], width_mm u32, kind u8` (0 portal, 1 door, 2 ladder, 3 breach), `flags u8, part u16, reference u32, cluster u32, lanes u16, capacity u8, reserved u8, half [i32; 2]` (half the portal segment), `reserved u32` |
+| field | a tile set (6.4.0) of visibility-field blocks, key (layer 0, bx, by), payload version 1, `CWLZ1`: 32 x 32 columns of 0.6 m, each a list of solid intervals of the tactical class's spans regrouped over 3 x 3 sub-cells (`lo, hi` in cell heights above the origin, sub-cell mask, part, state; every state's spans, the run time picks the active ones). Block payload: 16-byte header (`bx i32, by i32, n u16`, zeros), then per column LEB128 count and per interval zigzag `lo - previous lo`, `hi - lo`, mask, `part + 1`, and the state byte for parts |
+
+Validated at open: canonical layout, tiles sorted, every range and stream offset in bounds, record references
+(clusters, points, tiles, lanes, chokes) in range, kinds known, reserved fields zero, field blocks of version 1 under
+layer 0. The streams are decoded lazily (`tact::vis_entries`, `dyn_entries`, `sight_entries`).
 
 ## 6.4 Shared layouts
 

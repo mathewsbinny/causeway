@@ -494,6 +494,67 @@ learning, which then adjusts each map's scores from results.
 
 **Gates (CW14).** Squads sent to one objective use at least 2 distinct lanes; a sniper bot reaches and holds a perch.
 
+### 3.10.2 As built (round CW11): the tactical layer
+
+Code: `causeway_build::tactical` (bake: `field`, `sweep`, orchestration), `causeway_runtime::tact` (run time:
+`Tactical`, `cover`, `vfield`, `lanes`, `survey`), format `causeway_format::tact` (`TACT`, doc 06 6.3.7). The
+tactical class is the finest foot class (infantry); everything is a function of the file and the part states.
+
+- **Visibility field.** The infantry class's fine cache tiles (all of them, during the bake) regrouped into 0.6 m
+  columns of 3 x 3 sub-cells: per column a few solid intervals with the mask of sub-cells holding them, part and
+  state (spans of one source merge when they overlap and their tops lie within 0.3 m). Blocks of 32 x 32 columns,
+  LEB128-coded and `CWLZ1`-compressed in a tile set inside `TACT`; every state's spans are kept, so destruction
+  needs no re-bake. Run time: `Tactical::visible(from, to)` walks the sub-cells exactly (Amanatides-Woo) under the
+  world's part states, blocks decoded on demand into a small LRU.
+- **Cover points** (`tact::cover::extract`, shared by the bake and the run time): every 1 m along each navmesh wall
+  edge, probes 0.3-0.9 m outward through the cache columns; solid standing on the floor and rising 0.9-1.6 m is half
+  cover (1.4-1.6 m, between the bands above, still hides only a crouched body), 1.6 m and above full cover, tagged
+  with the part and state of the cover's top. After a rebuild `Tactical::refresh` recomputes the
+  rebuilt tiles' points from the new navmesh tile and the cached spans under the current states; the result equals
+  a fresh bake of the same states (test `cover_behind_a_breached_wall_disappears`).
+- **Observer points and clusters.** A 6 x 6 grid per tile (4.27 m) on every floor, plus the centroids of raised
+  polygons the grid misses (roofs, towers); clusters = the floors (height gaps over 2 m) of each quarter tile
+  (12.8 m), represented by the point nearest the floor's mean. Cover points take the nearest point's cluster.
+- **Sweeps.** From each cluster's representative at eyes 1.6 / 1.0 / 0.4 m: rays to a square ring of 256 directions;
+  each ray marched once through the 0.6 m columns building per-eye blocked slope segments (static, one part, several
+  parts), ground merged into one horizon, early stop when the horizon covers every remaining target; each target
+  then gets an exact sub-cell march over its last 3 m (cluster pairs) or 1.5 m (exposure points) along its true
+  direction. Pairs are stored when both directions see (per posture mask), as LEB128 delta lists per cluster within
+  300 m, plus the pairs blocked only by one intact part (they open when it is destroyed). Exposure per observer
+  point = clusters within 150 m seeing a body at 1.6 / 1.0 / 0.4 m from a standing eye; a polygon's exposure is its
+  nearest point's (`Tactical::exposure_at`, `DangerCost` for CW9).
+- **Lanes and chokes.** Per ground class, spawn groups (per team, within 60 m; soldier spawns for foot, vehicle
+  spawns for vehicles) x objectives: `tact::lanes::lanes` (penalty method over the HPA abstract graph: up to 4
+  routes, overlap with kept lanes at most 50 % of the length away from the ends, cost at most 2x the best), refined
+  to polygon corridors and straight paths, with the parts they cross and the chokes they pass. Chokes: wall-to-wall
+  portals of at most 4 m free width with no mesh 1.5 m and 3 m beyond both ends (merged within 3 m), plus doors,
+  ladders and breaches, each with its lane count and capacity (agents abreast). Clusters on lanes are flagged (lane,
+  road for vehicle lanes), near objectives flagged objective.
+- **Perches.** Points 2.5 m or more above the mean ground (lowest floors within 40 m), at most 2 per cluster and 3000
+  per level, reachable from a soldier spawn's island (ladder links included); swept at the crouched eye to the
+  cluster representatives. Per role (sniper 100-300 m and at least 4 m high, MG 20-120 m, AT 15-150 m onto road
+  clusters) the clusters seen in the band, and the base score 1000 x (0.30 height + 0.20 cover + 0.20 (1 -
+  exposure) + 0.15 escape octants + 0.15 sightline area); the sight stream stores the share of each objective's and
+  lane's clusters seen. Run time: `Tactical::vantage_points` adds up to 600 for the front's objectives and 300 for
+  the enemy's lanes, and drops perches whose floor part is destroyed or whose rebuilt tile lost the mesh.
+
+**Measured** (release, 4 threads, `cwtool tbench`, other bakes sharing the machine):
+
+| | MP_005 | MP_002 | budget (doc 04 x 1.5) |
+|---|---|---|---|
+| tactical layer (field + cover + sweeps + lanes + perches) | 14.6-14.9 s (field + cover 0.4, sweeps 11.9-12.3, perches 1.5-1.6, lanes 0.14) | 4.4-4.5 s (field + cover 0.26, sweeps 2.9, perches 0.6, lanes 0.42) | <= 30 s |
+| whole bake | 29.8 s | 11.9-12.5 s | <= 45 s |
+| clusters / observer points / cover points | 9,415 / 72,708 / 22,593 | 4,759 / 19,749 / 19,791 | |
+| visible / part-blocked cluster pairs (both orders) | 5,451,406 / 163,858 | 865,744 / 31,912 | |
+| perches / lanes / chokes | 1,396 / 191 / 1,007 | 805 / 257 / 2,214 | |
+| `TACT` bytes | 18.2 MB (5.74 M field intervals in 5,600 blocks; visibility streams 6.2 MB) of a 44.1 MB file | 9.2 MB (2.66 M intervals in 2,369 blocks; streams 1.0 MB) of a 32.6 MB file | |
+
+Repeated bakes are byte-identical, threaded equals single-threaded, and the i686 build bakes the same bytes
+(MP_005 and MP_002 `.cwnav` SHA-256 equal between the x86_64 and i686 `cwtool`). The sweeps are four fifths of the
+tactical time; the visibility field is half (MP_005) to three quarters (MP_002) of `TACT`. Development steps that bought the budget (MP_005 tactical layer): sub-cell shared rays 200 s ->
+0.6 m column rays 55 s -> ground horizon, early ray stop, 256 rays, 1.5 m exact stretch for points 28 s -> 150 m
+exposure range 15 s.
+
 ## 3.11 Determinism and the 32-bit host
 
 Integer quantisation of all baked geometry (cells), fixed iteration orders, no float-dependent sort keys, no

@@ -13,6 +13,8 @@
 //!   Reeds-Shepp / Dubins / pivot shots inside the corridor, a receding horizon, speed profiles.
 //! - **Steering support** (CW10, [`walls`]): boundary segments near a point (ORCA's static obstacles), polygon
 //!   attributes (posture), breach / door state.
+//! - **Tactical layer** (CW11, [`tact`]): line of sight through the visibility field, cover points, cluster
+//!   visibility and exposure, a danger cost overlay, role-scored vantage points, lanes and chokes.
 //!
 //! - **Dynamic layer** (CW5, [`dynamic`]): part states, object collapses and blockers queue the tiles whose cache
 //!   records they touch; [`World::rebuild`] rebuilds them under a budget with the bake's pipeline (a
@@ -32,6 +34,7 @@ pub mod geom;
 pub mod hpa;
 pub mod mesh;
 pub mod query;
+pub mod tact;
 pub mod vehicle;
 pub mod walls;
 

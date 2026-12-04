@@ -29,6 +29,7 @@ pub mod ptil;
 pub mod scene;
 pub mod sect;
 pub mod spancodec;
+pub mod tact;
 pub mod tiles;
 
 pub use common::{AgentClass, DestructionGraph, Domain};

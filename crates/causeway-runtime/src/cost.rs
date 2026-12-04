@@ -1,6 +1,7 @@
 //! Cost overlays: how a class (or one agent) weighs polygons and links (docs/02-integration.md 2.4,
 //! `CostOverlay`). Costs are integers, millimetres times a per-mille factor, so searches are deterministic.
 
+use crate::PolyRef;
 use causeway_format::common::{AgentClass, Domain};
 use causeway_format::nav::{AREA_GROUND, AREA_SHALLOW, AREA_WALK_ONLY, LinkKind, POLY_CROUCH, POLY_PRONE, POLY_STAND};
 
@@ -12,6 +13,13 @@ pub trait CostModel {
     fn link(&self, kind: LinkKind, reference: u32, len_mm: u64) -> Option<u64>;
     /// A lower bound of every polygon factor (the A* heuristic multiplies the straight distance by it).
     fn min_factor(&self) -> u32;
+    /// The factor of one polygon (round CW11): per-polygon overlays such as the tactical layer's danger cost
+    /// (`tact::DangerCost`) override this; by default the factor of its area, flags and part. Searches call this,
+    /// so an override must stay at or above [`Self::min_factor`].
+    fn poly_at(&self, poly: PolyRef, area: u8, flags: u16, part: u16) -> Option<u32> {
+        let _ = poly;
+        self.poly(area, flags, part)
+    }
 }
 
 /// The default overlay: a factor per area id and per posture, a factor and a fixed cost per link kind.
