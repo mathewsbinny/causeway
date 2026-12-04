@@ -290,25 +290,136 @@ with `cwvbench`.
   replan when less than 25 m is left. Time-sliced: `VehiclePlanner::step(world, budget)`; any budget split gives the
   same plan (tested with budgets 1, 5 and 37). Deterministic: the trigonometry (`fmath`) uses only + - x / and
   sqrt, so x86_64 and i686 give identical plans (goldens).
-- **Speed profile:** v_max (v_reverse when backing), lateral limit v^2 |k| <= lateral, slope factor 1 up to the
+- **Speed profile:** v_max (v_reverse when backing), lateral limit v^2 |k| <= lateral, DICE's turning radius at
+  speed |k| <= 1 / r(v) (the highest speed in [0, top] where it holds, `VehicleSpec::max_speed_for_curvature`; CW-RE2),
+  slope factor 1 up to the
   slope grip minimum falling to `slope_min_factor` at the grip maximum, stops at cusps and pivots, then forward
   (accel) and backward (decel) passes; each point gets its speed and time (pivots at `pivot_rate` rad/s).
 - **Class table (DICE data where it exists):** from the prepared levels' `Objects/Vehicles/Land/*` data:
   SlopeGripMin / Max (wheeled 20 / 35 deg, quad 20 / 45, tracked 30 / 45) are DICE's and used as the slope band.
   Wheel spans (HMMWV 3.67 m, quad 1.69 m, M1A2 7.30 m, T-90 6.76 m, M3A3 5.73 m, BMD-3 5.11 m) set the body reach
   per preset (jeep 0.8 m, quad 0, tank 1.6 m, APC 0.8 m beyond the class clearance radius). DICE has no turning
-  radius or top speed field: `SteeringSensitivity` is a per-speed table of unresolved unit and the gearbox lists
-  shift speeds only, so the 4.5 m turn radius (rsnvhybrid's) and every speed / acceleration / lateral value are [E].
-  Presets: jeep 15 / 6 m/s, accel 4, decel 7, lateral 5; quad 18 / 5, 5, 8, 6; tank 10 / 4, 2, 5, 3, pivot
-  0.6 rad/s; APC 12 / 5, 2.5, 5, 3.5, pivot 0.7; `car` and `boat` keep rsnvhybrid's kinds unchanged.
+  radius or top speed field; round CW-RE2 derived what the engine computes from the stored fields ([D]; BFBC2Game.exe
+  PC build 795745, addresses only; `_rounds/cwre2/results.json` has every vehicle):
+  - *Steering* [D]: wheels with `SteeringType` 1 turn `pi x yaw input x S(|v| km/h)` radians, S the
+    `SteeringSensitivity` table (linear, clamped to +-0.5, 1 if empty; 0xAE34D0, 0xAE62D0, steer setter 0xAD5210 /
+    0xACD7F0): the unit is half-turns (HMMWV 0.25 = 45 deg). Kinematic radius of the vehicle's centre
+    `hypot(L / tan(steer), L / 2)` at 10 km/h: HMMWV 4.10 m, Vodnik 4.57, Cobra 4.29, CAV 4.16, quad 3.25 (its table
+    rises with speed: 0.1 at 0, 0.2 at 22 km/h).
+  - *Turning radius is a function of speed* [D] (the user, 2026-12-03): each wheeled class carries r(v), a small
+    piecewise-linear table sampled at DICE's table speeds (`VehicleSpec::turn_radius`, the widest member at each
+    point). Jeep: 4.57 m to 15 km/h, 5.75 m at 30-55, 6.06 at 58, 7.02 at 66, 7.31 at 68-75, 8.86 at 90 (CAV the
+    widest from 30 km/h). Quad: 5.26 m at 0, 3.95 at 5, 3.42 at 8, 3.25 at 10, 2.47 at 22-45, 2.79 at 50, 3.42 from 55
+    km/h: it turns tighter when moving. The lattice keeps the low-speed minimum (jeep 4.6 m; quad 3.3 m = r(10 km/h),
+    since its 2.47 m minimum needs 22-45 km/h where the lateral limit forbids it); the speed profile caps the speed
+    where a curve is tighter than r(v) (tests: the jeep slows on a 4.8 m curve it takes at walking speed; the quad
+    slows on a 3.0 m curve). Tracked, boat and `car` have no table.
+  - *Slope* [D]: drive force x `(1 - clamp((slope - Min) / (Max - Min)))^SlopeGripExponent` (0xAE5620), exponent 1
+    on every MP vehicle: `slope_min_factor` 0.
+  - *Tracked* turning is a torque, zero at a yaw rate of `2 / TrackedTurnSpeedLimit` (0xAE63A0): M1A2 1.21 rad/s,
+    T-90 1.00, M3A3 1.00, BMD-3 1.11; a ceiling for `pivot_rate`, not the rate reached.
+  - *Speed bounds* [D]: engine rpm = driven wheels' `|w| x 60 / 2 pi x gear x DiffGearRatio x
+    TransmissionEfficiency` (0xAEDFD0), clamped to `RpmMax` (0xAD89A0); the automatic gearbox keeps gear g up to
+    `ForwardGearSpeeds[g - 1]` km/h (0xAE4E80). Wheeled vehicles keep 3-6 % of their peak torque at `RpmMax`, so the
+    speed there bounds the top speed: HMMWV 46.8 m/s forward, 10.9 reverse; Vodnik / Cobra 54.1 / 12.6; CAV 49.0 /
+    6.1; quad 33.5 / 11.2. Tracked vehicles keep 54-59 %, so their 15.5-17.0 m/s is no bound.
+  - Still [E], to be measured in game by CW13 (the user chose measurement over re-simulating DICE's wheel model):
+    top speeds, accelerations, braking, lateral limits, pivot rates.
+    Presets: jeep 15 / 6 m/s, accel 4, decel 7, lateral 5; quad 18 / 5, 5, 8, 6; tank 10 / 4, 2, 5, 3, pivot
+    0.6 rad/s; APC 12 / 5, 2.5, 5, 3.5, pivot 0.7; `car` and `boat` keep rsnvhybrid's kinds unchanged.
 - **Measured (MP_005, 50 random routes, seed 1, release, one thread):** jeep (class 1) reached 47 / 50; first
   window median 3.3 ms, p95 18.1 ms; any window median 3.2 ms, p95 15.3 ms; whole route median 50 ms, p95 170 ms
   (median 14 windows over 757 m). Tank (class 2): 47 / 50; first window median 2.8 ms, p95 4.1 ms; window p95
   11.4 ms; route median 29 ms, p95 116 ms. The misses are goal pockets reached only through sub-cell strips and one
   window cap. Synthetic long_road: 20 / 20, window p95 1.8 ms.
 - **Findings:** the vehicle layers round span tops up to the 0.2 m cell height, so a 0.2 m step reads as 0.4 m
-  (above the 0.35 m climb): a bridge deck must be flush or ramped (the narrow_bridge scene is). The reach-stadium
-  test is conservative against the real body rectangle at chokes (hence the squeeze retry).
+  (above the 0.35 m climb): a bridge deck must be flush or ramped (the narrow_bridge scene is). Fixed in CW7 (3.6.2).
+  The reach-stadium test is conservative against the real body rectangle at chokes (hence the squeeze retry).
+
+### 3.6.2 As built (round CW7): the step fix, the water layer, boats, water transitions
+
+**Step rounding (CW6's finding), root cause and fix.** A coarse class reads the infantry cache: each fine span
+(0.1 m cell heights, tops already rounded up once by the rasteriser) was re-quantised outward to the class's 0.2 m
+cell height, and the climb was rounded down to whole coarse cells (0.35 m -> 1 cell = 0.2 m). A kerb whose fine top
+came out at 0.3 m (0.2 m plus rasterisation noise) became 0.4 m = 2 cells > 1: two roundings in the same direction plus
+a floored limit. Now the field keeps each span's fine bottom and top beside the coarse ones (`FieldSpan::bot_f` /
+`top_f`), the compact heightfield keeps the floor's fine height (`CSpan::yf`), and every climb test (column merge,
+low-hanging obstacles, ledges, the spread test, neighbour connections) and the coarse classes' gradient slope check
+compare fine heights against `climb_f = step / fine cell height` (0.35 m -> 3 fine cells). The step a vehicle sees is
+the true step within one fine cell height (0.1 m). Coarse cache records (CW5) keep the fine heights too
+(`height_div`, docs/06 6.3.2), so a run-time rebuild sees the same. For a class that rasterises itself (infantry)
+`top_f == smax` and `climb_f == climb`: its tiles are byte-identical to before (corpus goldens: every infantry layer
+unchanged). Test: `vcorpus::kerbs` (a 0.2 m kerb and a 0.5 m step): the light vehicle (0.35 m) drives onto the kerb
+and not the step, the heavy vehicle (0.6 m) onto both.
+
+**The water layer is a navmesh.** A boat class (domain boat) joins the ground rasterisation group like a vehicle
+class (its cells a multiple of infantry's: corpus 0.6 / 0.2 m, BFBC2's adapter 1.0 / 0.2 m), so it reads the
+infantry tile cache, and its span field becomes the water field (`pipeline::field::water`): a column is navigable
+when it holds a water surface `W` (the highest marker) and **no solid crosses the waterline band `(W - draft, W +
+above)`**: terrain or a floor shallower than the draft, piles, hulls, a pier deck or a bridge lower than the band
+(BF1943 seanav's rule, `sea - draft - 0.3 .. sea + 2 m`; here the band starts at the draft itself, so "depth >=
+draft" and "nothing in the band" are one test, and `above` is the class height, 2 m by default). A solid above the
+band (a bridge with clearance) does not matter. All of it in fine heights. A navigable column gets one floor at the
+surface: area 1, or area 3 (shallow) where the water is less than twice the draft deep (the class costs it 1.5x).
+Then the ordinary pipeline: no ledge / spread / slope tests for water, levels within one cell height connect, erosion
+by the class radius is the **shore buffer**, regions, contours, polygons, detail, BV tree; `TILE` records in the
+boat class's layer. Boat tiles are only built over fine tiles that hold water. **Water blockers** (`PieceKind::
+WaterBlocker`: booms, nets) are rasterised since CW7 as their own area (`0x7E`, never merged with other spans): solid
+for boats, ignored by ground classes. **Destruction**: a boat tile whose window touches a destructible span gets a
+coarse cache record like a vehicle tile, so a pier or a bridge deck that falls rebuilds the water layer at run time
+(test: the corpus `destructible_bridge` deck splits the river for boats until it falls into the bed, then the river is
+one island; CW5's gate `bridge_part_rebuild_equals_a_fresh_bake` now covers the boat layer too). Because the layer is
+a navmesh, `HPA0`, corridors, nearest / raycast, the CW6 vehicle planner and CW5's rebuilds work on it unchanged.
+
+**`WATR`** (docs/06 6.3.8) adds what the tiles do not hold: per boat class the draft, band, shallow limit, shore
+buffer and polygon count; per water body its surface and bounds; and the **transition links** to the foot class:
+
+| Kind | Where (bake, `causeway_build::water`) | Water point | Land point |
+|---|---|---|---|
+| beach | the water layer's open edges sampled every 2 m; the bow `radius + 2 m` ahead, facing out of the layer [O: DICE's RHIB exit points 4.5 m from the hull centre] | the edge sample (on the layer), yaw = outward normal | the infantry point nearest the bow within 3 m whose floor is 0.5 m under to 1 m over the water [E]; nearest-the-shore first, one per 25 m (seanav's `ZONE_SPACING`); not inside a dock's footprint |
+| dock | each scene dock site's footprint edges sampled every 2 m at deck height | the boat point nearest within `radius + 4 m`, yaw along the edge (moored alongside) | the infantry point on the deck within 2 m; one per 10 m of each dock |
+| spawner seat | each boat spawner of the class, per seat | the spawn pose snapped onto the layer within `radius + 6 m` (else kept, flag "off layer"), yaw = the spawner's forward (site yaw + pi / 2) | the infantry point within 2 m of the seat's exit point, else within the entry radius of its entry point |
+
+Every link carries board / alight flags (both, for now), "on the foot class's largest island", the water body, the
+site and seat, and a radius (bow reach, dock gap, entry radius). BFBC2 levels: the adapter maps `jetty` / `pier` /
+`dock` / `quay` / `wharf` blueprints and Arica Harbor's `harbour_*` quay pieces (not its fences) to dock sites
+(suite branch `cw7`, scene tag `scene-2`).
+
+**Boats plan with the CW6 hybrid unchanged** on the boat class's layer: `VehicleSpec::RHIB` (rsnvhybrid's boat
+kind: 8 m turning radius [E], 2 m pitch, reverse x3, switch 10 m; reach 2.0 m [O: exit points at +-4.5 m along the hull,
+less the 2.5 m class radius]; 25 m/s forward and 5.5 m/s reverse [E]: CW-RE2 found the PBL's water jet uncapped
+(`MaxVelocity` 0) and its `ForwardGearSpeeds` 20 / 60 / 90 km/h are shift points, not a top speed (the PWC's 80 km/h
+cap is DICE's only boat speed), so 25 m/s sits at the last shift point; acceleration 3, braking 4, lateral 4 m/s^2
+[E]; steering is a turnable jet nozzle (yaw x -45 deg) plus the hull's `NonEngineSteer` 45 between 45 and 70 km/h,
+from which no turning radius derives, so no r(v) table; draft not stored either (`HullFloatPhysicsData.Depth` 0 on
+the PBL), so the class's draft stays [E]) and
+`VehiclePlanOptions::boat()` (160 m horizon + 40 m slack, replan at 50 m, a 24 m corridor band, shots within 80 m).
+The water is flat, so the DY rule holds as is. Speed profiles as in 3.6.1 (curvature and acceleration limits, stops
+at cusps; no slope term on water). `causeway_runtime::water` gives the links (`links`), the class record and the
+layer's open edges (`open_edges`: the shore line, for steering).
+
+Tests (`causeway-build/tests/water.rs`, scenes in `causeway_build::wcorpus`: `pier` (a quay, a pier on piles, a dock
+site, a boat spawner), `river` (a high bridge boats pass under, a low one that blocks), `beach`): the layer follows
+the draft, the band and the shore buffer; a boom stops boats only (corpus `shore`); a boat goes round the pier's end
+and keeps its radius clear; passes under the high bridge, not the low one; beach points (4 on a 100 m bay, 25 m
+apart, facing the shore, land 0.5 m under to 1 m over the water); dock points on the deck; spawner seats with the
+DICE entry radius; a falling bridge opens the river; determinism and `goldens/water.txt` (x86_64 = i686).
+
+**Measured (round CW7, 4 threads, release, adapter `scene-2`).** Shipping MP_006 (Arica Harbor) has **no boats**:
+its PWC assets are marked deleted in the level's manifest and none of its 46 vehicle spawners is a boat, so it
+measures the layer and the beach / dock links, and MP_004 (Isla Inocentes: RHIB and PWC spawners) the seat links.
+
+| | MP_006 | MP_004 |
+|---|---|---|
+| full bake / without the boat class | 41.8-55.4 s / 41.8-52.0 s (run-to-run noise larger than the layer) | 24.75 s / 24.28 s |
+| file size added by the boat class | +2.57 MB (43.65 MB) | +2.72 MB (27.16 MB) |
+| boat layer | 329 tiles, 1279 polys, 139 KB tiles + 28 cache records (2.17 MB) | 184 tiles, 1385 polys, 141 KB + 31 records (2.44 MB) |
+| `WATR` | 4768 bytes, 2 bodies, 97 links (58 beach, 39 dock) | 6976 bytes, 2 bodies, 143 links (111 beach, 8 dock, 24 seats, 5 off the layer) |
+| boat plan, 50 routes (`cwvbench --class 3`): first window median / p95 | 2.59 / 3.84 ms | 2.33 / 3.78 ms |
+| route total median / p95 (all 50 reached) | 14.8 / 31.1 ms (straight-line median 612 m) | 14.6 / 32.7 ms (median 641 m) |
+
+Single-threaded bakes are byte-identical to the 4-thread ones on both levels. Most of the boat layer's bytes are its
+coarse cache records (destructible quay and pier pieces over the water).
 
 ## 3.7 Air (refined: 2.5-D flight field first, SVO only if needed)
 
@@ -332,6 +443,100 @@ a small fraction of the level. So:
   as `TakeOff` / `Land` links.
 - **SVO:** kept behind the same `AirLayer` trait for a map with real free-space obstacles (a carrier's island is
   still ground-attached: floor field handles it). Decide in CW8 with a measurement, not now.
+
+### 3.7.1 As built (round CW8): the air layer
+
+`causeway_build::air` (`field.rs`, `sites.rs`, `measure.rs`) bakes the `AIRF` chunk (doc 06, 6.3.7);
+`causeway_runtime::air` (`field.rs`, `heli.rs`, `dubins3.rs`, `plane.rs`, `links.rs`) plans on it. Tests in
+`causeway-format/tests/air.rs` and `causeway-build/tests/air.rs` over the air scenes of `causeway_build::acorpus`
+(`air_valley`: beach, a ridge with a pass, a ravine, a 70 m tower, a bridge, a hangar roof, a helipad, an airstrip
+with an aeroplane spawner, spawns and objectives for two teams; `air_open`: no sites, no infantry); goldens in
+`goldens/air.txt` (recorded on x86_64, checked on i686); timings with `cwabench`.
+
+- **Flight field (per air class, on its own grid):** every scene triangle (terrain, collision, water surface) is
+  clipped to each cell square (Sutherland-Hodgman) and the clipped polygon's highest corner kept; heights rounded
+  *up* to a 100 mm quantum. The top is grown by the clearance radius (a disc as per-row sliding-window maxima),
+  raised by the vertical clearance, and held at or above the base floor (sea level + sea clearance, or the
+  clearance over the lowest solid). Tiles whose cells are all empty are not stored. Rows are baked in parallel;
+  the bytes are the same for any thread count (tested; MP_005 1 vs 4 threads identical).
+- **Class parameters:** rotary wing: 2 m cells, clearance radius max(class radius, 10 m) [E], vertical 5 m [E],
+  margin 300 m [B: BF1943 airnav], sea clearance 5 m, ceiling 200 m over the highest top [E]. Fixed wing: 4 m
+  cells, 25 m / 10 m [B], margin 600 m [B], sea clearance 30 m, ceiling + 600 m. DICE stores no helicopter speed,
+  climb or turn rate (round CW-RE2): helicopter speeds and clearances are estimates [E], the pilot heights and the
+  tail-rotor fade are DICE's [D] (below); BFBC2 has no fixed wing, so the aeroplane is
+  BF1943's (turn radius 150 m, climb 0.12 m/m, cruise 60 m [B]; 36.1 m/s, flight-path angle 0.2 [E]).
+- **Spots, lanes, drops:** helipad / deck / airstrip sites first, then a 16 m lattice of open ground (top flat
+  within 1 m over a 15 m radius, not water) with greedy 60 m spacing. Lanes: airnav1943's `choose_lane` ported
+  (take-off run 120 m, length and start candidates, centre line clear 40 m past and 2 m across, rise 0.5 m, wing
+  half-span 6 m, lift-off at 85 m, support drop 3.5 m, climb-out 300 m, approach 400 m); a take-off and a landing
+  lane per airstrip / deck site or spawner of the class; without one, an air entry per team (outside the field on
+  the team's side, heading to the centre). Drops: every objective plus each team's spawn nearest its centroid
+  (radius 30 m, exit 30 m over the ground for helicopters, 60 m for aeroplanes [E]).
+- **Helicopter A*:** state (8 m block, altitude level over the block's floor). Levels: every 10 m up to 230 m in
+  transit; under threat every 5 m up to 20 m, then every 10 m (nap of the earth: a few metres decide whether a
+  ridge masks the aircraft). Moves: one level up or down in place; to each of 8 neighbours at level -1 / 0 / +1 or
+  the lowest level holding the current altitude, valid when the move's mid height clears the floors of the blocks
+  it touches (both side blocks on diagonals). Integer costs: horizontal millimetres x (1000 + band cost x
+  |height - preferred height| / 10 m + exposure) / 1000, climb 2.0 and descent 0.5 per vertical millimetre.
+  **Threat knob:** threatened prefers the floor with band cost 250 per mille and heuristic weight 1.1 (close to the
+  optimum, so the route really takes the cover; expansion cap 800 k); transit prefers 50 m (DICE's
+  `EvasiveAltitude` [D]) with 60 per mille and weight 1.5 (cap 200 k). The weight 1.5 was measured on MP_005 (50
+  routes, uniform 10 m levels): 1.0 gave a median of 13.4 ms, p95 107 ms and 2 routes over the cap; 1.5 gave
+  0.44 ms / 10.6 ms / 0 failures; 2.0 0.21 ms / 1.5 ms but threatened routes rose from 11 m to 21 m over the floor.
+  Under threat with the fine levels, weights 1.1 / 1.2 / 1.3 gave on MP_005 a median of 20 / 7.9 / 4.0 ms and
+  9.0 / 10.5 / 11.4 m over the floor; on MP_006 all three left long routes over a 200 k cap, hence the separate
+  threatened cap. **Exposure hook:** `HeliPlanner::with_exposure(&dyn Exposure)`: `Exposure::cost_per_mille(p)` is
+  charged per metre flown into a block at a level (memoised per state), and string pulling keeps no shortcut more
+  exposed than the points it replaces; CW9 / CW11 plug their known AA / launcher / tank positions in here.
+  `MaskedThreats` is the simple model: each `ThreatSite` (eye point, range, cost) sees a point when the straight
+  line clears the field's solid tops, sampled every field cell. Tested on `air_valley`: a launcher east of the
+  ridge, a threatened route north along the ridge's east foot is in sight at every sample without the hook; with
+  it the plan goes round behind the ridge (longer, higher, in sight at 18 % of its samples). Time-sliced
+  (`HeliPlanner::step(budget)`; any budget split gives the same plan). Smoothing: string pulling against the fine
+  floor, a shortcut taken only if it stays no higher over the floor than the search's points it replaces plus one
+  level spacing (5 m under threat, 10 m in transit; else a threatened route would bridge valleys and match transit),
+  then a centripetal Catmull-Rom spline sampled every 4 m, samples raised onto the floor (a span that still cuts the
+  floor is flown straight). Start or goal below the floor = vertical take-off / landing (`TakeOff`, `Hover`, `Land`
+  points). **DICE pilot values [D]** (round CW-RE2, AI `HelicopterControlConstantData` and the tail-rotor engines):
+  `attack_point` hovers at `AttackHeight` 55 m over a target; point times include the yaw change at the tail
+  rotor's authority, which fades linearly to 30 % (`HorisontalMinEffectMod`) at 95 km/h (yaw rate 1 rad/s at full
+  authority [E]).
+- **Fixed wing:** a cruise surface on 64 m blocks (the floor's block maximum + 60 m, climb-limited to 0.12 m/m by
+  exact max-propagation from the highest blocks, BF1943 airnav's envelope), A* over 8 + 8 knight moves, string
+  pulling, then a **Dubins-airplane** chain: a 2-D Dubins curve with a constant flight-path angle, whole helical
+  turns added at the start (climb) or end (descent) when the height change is beyond the angle's reach (the
+  high-altitude case of Chitsaz and LaValle). The medium-altitude case and radius stretching are not implemented:
+  paths are feasible and at most one turn longer than the optimum. A curve under the floor lifts its end (up to 4
+  times), then a midpoint is put back; remaining violations are counted (0 on MP_005 / MP_006). Take-off: roll,
+  `TakeOff`, climb-out (`Approach`); landing: `Approach` to the lane's outer point, touchdown, roll-out; an attack
+  run ends on a given heading; loiter = a circle of the turn radius sampled every 10 m.
+- **Links to the ground:** `parachute_links` snaps each drop zone onto the foot class's mesh (`LinkStart` in the
+  air, `LinkEnd` on the mesh, link kind 6 `parachute`; `ParachuteLink::then` prepends them to the ground leg);
+  `parachute_at` jumps from any point with a drift cone of 0.3 m per metre of fall (none over water); descent 5 m/s
+  [E]. `pickup_points`: landing spots with the infantry mesh within reach.
+- **Measured (release, one thread unless said):** MP_005 (helicopter class from the scene, the aeroplane added
+  with `--add-plane`): air bake 1.3-1.7 s (helicopter alone 874 ms, 284 ms on 4 threads), `AIRF` 4.0 MB (311
+  tiles, 1.82 M cells, 97 spots, 2 air entries, 10 drops); helicopter layer 6 ms; aeroplane layer 3 ms, 50 / 50,
+  median 0.22 ms, p95 0.64 ms. MP_006: air bake 2.3 s, `AIRF` 5.9 MB; aeroplane median 0.48 ms, p95 1.6 ms.
+  Helicopter, 50 random routes each (25 threatened, 25 transit), all planned:
+
+  | level | threatened median / p95 / max | transit median / p95 / max | mean height over the floor, threatened / transit |
+  |---|---|---|---|
+  | MP_005 | 10.2 / 286 / 426 ms | 0.26 / 2.3 / 7.6 ms | 8.7 / 26.5 m (median) |
+  | MP_006 | 72 / 631 / 2,506 ms | 0.98 / 12 / 60 ms | 9.7 / 28.1 m (median) |
+
+  Before the fine levels (uniform 10 m levels, weight 1.5 for both) threatened routes flew 15 m (MP_005) and 17 m
+  (MP_006) over the floor at a plan median of 0.7 / 4.3 ms. The long threatened searches are the price of the
+  terrain masking: a host runs them time-sliced over frames. Full `cwtool bake` of MP_005 with
+  the air layer, 4 threads: 37.6 s, 317 MB.
+- **SVO decision: not needed.** `measure_overhangs_scene` counts, over the finest ground rasterisation (the scene
+  rasterised again tile by tile, the spans the pre-CW5 tile cache held for every tile; the numbers below were taken
+  from those full caches), columns with a gap of at least
+  2 m between solids, cells where such a gap is a flyable passage (the class height + twice the vertical
+  clearance) and what survives eroding those cells by the clearance radius. MP_005: helicopter 3,312 of 495 k cells
+  overhang (0.67 %), 43 passage cells, **0 usable**; aeroplane 729 / 2 / 0. MP_006: helicopter 5,706 / 712 / 0,
+  aeroplane 1,205 / 11 / 0. Every under-space is narrower than the clearance disc, so the 2.5-D field loses no
+  route on these levels; an SVO stays deferred behind the same layer for a level that measures otherwise.
 
 ## 3.8 The multimodal graph and planner (kept, refined)
 
@@ -497,7 +702,7 @@ learning, which then adjusts each map's scores from results.
 ### 3.10.2 As built (round CW11): the tactical layer
 
 Code: `causeway_build::tactical` (bake: `field`, `sweep`, orchestration), `causeway_runtime::tact` (run time:
-`Tactical`, `cover`, `vfield`, `lanes`, `survey`), format `causeway_format::tact` (`TACT`, doc 06 6.3.7). The
+`Tactical`, `cover`, `vfield`, `lanes`, `survey`), format `causeway_format::tact` (`TACT`, doc 06 6.3.9). The
 tactical class is the finest foot class (infantry); everything is a function of the file and the part states.
 
 - **Visibility field.** The infantry class's fine cache tiles (all of them, during the bake) regrouped into 0.6 m

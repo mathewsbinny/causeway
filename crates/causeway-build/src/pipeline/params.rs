@@ -47,6 +47,17 @@ pub struct ClassParams {
     pub prone: i32,
     /// Maximum step, cell heights (floor).
     pub climb: i32,
+    /// Height subdivisions: the class's cell height over the rasterising class's (1 for a class that rasterises
+    /// itself). Span tops are also kept in these finer units ([`super::field::FieldSpan::top_f`]).
+    pub sub: i32,
+    /// Maximum step in the rasterising class's cell heights (floor): the climb test compares the fine tops, so a
+    /// coarse class sees the true step within one fine cell height (round CW7; before, tops rounded up to the coarse
+    /// cell height made a 0.2 m kerb read 0.4 m for the 0.2 m vehicle cells).
+    pub climb_f: i32,
+    /// The rasterising class's cell height, mm (`cell_h_mm / sub`).
+    pub fine_h_mm: u32,
+    /// Boat classes: the water layer's settings (round CW7), `None` for ground classes.
+    pub water: Option<WaterParams>,
     /// Erosion radius, cells (ceil).
     pub radius: i32,
     /// Wading / fording depth, cell heights (floor).
@@ -64,13 +75,39 @@ pub struct ClassParams {
     pub max_edge: i32,
 }
 
+/// Waterline band above the surface when a boat class has no height, mm (BF1943 seanav's `BAND_ABOVE`, 2 m).
+pub const BAND_ABOVE_DEFAULT_MM: u32 = 2000;
+
+/// A boat class's water-layer settings, in the rasterising class's cell heights (docs/03-techniques.md 3.6.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaterParams {
+    /// Draft: water at least this deep is navigable (ceil).
+    pub draft_f: i32,
+    /// Waterline band above the surface: a solid lower than this over the water blocks the hull (ceil).
+    pub above_f: i32,
+    /// Water shallower than this is [`causeway_format::nav::AREA_SHALLOW`] (slower, costlier): twice the draft.
+    pub shallow_f: i32,
+}
+
 impl ClassParams {
-    /// The settings of a ground class (`gradient_slope`: check the slope on the heightfield, for classes that read
-    /// a finer class's rasterisation).
-    pub fn of(c: &AgentClass, gradient_slope: bool) -> Self {
+    /// The settings of a ground or boat class `c` in the rasterisation group led by `leader` (`c` itself when it
+    /// rasterises: then no gradient slope check and no height subdivision).
+    pub fn of(c: &AgentClass, leader: &AgentClass) -> Self {
+        let gradient_slope = c.id != leader.id;
         let cell = c.cell_mm.max(1);
         let ch = c.cell_h_mm.max(1);
+        let fch = if gradient_slope { leader.cell_h_mm.max(1) } else { ch };
+        let sub = (ch / fch).max(1) as i32;
+        let fine_h_mm = ch / sub as u32;
         let foot = Domain::from_u8(c.domain) == Some(Domain::Foot);
+        let water = (Domain::from_u8(c.domain) == Some(Domain::Boat)).then(|| {
+            let above = if c.height_mm > 0 { c.height_mm } else { BAND_ABOVE_DEFAULT_MM };
+            WaterParams {
+                draft_f: c.water_mm.div_ceil(fine_h_mm) as i32,
+                above_f: above.div_ceil(fine_h_mm) as i32,
+                shallow_f: (2 * c.water_mm).div_ceil(fine_h_mm) as i32,
+            }
+        });
         let ceil_h = |mm: u32| mm.div_ceil(ch) as i32;
         let stand = ceil_h(c.height_mm).max(1);
         let crouch = if foot && c.crouch_height_mm > 0 && c.crouch_height_mm < c.height_mm {
@@ -81,7 +118,9 @@ impl ClassParams {
         let prone = if crouch > 0 && PRONE_HEIGHT_MM < c.crouch_height_mm { ceil_h(PRONE_HEIGHT_MM) } else { 0 };
         let cell_area = cell as u64 * cell as u64;
         let min_area = if foot { MIN_REGION_FOOT_MM2 } else { MIN_REGION_VEHICLE_MM2 };
-        let slope_tan_milli = gradient_slope.then(|| {
+        // Boats: the water is flat; no slope check, and levels within one cell height connect (a surface's fine
+        // heights may differ by a rounding step from column to column).
+        let slope_tan_milli = (gradient_slope && water.is_none()).then(|| {
             let cos = det_cos((c.slope_cdeg as f64 / 100.0).to_radians());
             let sin = (1.0 - cos * cos).max(0.0).sqrt();
             (sin / cos.max(1e-9) * 1000.0).round() as i64
@@ -97,7 +136,15 @@ impl ClassParams {
             stand,
             crouch,
             prone,
-            climb: (c.step_mm / ch) as i32,
+            climb: if water.is_some() { ((c.step_mm / ch) as i32).max(1) } else { (c.step_mm / ch) as i32 },
+            sub,
+            climb_f: if water.is_some() {
+                ((c.step_mm / fine_h_mm) as i32).max(sub)
+            } else {
+                (c.step_mm / fine_h_mm) as i32
+            },
+            fine_h_mm,
+            water,
             radius: c.radius_mm.div_ceil(cell) as i32,
             wade: (c.water_mm / ch) as i32,
             foot,

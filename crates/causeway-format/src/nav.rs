@@ -1,15 +1,19 @@
 //! `.cwnav`: the baked navigation world (docs/06-format.md, section 3).
 //!
 //! Chunks (canonical order): `CLAS`, `PART`, `TILE`, `TCAC`, `PTIL` and `BRCH` (since 1.2, round CW5), `HPA0`
-//! (since 1.1, round CW3), `TACT` (since 1.3, round CW11), `META`. Readers skip
-//! chunks they do not know (the later rounds' `WATR`, `AIRF`, `XLNK`); a different file major version is
-//! refused.
+//! (since 1.1, round CW3), `AIRF` (since 1.3, round CW8: the air layer, written only when the scene has air
+//! classes), `WATR` (since 1.4, round CW7: the water layer's description and transitions, written only when the
+//! scene has boat classes), `TACT` (since 1.5, round CW11: the tactical layer, written when the scene has a foot
+//! class), `META`. Readers skip chunks they do not know (the later rounds' `XLNK`); a different file major version
+//! is refused. Every chunk after `CLAS` is optional, so a reader takes files with any combination of `AIRF`,
+//! `WATR` and `TACT`.
 //!
 //! `TILE` records hold one navmesh tile per (layer, tx, ty), stored raw so they are read in place from the mapped
 //! file. `TCAC` records hold the tile cache (pre-filter spans with part tags; since round CW5 only the tiles that
 //! can change, and payload version 2), compressed with `CWLZ1`, decoded only when a tile is rebuilt. `PTIL` lists
 //! the cache records of each part.
 
+use crate::air::{AIRF, AirData, AirView};
 use crate::brch::{BRCH, BreachRecord};
 use crate::common::{
     AgentClass, CLAS, DestructionGraph, DestructionView, META, PART, check_classes, decode_meta, encode_array,
@@ -23,14 +27,18 @@ use crate::ptil::{PTIL, PartTiles, PartTilesView};
 use crate::sect;
 use crate::tact::{TACT, TactData, TactView};
 use crate::tiles::{OwnedTileRecord, TileKey, TileSet, write_tile_set};
+use crate::watr::{WATR, WaterData, WaterView};
 
 /// File magic.
 pub const MAGIC: [u8; 4] = *b"CWNV";
 /// Format major version this crate reads and writes.
 pub const MAJOR: u16 = 1;
 /// Format minor version this crate writes (1: the `HPA0` abstract graph, round CW3; 2: `PTIL` and cache payload
-/// version 2, round CW5; 3: the `TACT` tactical layer, round CW11).
-pub const MINOR: u16 = 3;
+/// version 2, round CW5; 3: the `AIRF` air layer, round CW8; 4: the `WATR` chunk and coarse cache records in fine
+/// heights (`height_div`), round CW7; 5: the `TACT` tactical layer, round CW11). Every file is written at this
+/// version (since CW7: coarse cache records changed for every bake with vehicle classes, so ground-only files are not
+/// CW5's bytes anyway).
+pub const MINOR: u16 = 5;
 /// `TILE`: navmesh tiles.
 pub const TILE: ChunkId = ChunkId(*b"TILE");
 /// `TCAC`: the tile cache.
@@ -59,6 +67,9 @@ pub const AREA_WALK_ONLY: u8 = 2;
 pub const AREA_SHALLOW: u8 = 3;
 /// Area id (tile-cache spans only): a water surface marker. Not solid; the pipeline measures water depth from it.
 pub const AREA_WATER_SURFACE: u8 = 0x7F;
+/// Area id (tile-cache spans only, since round CW7): a water-blocker solid (a boom, a net: `PieceKind::WaterBlocker`).
+/// Solid for boat classes only; ground classes ignore it.
+pub const AREA_WATER_BLOCKER: u8 = 0x7E;
 
 /// Polygon flag: the clearance fits the class standing (full height).
 pub const POLY_STAND: u16 = 1;
@@ -173,6 +184,9 @@ pub enum LinkKind {
     Breach = 4,
     /// Door.
     Door = 5,
+    /// Parachute: from an air class's drop point down onto the ground mesh (round CW8; made at run time by
+    /// `causeway_runtime::air`, never stored in a `TILE`).
+    Parachute = 6,
 }
 
 impl LinkKind {
@@ -184,6 +198,7 @@ impl LinkKind {
             3 => Self::Drop,
             4 => Self::Breach,
             5 => Self::Door,
+            6 => Self::Parachute,
             _ => return None,
         })
     }
@@ -195,6 +210,7 @@ impl LinkKind {
             Self::Drop => "drop",
             Self::Breach => "breach",
             Self::Door => "door",
+            Self::Parachute => "parachute",
         }
     }
 }
@@ -382,7 +398,9 @@ impl<'a> NavTileView<'a> {
             }
         }
         for l in v.links.iter() {
-            if LinkKind::from_u8(l.kind).is_none() || l.flags & !(LINK_BIDIR | LINK_INACTIVE) != 0 {
+            if matches!(LinkKind::from_u8(l.kind), None | Some(LinkKind::Parachute))
+                || l.flags & !(LINK_BIDIR | LINK_INACTIVE) != 0
+            {
                 return Err(bad("link kind or flags"));
             }
         }
@@ -434,8 +452,10 @@ crate::record! {
     pub struct CacheTileHeader(32) {
         /// Rasterisation group (classes that share one voxelisation).
         layer: u16,
-        /// Reserved, zero.
-        reserved0: u16,
+        /// Height subdivisions (since file 1.4, round CW7): 0 for a record in its own class's cell heights; `k >= 2`
+        /// for a coarse record whose heights are in the rasterising class's cell heights, `k` per cell height of the
+        /// record's class (the climb test then sees the fine heights).
+        height_div: u16,
         /// Tile column.
         tx: i32,
         /// Tile row.
@@ -557,7 +577,7 @@ impl<'a> CacheTileView<'a> {
             return Err(bad("cache header truncated"));
         }
         let h = CacheTileHeader::read(d);
-        if h.reserved0 != 0 || h.reserved1 != 0 {
+        if h.height_div == 1 || h.reserved1 != 0 {
             return Err(bad("cache header reserved field"));
         }
         let ncol = h.width as u32 * h.height as u32 + 1;
@@ -634,6 +654,10 @@ pub struct NavData {
     pub breach: Vec<BreachRecord>,
     /// The abstract graph (`HPA0`, written when not empty).
     pub hpa: HpaData,
+    /// The air layer (`AIRF`, written when not empty).
+    pub air: AirData,
+    /// The water layer's description and transitions (`WATR`, written when not empty).
+    pub water: WaterData,
     /// The tactical layer (`TACT`, written when not empty; round CW11).
     pub tact: TactData,
     /// Provenance.
@@ -656,6 +680,12 @@ impl NavData {
         }
         if !self.hpa.is_empty() {
             w.add(HPA0, 1, 0, self.hpa.encode());
+        }
+        if !self.air.is_empty() {
+            w.add(AIRF, 1, 0, self.air.encode());
+        }
+        if !self.water.is_empty() {
+            w.add(WATR, 1, 0, self.water.encode());
         }
         if !self.tact.is_empty() {
             w.add(TACT, 1, 0, self.tact.encode());
@@ -684,6 +714,10 @@ pub struct NavView<'a> {
     pub part_tiles: Option<PartTilesView<'a>>,
     /// Breach candidates (empty if the file has none).
     pub breach: Records<'a, BreachRecord>,
+    /// The air layer, if the file has one.
+    pub air: Option<AirView<'a>>,
+    /// The water layer's description and transitions, if the file has them.
+    pub water: Option<WaterView<'a>>,
     /// The tactical layer, if the file has one (round CW11).
     pub tact: Option<TactView<'a>>,
 }
@@ -722,6 +756,13 @@ impl<'a> NavView<'a> {
             }
             None => None,
         };
+        let air = match container.chunk(AIRF) {
+            Some(c) => {
+                c.require_major(1)?;
+                Some(AirView::parse(c)?)
+            }
+            None => None,
+        };
         if let Some(m) = container.chunk(META) {
             decode_meta(m)?;
         }
@@ -739,6 +780,14 @@ impl<'a> NavView<'a> {
             }
             None => Records::empty(),
         };
+        let water = match container.chunk(WATR) {
+            Some(c) => {
+                c.require_major(1)?;
+                let ids: Vec<u16> = classes.iter().map(|c| c.id).collect();
+                Some(WaterView::parse(c, &ids)?)
+            }
+            None => None,
+        };
         let tact = match container.chunk(TACT) {
             Some(c) => {
                 c.require_major(1)?;
@@ -746,7 +795,14 @@ impl<'a> NavView<'a> {
             }
             None => None,
         };
-        let v = Self { container, classes, parts, tiles, cache, hpa, part_tiles, breach, tact };
+        let v = Self { container, classes, parts, tiles, cache, hpa, part_tiles, breach, air, water, tact };
+        if let Some(a) = &v.air {
+            for k in a.classes.iter() {
+                if !v.classes.iter().any(|c| c.id == k.class && c.layer == k.layer && c.domain == k.domain) {
+                    return Err(malformed(AIRF, "air class not in CLAS"));
+                }
+            }
+        }
         for r in v.tiles.iter() {
             if r.payload_version != NAV_TILE_VERSION || r.codec != crate::tiles::CODEC_NONE {
                 return Err(malformed(TILE, "tile payload version or codec"));
@@ -797,6 +853,8 @@ impl<'a> NavView<'a> {
             part_tiles: self.part_tiles.map(|p| p.to_owned_index()).unwrap_or_default(),
             breach: self.breach.to_vec(),
             hpa: self.hpa.map(|h| h.to_owned_data()).unwrap_or_default(),
+            air: self.air.map(|a| a.to_owned_data()).unwrap_or_default(),
+            water: self.water.map(|w| w.to_owned_data()).unwrap_or_default(),
             tact: self.tact.map(|t| t.to_owned_data()).unwrap_or_default(),
             meta: self.meta(),
         }

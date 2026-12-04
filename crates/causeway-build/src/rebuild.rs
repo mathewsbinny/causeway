@@ -62,6 +62,7 @@ impl Rebuilder {
         // Breach links exactly as the bake places them (crate::bake): the tile's compact heightfield under the
         // current states against the one with every breach open.
         if !breach.is_empty()
+            && p.water.is_none()
             && let Some(open) = field_of(p, src, h.tx, h.ty, PartStates(open_states))
         {
             let open = compact::build(p, &open);

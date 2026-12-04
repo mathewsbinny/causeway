@@ -1,4 +1,4 @@
-//! `TACT`: the tactical layer of a bake (docs/06-format.md 6.3.7, round CW11; docs/03-techniques.md 3.10).
+//! `TACT`: the tactical layer of a bake (docs/06-format.md 6.3.9, round CW11; docs/03-techniques.md 3.10).
 //!
 //! One chunk for the tactical class (the first foot class): cover points along the navmesh boundary, observer
 //! points (4 m samples and polygon centroids) grouped into clusters, cluster-pair visibility as sparse sets with

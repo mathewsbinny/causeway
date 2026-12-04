@@ -170,7 +170,7 @@ pub fn decode(d: &[u8]) -> Result<CacheTile, FormatError> {
         return Err(bad("cache header truncated"));
     }
     let h = CacheTileHeader::read(d);
-    if h.reserved0 != 0 || h.reserved1 != 0 {
+    if h.height_div == 1 || h.reserved1 != 0 {
         return Err(bad("cache header reserved field"));
     }
     let mut lens = [0usize; STREAMS];

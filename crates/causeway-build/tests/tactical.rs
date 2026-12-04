@@ -4,10 +4,10 @@
 //! doors, and the danger overlay.
 
 use causeway_build::rebuild::Rebuilder;
-use causeway_build::{BakeOptions, bake, bake_states, tcorpus};
+use causeway_build::{BakeOptions, bake, bake_states, tcorpus, wcorpus};
 use causeway_format::NavView;
 use causeway_format::tact::{CHOKE_LADDER, CHOKE_PORTAL, COVER_FULL, COVER_HALF, ROLE_MG, ROLE_SNIPER};
-use causeway_runtime::tact::{CROUCH, Cover, CoverQuery, DangerCost, STAND, Tactical, Vantage, VantageQuery};
+use causeway_runtime::tact::{CROUCH, Cover, CoverQuery, DangerCost, LaneCost, STAND, Tactical, Vantage, VantageQuery};
 use causeway_runtime::{AgentClassId, AreaCosts, NavEvent, PlanOptions, RebuildBudget, World};
 
 const INF: AgentClassId = AgentClassId(0);
@@ -167,4 +167,34 @@ fn danger_overlay_prices_exposed_ground() {
     let plain = w.find_path_with(INF, a, b, &PlanOptions::default(), base).unwrap();
     let danger = w.find_path_with(INF, a, b, &PlanOptions::default(), d).unwrap();
     assert!(danger.cost > plain.cost, "danger {} plain {}", danger.cost, plain.cost);
+}
+
+#[test]
+fn overlays_compose_with_boat_classes() {
+    // A water scene (round CW7): the tactical layer loads beside WATR, and the infantry overlays leave the boat
+    // class's costs alone while an overlay built for the boat class still plans.
+    let (nav, _) = bake(&wcorpus::pier().to_bytes(), BakeOptions::default()).unwrap();
+    let v = NavView::open(&nav).unwrap();
+    assert!(v.tact.is_some() && v.water.is_some());
+    let w = World::load(&nav).unwrap();
+    let t = Tactical::load(&w).unwrap();
+    const BOAT: AgentClassId = AgentClassId(3);
+    let (a, b) = ([30.0, 35.0, 0.0], [80.0, 35.0, 0.0]);
+    let boat = AreaCosts::for_class(&w.class(BOAT).unwrap());
+    let plain = w.find_path_with(BOAT, a, b, &PlanOptions::default(), boat).unwrap();
+    let inf = AreaCosts::for_class(&w.class(INF).unwrap());
+    let d_inf = DangerCost::new(&t, &w, INF, boat, 5000, STAND).unwrap();
+    let p = w.find_path_with(BOAT, a, b, &PlanOptions::default(), d_inf).unwrap();
+    assert_eq!(p.cost, plain.cost, "an infantry overlay changed a boat plan");
+    let d_boat = DangerCost::new(&t, &w, BOAT, boat, 5000, STAND).unwrap();
+    let p = w.find_path_with(BOAT, a, b, &PlanOptions::default(), d_boat).unwrap();
+    assert!(p.cost >= plain.cost);
+    // A lane overlay for infantry on top of a danger overlay: composes and plans.
+    if let Some(i) = (0..t.lane_count() as u32).next() {
+        let lane = t.lane(i).unwrap();
+        let d = DangerCost::new(&t, &w, INF, inf, 1000, CROUCH).unwrap();
+        let lc = LaneCost::new(&w, &lane, INF, d, 4000).unwrap();
+        let (s0, g0) = (lane.points[0].0, lane.points.last().unwrap().0);
+        assert!(w.find_path_with(INF, s0, g0, &PlanOptions::default(), lc).is_ok());
+    }
 }

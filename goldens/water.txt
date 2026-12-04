@@ -1,0 +1,9 @@
+# causeway water goldens: <scene> links=<beach,dock,seat counts> windows=<boat plan windows> points=<trajectory points> hash=<hash128 of the .cwnav, the plans and nothing else>
+# Fixed boat plans per water scene (window by window) and the WATR transition counts; recorded on x86_64, checked on i686.
+# One-way ratchet: any change fails the tests until re-recorded with CAUSEWAY_BLESS_REASON="<why>".
+# change: CW7: first record of the boat plans and water transition counts
+# change: CW7 merge with CW8: every .cwnav is written at minor 1.4 (WATR + fine coarse records), so file hashes change; counts unchanged
+# change: CW11 merged with CW7/CW8/CW-RE2: every .cwnav is written at minor 1.5 and carries the TACT tactical layer (cover, observer clusters and visibility, perches, lanes, chokes, visibility field), BAKER_VERSION tag tact-1, META adds tact_report; navmesh tiles, cache, HPA0, AIRF and WATR unchanged
+beach links=beach:4,dock:0,seat:0 windows=1 points=128 hash=dd5e31ce6dfe99c9928b97f76e2c31ed
+pier links=beach:0,dock:8,seat:2 windows=2 points=183 hash=5a02dd2b8acaf87ad0a0975c19989722
+river links=beach:6,dock:0,seat:0 windows=1 points=115 hash=b4c07fdffdd827be6a4b26e998d78da7

@@ -5,7 +5,9 @@
 //! leader's (and whose origin is the same) joins its group and reads the leader's cache tiles at its own coarser
 //! cells ([`crate::pipeline::field::downsample`]), so the expensive rasterisation runs once (docs/03-techniques.md
 //! 3.1). Every class then builds its navmesh tiles with [`crate::pipeline::tile_from_cache`] and gets its links
-//! ([`crate::links`]). Boats and aircraft are later rounds (CW7, CW8).
+//! ([`crate::links`]). Boat classes join a group the same way and bake their water layer
+//! ([`crate::pipeline::field::water`], round CW7); [`crate::water`] then writes `WATR` (the water settings, bodies
+//! and transition links) from the finished world. Air classes get the air layer (`AIRF`, [`crate::air`], round CW8).
 //!
 //! Deterministic: tiles are processed in (ty, tx) order and written sorted by (layer, ty, tx), all inputs are read
 //! in file order, no hash maps feed the output, and `META` holds no clocks. The parallel path (feature `parallel`)
@@ -23,7 +25,7 @@ use causeway_format::tact::CoverPoint;
 use causeway_format::{FormatError, OwnedTileRecord};
 
 use crate::links::{self, BreachCandidate};
-use crate::pipeline::field::{FineGrid, PartStates, coarse_cache, has_parts};
+use crate::pipeline::field::{FineGrid, PartStates, coarse_cache, has_parts, has_water};
 use crate::pipeline::params::ClassParams;
 use crate::pipeline::{Source, TileStats, tile_from_cache};
 use crate::raster::{Grid, Tri, rasterise_tile, scene_tris};
@@ -31,7 +33,7 @@ use crate::tactical;
 
 /// The baker's identity, part of every `.cwnav` source hash: bump the algorithm tag when output bytes change.
 pub const BAKER_VERSION: &str =
-    concat!("causeway-build ", env!("CARGO_PKG_VERSION"), " navmesh-1 hpa-1 cache-2 tact-1");
+    concat!("causeway-build ", env!("CARGO_PKG_VERSION"), " navmesh-2 hpa-1 cache-3 water-1 tact-1");
 
 /// Bake options.
 #[derive(Clone, Copy, Debug)]
@@ -85,6 +87,12 @@ pub struct BakeReport {
     pub hpa_entrances: u64,
     /// Abstract-graph intra-tile edges.
     pub hpa_edges: u64,
+    /// Beach landing points (`WATR`, round CW7).
+    pub beach_links: u32,
+    /// Dock boarding points.
+    pub dock_links: u32,
+    /// Boat spawner seat links.
+    pub seat_links: u32,
 }
 
 impl BakeReport {
@@ -93,7 +101,7 @@ impl BakeReport {
         format!(
             "tiles={} polys={} verts={} detail_tris={} links={} breach={} bad_tri={} raster_tiles={} \
              raster_spans={} cache_tiles={} spans={} tagged={} inactive={} overflow={} cache_raw={} cache_stored={} \
-             hpa_entrances={} hpa_edges={}",
+             hpa_entrances={} hpa_edges={} beach={} dock={} seats={}",
             self.tiles,
             self.polys,
             self.verts,
@@ -111,7 +119,10 @@ impl BakeReport {
             self.cache_raw_bytes,
             self.cache_stored_bytes,
             self.hpa_entrances,
-            self.hpa_edges
+            self.hpa_edges,
+            self.beach_links,
+            self.dock_links,
+            self.seat_links
         )
     }
 }
@@ -130,7 +141,7 @@ pub fn source_hash(scene_bytes: &[u8]) -> [u8; 16] {
 pub fn ground_groups(classes: &[AgentClass]) -> Vec<(AgentClass, Vec<AgentClass>)> {
     let mut ground: Vec<AgentClass> = classes
         .iter()
-        .filter(|c| matches!(Domain::from_u8(c.domain), Some(Domain::Foot | Domain::GroundVehicle)))
+        .filter(|c| matches!(Domain::from_u8(c.domain), Some(Domain::Foot | Domain::GroundVehicle | Domain::Boat)))
         .copied()
         .collect();
     ground.sort_by_key(|c| (c.cell_mm, c.cell_h_mm, c.id));
@@ -149,7 +160,7 @@ pub fn ground_groups(classes: &[AgentClass]) -> Vec<(AgentClass, Vec<AgentClass>
     groups
 }
 
-fn tile_jobs(g: &Grid, tris: &[Tri]) -> Vec<((i32, i32), Vec<u32>)> {
+pub(crate) fn tile_jobs(g: &Grid, tris: &[Tri]) -> Vec<((i32, i32), Vec<u32>)> {
     if tris.is_empty() {
         return Vec::new();
     }
@@ -297,7 +308,7 @@ pub fn class_plan(classes: &[AgentClass]) -> Vec<(AgentClass, ClassParams, Agent
     let mut out = Vec::new();
     for (leader, members) in ground_groups(classes) {
         for c in members {
-            out.push((c, ClassParams::of(&c, c.id != leader.id), leader));
+            out.push((c, ClassParams::of(&c, &leader), leader));
         }
     }
     out
@@ -385,14 +396,21 @@ pub fn bake_timed(
         }
         for c in members {
             let own = c.id == leader.id;
-            let p = ClassParams::of(c, !own);
+            let p = ClassParams::of(c, leader);
             let (src, mut list): (Source<'_>, BTreeSet<(i32, i32)>) = if own {
                 (Source::Own(&map), map.keys().map(|&(tx, ty)| (ty, tx)).collect())
             } else {
                 let fg =
                     FineGrid { cell_mm: leader.cell_mm, cell_h_mm: leader.cell_h_mm, tile: leader.tile_cells as i32 };
                 let k = (c.cell_mm / leader.cell_mm.max(1)) as i32;
-                let list = coarse_tiles(&p, fg.tile, k, &map);
+                // A boat class only bakes where there is water (round CW7).
+                let list = if p.water.is_some() {
+                    let wet: BTreeMap<(i32, i32), &CacheTile> =
+                        map.iter().filter(|(_, t)| has_water(t)).map(|(&k, &t)| (k, t)).collect();
+                    coarse_tiles(&p, fg.tile, k, &wet)
+                } else {
+                    coarse_tiles(&p, fg.tile, k, &map)
+                };
                 // Coarse cache tiles for the coarse tiles over destructible spans (round CW5).
                 let near: Vec<(i32, i32)> =
                     list.iter().copied().filter(|&(ty, tx)| window_touches(&p, fg.tile, k, tx, ty, &tagged)).collect();
@@ -411,7 +429,8 @@ pub fn bake_timed(
                 list.insert((ty, tx));
             }
             let mut breach: BTreeMap<(i32, i32), Vec<BreachCandidate>> = BTreeMap::new();
-            for cand in &cands {
+            // Breach links are for ground classes (a boat crosses no wall).
+            for cand in cands.iter().filter(|_| p.water.is_none()) {
                 breach.entry(links::tile_of(&p, cand.center[0], cand.center[1])).or_default().push(*cand);
             }
             let job = ClassJob { class: *c, p, src, breach };
@@ -487,10 +506,23 @@ pub fn bake_timed(
     let first = nav.to_bytes();
     let world = causeway_runtime::World::load_without_hpa(&first)?;
     nav.hpa = causeway_runtime::hpa::bake(&world);
+    // The water layer's description and transitions (WATR, round CW7), from the finished navmeshes.
+    let (water, wr) = crate::water::water_data(&s, &world, &nav.classes);
+    nav.water = water;
     drop(world);
     report.hpa_entrances = nav.hpa.entrances.len() as u64;
     report.hpa_edges = nav.hpa.edges.len() as u64;
+    report.beach_links = wr.beach;
+    report.dock_links = wr.dock;
+    report.seat_links = wr.seats;
     meta.push(("report".to_string(), report.line()));
+    // The air layer (round CW8): only scenes with air classes get it, and only their source hash carries its tag.
+    let (air, air_report) = crate::air::bake_air(&s, opts.threads);
+    if !air.is_empty() {
+        nav.air = air;
+        nav.source_hash = crate::air::source_hash(scene_bytes);
+        meta.push(("air_report".to_string(), air_report.line()));
+    }
     // The tactical layer (TACT) from the world with its abstract graph (lanes plan over it).
     if let (Some(tc), Some(field)) = (tclass, &tfield) {
         let t0 = std::time::Instant::now();

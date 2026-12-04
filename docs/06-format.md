@@ -1,9 +1,14 @@
 # 6. On-disk formats, as built (round CW1)
 
 Round CW1, 2026-12-03. The code is `crates/causeway-format`; this page is the spec it implements. Both files are
-little-endian, Z-up, metres. Format version **1.0** for `.cwscene`, **1.3** for `.cwnav` (1.1, round CW3: the `HPA0`
+little-endian, Z-up, metres. Format version **1.0** for `.cwscene`, **1.5** for `.cwnav` (1.1, round CW3: the `HPA0`
 abstract graph, 6.3.4; 1.2, round CW5: the `PTIL` and `BRCH` chunks, 6.3.5 / 6.3.6, and tile-cache payload
-version 2, 6.3.2; 1.3, round CW11: the `TACT` tactical layer, 6.3.7; older readers skip the chunks).
+version 2, 6.3.2; 1.3, round CW8: the `AIRF` chunk, 6.3.7, written only for scenes with air classes; 1.4, round
+CW7: the `WATR` chunk, 6.3.8, written only for scenes with boat classes, and coarse cache records in fine heights,
+6.3.2; 1.5, round CW11: the `TACT` tactical layer, 6.3.9, written for scenes with a foot class). Every file is
+written at 1.5; all chunks after `CLAS` are optional, so a reader takes files with any combination of `AIRF`, `WATR`
+and `TACT`. Older readers skip the chunks they do not know, and refuse a 1.4 coarse record's `height_div` as a
+reserved field instead of misreading it.
 
 Design rules (the user's refinements of 2026-12-03):
 
@@ -128,9 +133,11 @@ and state exist, reserved fields zero.
 | `PTIL` | 6.3.5 | part -> tile-cache records (written with the cache; after `TCAC`) | CW5 (file 1.2) |
 | `BRCH` | 6.3.6 | breach candidates (written when there are any; after `PTIL`) | CW5 (file 1.2) |
 | `HPA0` | 6.3.4 | abstract graph for HPA* (written when there are navmesh tiles; before `META`) | CW3 |
-| `TACT` | 6.3.7 | tactical layer: cover, observer clusters and visibility, perches, lanes, chokes, visibility field (written when the scene has a foot class; after `HPA0`) | CW11 (file 1.3) |
+| `AIRF` | 6.3.7 | air layer: flight fields, landing spots, lanes, drop zones (written when the scene has air classes; after `HPA0`, before `WATR`) | CW8 (file 1.3) |
+| `WATR` | 6.3.8 | the water layer's settings per boat class, the water bodies, the water transition links (written when the scene has water or boat classes; after `AIRF`, before `TACT`) | CW7 (file 1.4) |
+| `TACT` | 6.3.9 | tactical layer: cover, observer clusters and visibility, perches, lanes, chokes, visibility field (written when the scene has a foot class; after `WATR`, before `META`) | CW11 (file 1.5) |
 | `META` | 6.4.3 | provenance, no clocks | CW1 |
-| `WATR`, `AIRF`, `XLNK` | reserved ids | water layer, flight field, transitions | CW7-CW9 |
+| `XLNK` | reserved id | multimodal transitions | CW9 |
 
 ### 6.3.1 Navmesh tile payload (`TILE` record, payload version 1)
 
@@ -175,8 +182,10 @@ Semantics as baked by CW2's ground pipeline (`causeway_build::pipeline`):
 
 ### 6.3.2 Tile-cache payload (`TCAC` record, payload version 1 and 2, compressed)
 
-Header (32 B): `layer u16, reserved u16, tx i32, ty i32, width u16, height u16, border u16, reserved u16,
-origin_z i32, span_count u32, overflow_count u32`. The grid is the tile plus `border` cells on every side
+Header (32 B): `layer u16, height_div u16, tx i32, ty i32, width u16, height u16, border u16, reserved u16,
+origin_z i32, span_count u32, overflow_count u32`. `height_div` (since file 1.4; reserved and 0 before): 0 for a
+record in its own class's cell heights; `k >= 2` for a coarse record whose `origin_z` and span heights are in the
+rasterising class's cell heights, `k` per cell height of the record's class (1 is invalid). The grid is the tile plus `border` cells on every side
 (`border = ceil(radius / cell) + 3` of the rasterising class). Sections: `width * height + 1` u32 column prefix
 indices (the spans of column `c` are `spans[col[c]..col[c+1]]`), spans, overflow tags.
 
@@ -191,7 +200,8 @@ The overflow list is kept in the format and is empty in CW2's bakes. Water surfa
 
 `SpanPart` (8 B): `span u32, part u16, state u8, reserved u8`, sorted by span.
 
-Area ids: 0 not walkable (too steep, no-nav, ladder geometry), 1 ground, 2 walk-only, `0x7F` water surface marker.
+Area ids: 0 not walkable (too steep, no-nav, ladder geometry), 1 ground, 2 walk-only, `0x7E` water blocker (since
+CW7: a `WaterBlocker` piece, solid for boat classes only, never merged with other spans), `0x7F` water surface marker.
 
 **Since CW5 (file 1.2):**
 
@@ -201,7 +211,11 @@ Area ids: 0 not walkable (too steep, no-nav, ladder geometry), 1 ground, 2 walk-
   class's own grid (its tile plus border, its cell heights): each column holds the spans of the `k * k` fine cells
   under it, every state, quantised outwards to coarse heights and not merged, exact duplicates dropped; `origin_z`
   is the lowest bottom. The rebuild merges the active ones as the bake downsamples the fine tiles (same result).
-  Static tiles have no record.
+  Static tiles have no record. **Since file 1.4 (round CW7)** a coarse record keeps the fine heights: `origin_z`
+  and the spans are in the rasterising class's cell heights (header `height_div` = the ratio), exact fine duplicates
+  dropped; the rebuild quantises them outward exactly as the bake's downsampling, and the climb test and the water
+  layer read the fine heights (docs/03-techniques.md 3.6.2). A boat class's tiles touching a destructible span get
+  coarse records the same way (a destroyed pier or bridge changes its water layer).
 - *Payload version 2* (entry version 2; version 1 is still read): the 32-byte header (counts filled in), five u32
   stream lengths, the overflow `SpanPart`s, then five LEB128 streams: (1) counts: spans per column minus the left
   column's (else the one above, else 0), zigzag; (2) bottoms: `smin` minus a prediction, zigzag; (3) heights:
@@ -216,9 +230,12 @@ Area ids: 0 not walkable (too steep, no-nav, ladder geometry), 1 ground, 2 walk-
 ### 6.3.3 Source hash
 
 `FNV-1a-128("causeway-bake\0" || len64 || baker version || len64 || scene file bytes)` with
-`BAKER_VERSION = "causeway-build <crate version> navmesh-1 hpa-1 cache-2"` (CW1: `raster-1`; CW2: `navmesh-1`; CW3:
-`hpa-1`; CW5: `cache-2`). The scene bytes hold the classes and bake settings,
+`BAKER_VERSION = "causeway-build <crate version> navmesh-2 hpa-1 cache-3 water-1"` (CW1: `raster-1`; CW2: `navmesh-1`;
+CW3: `hpa-1`; CW5: `cache-2`; CW7: `navmesh-2` (fine-height climb test, boat layers), `cache-3` (fine coarse records,
+water blockers), `water-1` (`WATR`)). The scene bytes hold the classes and bake settings,
 so the hash covers scene + settings + baker. The algorithm tag is bumped whenever the baker's output bytes change.
+A scene with air classes (CW8) adds the air tag after the baker version (`... || len64 || "air-1" || len64 || scene
+bytes`); ground-only scenes hash as before, so their goldens did not change.
 
 ### 6.3.4 Abstract graph (`HPA0`, chunk version 1.0, since file 1.1)
 
@@ -265,7 +282,59 @@ half_thick f32, long f32, zmin f32, reserved u32`, strictly ascending by part. O
 with the footprint of its intact pieces; the bake and the run-time rebuild place a tile's breach links from these
 and the tile's compact heightfields (current states against all breaches open), so they agree.
 
-### 6.3.7 Tactical layer (`TACT`, chunk version 1.0, since file 1.3)
+### 6.3.7 Air layer (`AIRF`, chunk version 1.0, since file 1.3, round CW8)
+
+Payload: a 16-byte header (`class_count`, `spot_count`, `lane_count`, `drop_count`; u32 each), four sections at
+16-byte boundaries, then a tile set (6.4.0) of field tiles keyed by (class layer, tx, ty), records raw, payload
+version 1:
+
+| Section | Record |
+|---|---|
+| classes | `AirClassRec` (64 B): `class u16, layer u16, domain u8 (3 rotary, 4 fixed wing), flags u8, tile_cells u16, cell_mm u32, quantum_mm u32, origin_mm [i32; 3], tx0 i32, ty0 i32, tiles_x u32, tiles_y u32, clear_r_mm u32, clear_v_mm u32, empty_floor u16, reserved u16, ceiling_mm i32, reserved u32`, sorted by class |
+| spots | `AirSpot` (32 B): `kind u8 (0 helipad, 1 open ground, 2 deck, 3 airstrip), flags u8, class u16, id u32, pos [i32; 3]` (world mm, the touchdown point), `radius_mm u32, yaw_cdeg i32, reserved u32` |
+| lanes | `AirLane` (48 B): `kind u8 (0 take-off, 1 landing, 2 air entry), flags u8 (1 clear, 2 carried, 4 turned), team u8, reserved u8, class u16, reserved u16, site u32 (u32::MAX for air entries), start, end, outer [i32; 3]` (world mm; outer = climb-out point, approach point, or the start again) |
+| drops | `AirDrop` (32 B): `kind u8 (0 objective, 1 spawn), team u8, class u16, id u32 (seed), ground [i32; 3], radius_mm u32, exit_agl_mm u32, reserved u32` |
+
+A field tile: `AirTileHeader` (16 B: `class u16, reserved u16, tx i32, ty i32, cells u16, reserved u16`), then
+`top` (u16 per cell), `floor` (u16 per cell) and `flags` (u8 per cell: 1 water, 2 terrain), each section at a
+16-byte boundary, cells row by row (x fastest). Heights are `quantum_mm` steps above `origin_mm[2]`; `top` 0 means
+no solid. A tile that is not stored has top 0 and floor `empty_floor` in every cell.
+
+Validated at open: canonical layout and exact length, classes sorted and each one an air class of `CLAS` with the
+same layer and domain, spots / lanes / drops naming a listed class with known kinds and flags and zero reserved
+fields, tiles inside their class's tile range with the class's size and class id. Link kind 6 (`parachute`) exists
+for run-time waypoints from the air layer; it is refused inside navmesh tiles. `AIRF` arrived in file 1.3; since
+round CW7 every file is written as 1.4 (6.3.8).
+
+### 6.3.8 Water layer (`WATR`, chunk version 1.0, since file 1.4, round CW7)
+
+The water layer itself is navmesh: each boat class (domain 2) bakes `TILE` records in its own layer, polygons at
+the water surface (area 1 open water, 3 shallow: less than twice the draft deep), so corridors, `HPA0`, the vehicle
+planner and run-time rebuilds treat it like any class (docs/03-techniques.md 3.6.2). `WATR` holds what the tiles do
+not. Payload: a 16-byte header (`class_count`, `body_count`, `link_count`, reserved; u32 each), then three sections
+at 16-byte boundaries, padded to 16:
+
+| Section | Record |
+|---|---|
+| classes | `WaterClass` (32 B): `class u16, layer u16, draft_mm u32, above_mm u32` (waterline band above the surface), `shallow_mm u32, radius_mm u32` (shore buffer), `link_first u32, link_count u32, polys u32` (water polygons at bake time); sorted by class id, link ranges contiguous in class order and covering every link |
+| bodies | `WaterLevel` (32 B): `body u32` (scene water body id), `kind u8` (0 sea, 1 river, 2 pond), `reserved u8, reserved u16, surface_mm i32` (highest surface vertex), `min_mm [i32; 2], max_mm [i32; 2]` (plan bounds), `reserved u32`; scene order |
+| links | `WaterLink` (48 B), below; grouped by boat class |
+
+**`WaterLink`** (48 B), a transition between a boat class's water layer and a foot class's navmesh, for the
+multimodal planner (CW9): `kind u8` (1 beach landing point, 2 dock / pier boarding point, 3 boat spawner seat),
+`flags u8` (1 board: foot -> boat, 2 alight: boat -> foot, 4 the land point is on the foot class's largest island at
+bake time, 8 the water point is off the water layer: a spawner pose in the shore buffer), `seat u8` (kind 3; else
+`0xFF`), `reserved u8, boat_class u16, foot_class u16, site u32` (scene site id of the dock / spawner, else
+`0xFFFFFFFF`), `body u32` (index into the bodies section), `water [i32; 3]` mm (where the boat stops), `yaw_mrad
+i32` (the boat's heading there, counter-clockwise from +x: bow to the shore, along the dock edge, the spawner's
+forward = site yaw + pi / 2), `land [i32; 3]` mm (the foot class's point, on its navmesh), `radius_mm u32` (beach: the
+bow's reach from the water point; dock: the plan gap between water and land points; seat: the seat's entry radius).
+Order within a class: beaches (by distance bow -> land, then shore order, thinned to one per 25 m), docks (per site,
+one per 10 m), seats (per spawner, per seat). Validated at open: layout, class ids in `CLAS`, link ranges, kinds,
+flags, bodies, reserved fields. The links are baked against the intact world; a host re-snaps them onto the
+current meshes after destruction (CW9).
+
+### 6.3.9 Tactical layer (`TACT`, chunk version 1.0, since file 1.5, round CW11)
 
 Baked from the finished world by `causeway_build::tactical` (doc 03, 3.10.2); read in place by
 `causeway_runtime::tact::Tactical`. Positions are world millimetres; directions are unit plan vectors times 30000
@@ -363,5 +432,9 @@ table: deterministic on every platform.
   refused, malformed contents with valid checksums refused, unknown chunks skipped and kept, major / minor version
   rules, 16-byte alignment of chunks, records and tile sections, the codec (property test with a fixed seed,
   corrupt and truncated blocks never panic), corpus loading, hot-swap with revisions.
+- `goldens/air.txt` (CW8): per air scene the `AIRF` hash and counts and a hash of fixed helicopter and aeroplane
+  plans; recorded on x86_64, checked on i686 (`tests/air.rs`). `cwabench [<file.cwscene>] [--overhangs]
+  [--add-plane] [--pairs N] [--seed S] [--threads N] [--weight W] [--plan-cell M] [--threat-cost C]`: air bake and
+  plan timings, the overhang measurement over the whole scene with `--overhangs`.
 - `scripts/ci.ps1`: fmt, clippy `-D warnings`, the tests on x86_64, the parallel feature, and the run-time crates'
   tests on `i686-pc-windows-msvc`.
