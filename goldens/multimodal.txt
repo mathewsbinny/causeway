@@ -1,5 +1,6 @@
 # causeway bake goldens: <scene> scene=<hash128 of .cwscene> nav=<hash128 of .cwnav> ...
 # One-way ratchet: any byte change fails the tests until re-recorded with a reason.
 # change: CW9: multimodal planner goldens (mm_coast, air_valley)
-air_valley plans=foot+heli+parachute+foot,foot+plane+parachute+foot,parachute+foot hash=41ef946965f9b62118bef9b27399bf1f
+# change: CW14: step climb rounded up (0.28 m read as 0.3 not 0.2), detail edge samples + Lawson flips + on-side samples (t_tactics mound 3.0 m -> 0.38 m), runtime portals also checked on detail heights
+air_valley plans=foot+heli+parachute+foot,foot+plane+parachute+foot,parachute+foot hash=6ecf83a994f3752bc2e7007278592a34
 mm_coast plans=foot+ground+foot,foot+ground+foot+boat+foot,swim+foot hash=8cc5a37d9280fe72c54c4cfccad12c5f

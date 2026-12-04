@@ -238,22 +238,32 @@ impl NavGraph {
         (0..self.polys.len()).filter(|&i| find(&mut self.parent, i) == i).count()
     }
 
+    /// Each polygon's island: the index of its group's first polygon (round CW14's botmeasure).
+    pub fn island_roots(&mut self) -> Vec<usize> {
+        (0..self.polys.len()).map(|i| find(&mut self.parent, i)).collect()
+    }
+
+    /// Twice a polygon's area in square cells (exact).
+    fn twice_cells(p: &WPoly) -> i128 {
+        let n = p.cells.len();
+        (0..n)
+            .map(|i| {
+                let (a, b) = (p.cells[i], p.cells[(i + 1) % n]);
+                a[0] as i128 * b[1] as i128 - b[0] as i128 * a[1] as i128
+            })
+            .sum::<i128>()
+    }
+
+    /// One polygon's area in square millimetres (exact, from the cell coordinates).
+    pub fn poly_area_mm2(&self, i: usize) -> u64 {
+        let cell2 = self.class.cell_mm as i128 * self.class.cell_mm as i128;
+        self.polys.get(i).map_or(0, |p| (Self::twice_cells(p) * cell2 / 2) as u64)
+    }
+
     /// Walkable area in square millimetres (exact, from the cell coordinates).
     pub fn area_mm2(&self) -> u64 {
         let cell2 = self.class.cell_mm as i128 * self.class.cell_mm as i128;
-        let twice: i128 = self
-            .polys
-            .iter()
-            .map(|p| {
-                let n = p.cells.len();
-                (0..n)
-                    .map(|i| {
-                        let (a, b) = (p.cells[i], p.cells[(i + 1) % n]);
-                        a[0] as i128 * b[1] as i128 - b[0] as i128 * a[1] as i128
-                    })
-                    .sum::<i128>()
-            })
-            .sum();
+        let twice: i128 = self.polys.iter().map(Self::twice_cells).sum();
         (twice * cell2 / 2) as u64
     }
 

@@ -1,9 +1,22 @@
 //! Detail meshes and BV trees (docs/03-techniques.md 3.2 steps 5-6).
 //!
-//! Detail: per polygon, a fan over its vertices, refined by inserting heightfield samples (every
-//! [`DETAIL_STEP`](super::params::DETAIL_STEP) cells, at least two cells inside the polygon) whose floor is more than
-//! one cell height off the current triangles, worst first, each splitting the triangle that holds it. Edges are not
-//! sampled, so neighbouring polygons agree on their shared edges. Integer arithmetic throughout.
+//! Detail: per polygon, a fan over its vertices, refined first along its edges, then inside; every insertion is
+//! followed by Lawson flips (round CW14), so the triangles stay near Delaunay rather than fanning into slivers.
+//!
+//! - **Edges** (round CW14): the floor under each edge's lattice points (every [`EDGE_STEP`] cells or more), as
+//!   [`edge_samples`] reads it, simplified Douglas-Peucker style to the points more than one cell height off the
+//!   straight edge, each splitting the triangle on that edge. The samples are a function of the edge's two ends and
+//!   the floor only (taken in a fixed direction), so two polygons sharing an edge add the same points, and the two
+//!   sides of a tile portal, whose vertices differ, both follow the floor within the error. Before, edges were not
+//!   sampled: a long edge across a slope interpolated its ends and two tiles' edges along one border disagreed by
+//!   metres (2 m on `t_tactics`' mound), which also kept portals from connecting.
+//! - **Inside**: heightfield samples (every [`DETAIL_STEP`](super::params::DETAIL_STEP) cells, at least two cells
+//!   inside the polygon) whose floor is more than one cell height off the current triangles, worst first, each
+//!   splitting the triangle that holds it, or the two triangles beside the side it lies on (round CW14: samples on a
+//!   side were skipped, so a square polygon's fan diagonal, which runs through the sample lattice, was never refined
+//!   and stayed a straight line across `t_tactics`' mound, 3 m under the ground).
+//!
+//! Integer arithmetic throughout.
 //!
 //! BV tree: Detour's layout, median split on the longest axis, leaves are polygons, an internal node's index is
 //! minus its escape offset (the subtree's node count).
@@ -15,10 +28,150 @@ use super::mesh::PolyMesh;
 use super::params::{DETAIL_MAX_ERROR, DETAIL_STEP};
 
 /// Most samples added per polygon (keeps detail indices below 256 with the polygon's own vertices).
-pub const MAX_DETAIL_VERTS: usize = 48;
+pub const MAX_DETAIL_VERTS: usize = 249;
+/// Edge lattice points are read at least this many cells apart.
+pub const EDGE_STEP: i64 = 3;
+/// Most samples kept per edge.
+pub const MAX_EDGE_SAMPLES: usize = 12;
+/// An edge sample takes the floor nearest the straight edge's height within this many cell heights.
+pub const EDGE_REACH: i64 = 25;
+
+fn gcd(a: i64, b: i64) -> i64 {
+    if b == 0 { a.abs() } else { gcd(b, a % b) }
+}
+
+/// The floor at a vertex lattice point (x, y) (tile-local cells, a cell corner) nearest to height `est`: per
+/// adjacent column the span nearest `est` within [`EDGE_REACH`], the highest of those (as contour corners take it).
+fn corner_floor(ch: &Compact, x: i64, y: i64, est: i64) -> Option<i64> {
+    let b = ch.border as i64;
+    let mut best: Option<i64> = None;
+    for (dx, dy) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
+        let (cx, cy) = (x + b + dx, y + b + dy);
+        if cx < 0 || cy < 0 || cx >= ch.n as i64 || cy >= ch.n as i64 {
+            continue;
+        }
+        let near = ch
+            .col(cx as i32, cy as i32)
+            .map(|i| ch.spans[i].y as i64)
+            .filter(|&h| (h - est).abs() <= EDGE_REACH)
+            .min_by_key(|&h| ((h - est).abs(), h));
+        if let Some(h) = near {
+            best = Some(best.map_or(h, |q: i64| q.max(h)));
+        }
+    }
+    best
+}
+
+/// The samples of the edge `a` -> `b` (tile-local cells; z in cell heights): points strictly between the ends, as
+/// (parameter from `a` in lattice steps, point), in order from `a`; and the lattice step count. The same two ends
+/// give the same points whichever way the edge runs.
+pub fn edge_samples(ch: &Compact, a: [i64; 3], b: [i64; 3]) -> (i64, Vec<(i64, [i64; 3])>) {
+    let flip = (b[0], b[1]) < (a[0], a[1]);
+    let (p, q) = if flip { (b, a) } else { (a, b) };
+    let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+    let g = gcd(dx, dy);
+    if g < 2 {
+        return (g.max(1), Vec::new());
+    }
+    let (ux, uy) = (dx / g, dy / g);
+    let unit2 = ux * ux + uy * uy;
+    let mut stride = 1i64;
+    while stride * stride * unit2 < EDGE_STEP * EDGE_STEP {
+        stride += 1;
+    }
+    // (k, height) along p -> q, ends included
+    let mut line: Vec<(i64, i64)> = vec![(0, p[2])];
+    let mut k = stride;
+    while k < g {
+        let est = (p[2] * (g - k) + q[2] * k).div_euclid(g);
+        if let Some(h) = corner_floor(ch, p[0] + ux * k, p[1] + uy * k, est) {
+            line.push((k, h));
+        }
+        k += stride;
+    }
+    line.push((g, q[2]));
+    // Douglas-Peucker on the height profile: keep the worst point while it is more than one cell height off.
+    let mut keep = vec![false; line.len()];
+    let last = line.len() - 1;
+    keep[0] = true;
+    keep[last] = true;
+    let mut stack = vec![(0usize, last)];
+    let mut kept = 0usize;
+    while let Some((i0, i1)) = stack.pop() {
+        if i1 <= i0 + 1 || kept >= MAX_EDGE_SAMPLES {
+            continue;
+        }
+        let ((k0, z0), (k1, z1)) = (line[i0], line[i1]);
+        let span = k1 - k0;
+        let mut worst: Option<(i64, usize)> = None;
+        for (j, &(kj, zj)) in line.iter().enumerate().take(i1).skip(i0 + 1) {
+            let err = (zj * span - (z0 * (k1 - kj) + z1 * (kj - k0))).abs();
+            if err > super::params::DETAIL_MAX_ERROR * span && worst.is_none_or(|(e, _)| err > e) {
+                worst = Some((err, j));
+            }
+        }
+        if let Some((_, j)) = worst {
+            keep[j] = true;
+            kept += 1;
+            stack.push((j, i1));
+            stack.push((i0, j));
+        }
+    }
+    let mut out: Vec<(i64, [i64; 3])> = line
+        .iter()
+        .zip(&keep)
+        .filter(|&(&(k, _), &on)| on && k > 0 && k < g)
+        .map(|(&(k, z), _)| {
+            let t = if flip { g - k } else { k };
+            (t, [p[0] + ux * k, p[1] + uy * k, z])
+        })
+        .collect();
+    out.sort_by_key(|x| x.0);
+    (g, out)
+}
 
 fn cross(a: [i64; 2], b: [i64; 2], c: [i64; 2]) -> i64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
+}
+
+/// Whether `d` lies strictly inside the circle through the counter-clockwise `a`, `b`, `c` (plan view).
+fn in_circle(a: [i64; 3], b: [i64; 3], c: [i64; 3], d: [i64; 3]) -> bool {
+    let r = |p: [i64; 3]| {
+        let (x, y) = ((p[0] - d[0]) as i128, (p[1] - d[1]) as i128);
+        (x, y, x * x + y * y)
+    };
+    let ((ax, ay, aw), (bx, by, bw), (cx, cy, cw)) = (r(a), r(b), r(c));
+    ax * (by * cw - bw * cy) - ay * (bx * cw - bw * cx) + aw * (bx * cy - by * cx) > 0
+}
+
+/// Lawson flips from the sides in `stack` (each the side u -> v of a triangle holding the point just added): a side
+/// whose triangle across has its far corner inside this triangle's circle is flipped, and the two sides beyond are
+/// checked in turn. Polygon edges have no triangle across and stay. Keeps the detail triangles near Delaunay, so
+/// they do not degrade into slivers between the lattice samples that could refine them.
+fn legalise(pts: &[[i64; 3]], tris: &mut [[usize; 3]], mut stack: Vec<(usize, usize)>) {
+    let mut guard = 0usize;
+    while let Some((u, v)) = stack.pop() {
+        guard += 1;
+        if guard > 64 * tris.len() + 64 {
+            break;
+        }
+        let find = |tris: &[[usize; 3]], a: usize, b: usize| {
+            tris.iter().enumerate().find_map(|(ti, t)| (0..3).find(|&s| t[s] == a && t[(s + 1) % 3] == b).map(|s| (ti, s)))
+        };
+        let (Some((t1, s1)), Some((t2, s2))) = (find(tris, u, v), find(tris, v, u)) else { continue };
+        let w = tris[t1][(s1 + 2) % 3];
+        let o = tris[t2][(s2 + 2) % 3];
+        let xy = |i: usize| [pts[i][0], pts[i][1]];
+        // the quad must be strictly convex across the new diagonal w - o
+        let (cu, cv) = (cross(xy(w), xy(o), xy(u)), cross(xy(w), xy(o), xy(v)));
+        if !((cu > 0 && cv < 0) || (cu < 0 && cv > 0)) || !in_circle(pts[u], pts[v], pts[w], pts[o]) {
+            continue;
+        }
+        tris[t1] = [u, o, w];
+        tris[t2] = [o, v, w];
+        stack.push((u, o));
+        stack.push((o, v));
+    }
 }
 
 /// The detail of every polygon: meshes, vertices (tile-local cells), triangles.
@@ -34,6 +187,51 @@ pub fn build(m: &PolyMesh, ch: &Compact, reg: &[u16]) -> (Vec<DetailMesh>, Vec<[
         // All points: polygon vertices first, then added samples.
         let mut pts: Vec<[i64; 3]> = pv.clone();
         let mut tris: Vec<[usize; 3]> = (1..nv - 1).map(|k| [0, k, k + 1]).collect();
+        // Edge samples: (edge, parameter) of every point past the corners.
+        let mut on_edge: Vec<(usize, i64)> = Vec::new();
+        let mut edge_len: Vec<i64> = Vec::with_capacity(nv);
+        let mut edge_pts: Vec<Vec<(i64, [i64; 3])>> = Vec::with_capacity(nv);
+        for e in 0..nv {
+            let (g, smp) = edge_samples(ch, pv[e], pv[(e + 1) % nv]);
+            edge_len.push(g);
+            edge_pts.push(smp);
+        }
+        // a point's parameter on edge e (corners: 0 at e, the edge's length at e + 1)
+        let param = |on_edge: &[(usize, i64)], i: usize, e: usize| -> Option<i64> {
+            if i == e {
+                Some(0)
+            } else if i == (e + 1) % nv {
+                Some(edge_len[e])
+            } else if i >= nv {
+                on_edge.get(i - nv).filter(|x| x.0 == e).map(|x| x.1)
+            } else {
+                None
+            }
+        };
+        for (e, smp) in edge_pts.iter().enumerate() {
+            for &(t, q) in smp {
+                if pts.len() - nv >= MAX_DETAIL_VERTS {
+                    break;
+                }
+                let k = pts.len();
+                // the triangle whose side on edge e holds parameter t
+                let hit = tris.iter().enumerate().find_map(|(ti, tr)| {
+                    (0..3).find_map(|s| {
+                        let (u, v) = (tr[s], tr[(s + 1) % 3]);
+                        let (pu, pw) = (param(&on_edge, u, e)?, param(&on_edge, v, e)?);
+                        (pu.min(pw) < t && t < pu.max(pw)).then_some((ti, s))
+                    })
+                });
+                let Some((ti, s)) = hit else { continue };
+                pts.push(q);
+                on_edge.push((e, t));
+                let tr = tris[ti];
+                let (u, v, w) = (tr[s], tr[(s + 1) % 3], tr[(s + 2) % 3]);
+                tris[ti] = [u, k, w];
+                tris.push([k, v, w]);
+                legalise(&pts, &mut tris, vec![(w, u), (v, w)]);
+            }
+        }
         // Candidate samples.
         let (minx, maxx) = (pv.iter().map(|v| v[0]).min().unwrap_or(0), pv.iter().map(|v| v[0]).max().unwrap_or(0));
         let (miny, maxy) = (pv.iter().map(|v| v[1]).min().unwrap_or(0), pv.iter().map(|v| v[1]).max().unwrap_or(0));
@@ -66,8 +264,8 @@ pub fn build(m: &PolyMesh, ch: &Compact, reg: &[u16]) -> (Vec<DetailMesh>, Vec<[
         // Insert the worst sample while it is off by more than the error.
         let mut used = vec![false; cand.len()];
         while pts.len() - nv < MAX_DETAIL_VERTS {
-            // (error numerator, denominator, candidate, triangle)
-            let mut best: Option<(i64, i64, usize, usize)> = None;
+            // (error numerator, denominator, candidate, triangle, side the sample lies on: 3 = inside)
+            let mut best: Option<(i64, i64, usize, usize, usize)> = None;
             for (ci, c) in cand.iter().enumerate() {
                 if used[ci] {
                     continue;
@@ -82,26 +280,58 @@ pub fn build(m: &PolyMesh, ch: &Compact, reg: &[u16]) -> (Vec<DetailMesh>, Vec<[
                     let wa = cross([bb[0], bb[1]], [cc[0], cc[1]], q);
                     let wb = cross([cc[0], cc[1]], [a[0], a[1]], q);
                     let wc = cross([a[0], a[1]], [bb[0], bb[1]], q);
-                    if wa <= 0 || wb <= 0 || wc <= 0 {
+                    // On a side (one weight zero) counts: samples on a fan diagonal are otherwise never taken.
+                    if wa < 0 || wb < 0 || wc < 0 || [wa, wb, wc].iter().filter(|&&x| x == 0).count() > 1 {
                         continue;
                     }
+                    // the side (from corner s to s + 1) the sample lies on
+                    let side = if wc == 0 {
+                        0
+                    } else if wa == 0 {
+                        1
+                    } else if wb == 0 {
+                        2
+                    } else {
+                        3
+                    };
                     let err = (c[2] * d - (wa * a[2] + wb * bb[2] + wc * cc[2])).abs();
                     if err > DETAIL_MAX_ERROR * d
-                        && best.is_none_or(|(e, dd, _, _)| (err as i128) * (dd as i128) > (e as i128) * (d as i128))
+                        && best.is_none_or(|(e, dd, ..)| (err as i128) * (dd as i128) > (e as i128) * (d as i128))
                     {
-                        best = Some((err, d, ci, ti));
+                        best = Some((err, d, ci, ti, side));
                     }
                     break;
                 }
             }
-            let Some((_, _, ci, ti)) = best else { break };
+            let Some((_, _, ci, ti, side)) = best else { break };
             used[ci] = true;
             let k = pts.len();
             pts.push(cand[ci]);
-            let [a, bb, cc] = tris[ti];
-            tris[ti] = [a, bb, k];
-            tris.push([bb, cc, k]);
-            tris.push([cc, a, k]);
+            let tr = tris[ti];
+            if side == 3 {
+                let [a, bb, cc] = tr;
+                tris[ti] = [a, bb, k];
+                tris.push([bb, cc, k]);
+                tris.push([cc, a, k]);
+                legalise(&pts, &mut tris, vec![(a, bb), (bb, cc), (cc, a)]);
+            } else {
+                // On the side u -> v: split this triangle and the one across the side (samples keep a margin from
+                // the polygon's edges, so the side is inside and has a neighbour).
+                let (u, v, w) = (tr[side], tr[(side + 1) % 3], tr[(side + 2) % 3]);
+                tris[ti] = [u, k, w];
+                tris.push([k, v, w]);
+                let across = tris.iter().enumerate().find_map(|(tj, t)| {
+                    (0..3).find(|&s| t[s] == v && t[(s + 1) % 3] == u).map(|s| (tj, s))
+                });
+                let mut sides = vec![(w, u), (v, w)];
+                if let Some((tj, s)) = across {
+                    let o = tris[tj][(s + 2) % 3];
+                    tris[tj] = [v, k, o];
+                    tris.push([k, u, o]);
+                    sides.extend([(u, o), (o, v)]);
+                }
+                legalise(&pts, &mut tris, sides);
+            }
         }
         let vert_base = dverts.len() as u32;
         let tri_base = dtris.len() as u32;
@@ -112,7 +342,7 @@ pub fn build(m: &PolyMesh, ch: &Compact, reg: &[u16]) -> (Vec<DetailMesh>, Vec<[
             let mut flags = 0u8;
             for e in 0..3 {
                 let (u, v) = (t[e], t[(e + 1) % 3]);
-                if u < nv && v < nv && (v == (u + 1) % nv) {
+                if (0..nv).any(|pe| param(&on_edge, u, pe).is_some() && param(&on_edge, v, pe).is_some()) {
                     flags |= DETAIL_EDGE_BOUNDARY << e;
                 }
             }

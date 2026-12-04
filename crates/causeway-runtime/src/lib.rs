@@ -506,6 +506,24 @@ impl<'a> World<'a> {
         Some(to32([x, y, m.poly_height(&t, i, &g, x, y)]))
     }
 
+    /// A polygon's area in plan, square metres (round CW14's botmeasure weighs islands by area).
+    pub fn poly_area(&self, p: PolyRef) -> Option<f64> {
+        let m = self.meshes.get(p.class as usize)?;
+        if !m.is_live(p.id) {
+            return None;
+        }
+        let (poly, t, _) = query::poly_rec(self, m, p.id)?;
+        let g = m.poly_geo(&t, &poly);
+        let v = g.verts();
+        let twice: f64 = (0..v.len())
+            .map(|i| {
+                let (a, b) = (v[i], v[(i + 1) % v.len()]);
+                a[0] * b[1] - b[0] * a[1]
+            })
+            .sum();
+        Some(twice.abs() / 2.0)
+    }
+
     /// The tile key of a polygon.
     pub fn tile_of(&self, p: PolyRef) -> Option<TileKey> {
         let m = self.meshes.get(p.class as usize)?;

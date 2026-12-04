@@ -414,7 +414,8 @@ pub fn resolve_links(
 }
 
 /// Compute a slot's connections: shared edges, portals matched by overlap with the live neighbour tiles (same
-/// grid line, overlapping span, heights within the class's step + 2 cell heights at the overlap's middle), and
+/// grid line, overlapping span, heights within the class's step + 2 cell heights at the overlap's middle, on the
+/// corners' straight edges or on the detail surfaces), and
 /// the links of nearby slots that start or end in it.
 pub fn build_conns(m: &ClassMesh<'_>, st: &Store<'_, '_>, si: u32) -> (Vec<u32>, Vec<Conn>) {
     let s = &m.slots[si as usize];
@@ -478,8 +479,21 @@ pub fn build_conns(m: &ClassMesh<'_>, st: &Store<'_, '_>, si: u32) -> (Vec<u32>,
                     |w: P3| ((w[along] * 1000.0 - m.geo.origin_mm[along] as f64) / m.geo.cell_mm as f64).round() as i64;
                 let za = z_at(la, lb, va[2], vb[2]);
                 let zb = z_at(wl(wa), wl(wb), wa[2], wb[2]);
+                // Round CW14: the corners' straight line can be metres off the floor on a slope where the two tiles
+                // chose different vertices along their border; the detail surfaces (sampled along their edges)
+                // follow the floor, so the two sides are compared there too.
                 if (za - zb).abs() > climb {
-                    continue;
+                    let tm = if lb == la { 0.5 } else { (mid - la as f64) / (lb - la) as f64 };
+                    let q = lerp(va, vb, tm);
+                    let zda = m.poly_height(&t, pi, &g, q[0], q[1]);
+                    let nt = st.view(nslot);
+                    let zdb = nt.polys.get(npi as usize).map(|np| {
+                        let ng = m.poly_geo(&nt, &np);
+                        m.poly_height(&nt, npi as usize, &ng, q[0], q[1])
+                    });
+                    if zdb.is_none_or(|zdb| (zda - zdb).abs() > climb) {
+                        continue;
+                    }
                 }
                 // The overlap on this polygon's edge, oriented va -> vb.
                 let tt = |l: i64| if lb == la { 0.0 } else { (l - la) as f64 / (lb - la) as f64 };

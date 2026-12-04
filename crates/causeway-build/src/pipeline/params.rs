@@ -45,12 +45,12 @@ pub struct ClassParams {
     pub crouch: i32,
     /// Prone clearance, cell heights (0 = none).
     pub prone: i32,
-    /// Maximum step, cell heights (floor).
+    /// Maximum step, cell heights (rounded up for ground classes, CW14; floor for boats).
     pub climb: i32,
     /// Height subdivisions: the class's cell height over the rasterising class's (1 for a class that rasterises
     /// itself). Span tops are also kept in these finer units ([`super::field::FieldSpan::top_f`]).
     pub sub: i32,
-    /// Maximum step in the rasterising class's cell heights (floor): the climb test compares the fine tops, so a
+    /// Maximum step in the rasterising class's cell heights (rounded up, CW14): the climb test compares the fine tops, so a
     /// coarse class sees the true step within one fine cell height (round CW7; before, tops rounded up to the coarse
     /// cell height made a 0.2 m kerb read 0.4 m for the 0.2 m vehicle cells).
     pub climb_f: i32,
@@ -136,12 +136,16 @@ impl ClassParams {
             stand,
             crouch,
             prone,
-            climb: if water.is_some() { ((c.step_mm / ch) as i32).max(1) } else { (c.step_mm / ch) as i32 },
+            // Rounded up (round CW14): two surfaces a true step apart can read up to one cell height more once their
+            // tops are quantised, so rounding down rejected real steps (DICE's 0.28 m infantry step read 0.2 m, and a
+            // 0.28 m door threshold closed a house). Rounding up accepts every step up to the class's and, at worst,
+            // one cell height more.
+            climb: if water.is_some() { ((c.step_mm / ch) as i32).max(1) } else { c.step_mm.div_ceil(ch) as i32 },
             sub,
             climb_f: if water.is_some() {
                 ((c.step_mm / fine_h_mm) as i32).max(sub)
             } else {
-                (c.step_mm / fine_h_mm) as i32
+                c.step_mm.div_ceil(fine_h_mm) as i32
             },
             fine_h_mm,
             water,

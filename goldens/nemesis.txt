@@ -1,10 +1,11 @@
 # causeway x nemesis scenario goldens (round CW12): <scenario> ticks=<run> hash=<nemesis final state hash> <measurements>
 # One-way ratchet: any change fails the tests until re-recorded with a reason.
 # change: CW12: nemesis bots on causeway worlds, seven headless scenarios (recorded on x86_64)
-boat_beach_landing ticks=926 hash=5929a6a5eefa45de legs=foot+boat+foot ashore_at=777 ashore=(224.5,36.8) boat=(224.5,36.8)
+# change: CW14: step climb rounded up (0.28 m read as 0.3 not 0.2), detail edge samples + Lawson flips + on-side samples (t_tactics mound 3.0 m -> 0.38 m), runtime portals also checked on detail heights
+boat_beach_landing ticks=926 hash=4a09f928c9e968de legs=foot+boat+foot ashore_at=777 ashore=(224.5,36.8) boat=(224.5,36.8)
 breach_wall ticks=89 hash=8377183258d4eefe cross_x=13.07 arrive=89 round_cross_x=8.61 round_arrive=111 round_hash=b6a717ded997407d replans_world=1
-helicopter_pickup ticks=882 hash=f2bc48785021694e legs=foot+heli+parachute+foot boarded_at=159 out_at=596 out=(379.6,305.8,22.0) landings=1
-parachute_objective ticks=1895 hash=7eb8ddb6b8a43a21 legs=foot+plane+parachute+foot jump=(442.9,335.0,88.9) land=(420.4,300.6) land_off=0.7 max_z=89.0
-sniper_perch ticks=2148 hash=ae444f3c99ccfdb1 a=perch0@254 b=perch5@717 a_z=10.3 held=1247,1432 relocated=perch4@2148
+helicopter_pickup ticks=883 hash=feb479620c9bdc87 legs=foot+heli+parachute+foot boarded_at=159 out_at=596 out=(379.6,305.8,22.0) landings=1
+parachute_objective ticks=1896 hash=0a73a410153137c1 legs=foot+plane+parachute+foot jump=(442.9,335.0,88.9) land=(420.4,300.6) land_off=0.8 max_z=89.0
+sniper_perch ticks=2176 hash=589caa8ba0b27f14 a=perch0@254 b=perch5@717 a_z=10.3 held=1247,1460 relocated=perch2@2176
 squads_lanes ticks=1451 hash=9f9e020c71e79aa3 doors=3 squad_doors=1,2,0 lanes=3 overlap_mean=0.161 overlaps=0.034,0.241,0.207 no_lanes_doors=2 no_lanes_overlap_mean=0.550 no_lanes_ticks=1343 no_lanes_hash=d436f9c5e7b9e078
 walk_drive_dismount ticks=976 hash=a6858a5a75f1e800 legs=foot+ground+foot seated_at=62 car_x=217.4 plans=1 replans=0

@@ -4,10 +4,11 @@
 # change: CW3: first query goldens (A* / HPA* paths, nearest, raycasts per corpus scene; default costs; 4 m / 8 m snap)
 # change: CW5: tile cache keeps only tiles with destructible spans (fine) plus coarse cache records for the vehicle classes' tiles over them, cache payload version 2 (predicted delta streams; CWLZ1 on top), PTIL part->cache index and BRCH breach candidates (file minor 1.2), report adds raster_tiles / raster_spans, BAKER_VERSION tag cache-2; navmesh tiles, links and HPA0 unchanged; new corpus scene destructible_bridge
 # change: CW7: vehicle layers' climb and slope tests on the fine (rasterisation) heights, so a 0.2 m kerb no longer reads 0.4 m; boat water layers baked (layer 3) with WATR; coarse cache records in fine heights; water blockers rasterised; report adds beach/dock/seats; baker tag navmesh-2 cache-3 water-1; infantry layers unchanged
-bridge queries=75 ok=35 hpa_entrances=9 hpa_edges=42 hash=b6461587d808822800f61dfc006e3fa3
-destructible_bridge queries=75 ok=35 hpa_entrances=9 hpa_edges=42 hash=63ccd3b937f5ad1fd233d4a460fdcda1
+# change: CW14: step climb rounded up (0.28 m read as 0.3 not 0.2), detail edge samples + Lawson flips + on-side samples (t_tactics mound 3.0 m -> 0.38 m), runtime portals also checked on detail heights
+bridge queries=75 ok=35 hpa_entrances=9 hpa_edges=42 hash=3831c4b63b08654848896614eb6c0cdb
+destructible_bridge queries=75 ok=35 hpa_entrances=9 hpa_edges=42 hash=4ecf6b5103f2abdb492f38b39794ac1d
 destructible_wall queries=75 ok=75 hpa_entrances=6 hpa_edges=26 hash=259f0c93bfc72f48d8bef8e6df653ad2
 house queries=75 ok=73 hpa_entrances=6 hpa_edges=26 hash=3f8f18c20836995dfc31b83b88c2d102
 ladder queries=75 ok=27 hpa_entrances=0 hpa_edges=0 hash=03af1e31d272b43ec9f45bac4b752690
-shore queries=75 ok=49 hpa_entrances=4 hpa_edges=18 hash=5bb2fa6f15c3cc74d42e8cd292d38bdf
-stairs queries=75 ok=75 hpa_entrances=6 hpa_edges=26 hash=7f3344102877676cf757155838d049a2
+shore queries=75 ok=49 hpa_entrances=4 hpa_edges=18 hash=e4e6733d19fbb32da07839896e79fa01
+stairs queries=75 ok=75 hpa_entrances=6 hpa_edges=26 hash=d4b727f452d564581ebf9eec571f964a
