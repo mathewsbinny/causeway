@@ -135,16 +135,107 @@ pub struct VehicleSpec {
     pub slope_min_factor: f64,
     /// Turning in place, rad/s (tracked) [E]; 0 for wheeled.
     pub pivot_rate: f64,
+    /// The minimum turning radius against speed [D]: (speed m/s, radius m of the vehicle's centre) points, speeds
+    /// ascending, linear between them and flat past the last; empty: no speed dependence (tracked, boat, `car`).
+    /// Sampled from DICE's `SteeringSensitivity` tables (`hypot(L / tan(pi S(v)), L / 2)`, the widest member of the
+    /// class at each point); the speed profile keeps |curvature| <= 1 / r(v) (`max_speed_for_curvature`).
+    pub turn_radius: &'static [(f64, f64)],
 }
 
+/// The jeep class's r(v): the widest of HMMWV / Vodnik / Cobra / CAV at each DICE table speed (km/h in comments).
+/// 0-15 km/h Vodnik 0.2 (36 deg) on 3.12 m; 30-55 CAV 0.15; 58 CAV 0.144; 66 CAV 0.123; 68-75 CAV 0.12; 90 CAV 0.1.
+const JEEP_TURN_RADIUS: [(f64, f64); 9] = [
+    (0.0, 4.57),
+    (4.167, 4.57),  // 15
+    (8.333, 5.75),  // 30
+    (15.278, 5.75), // 55
+    (16.111, 6.06), // 58
+    (18.333, 7.02), // 66
+    (18.889, 7.31), // 68
+    (20.833, 7.31), // 75
+    (25.0, 8.86),   // 90
+];
+
+/// The quad's r(v) (1.69 m wheelbase): its table rises with speed, so it turns tighter when moving (0.1 at 0 km/h,
+/// 0.131 at 5, 0.15 at 8, 0.157 at 10, 0.2 at 22-45, 0.18 at 50, 0.15 from 55).
+const QUAD_TURN_RADIUS: [(f64, f64); 8] = [
+    (0.0, 5.26),
+    (1.389, 3.95),  // 5
+    (2.222, 3.42),  // 8
+    (2.778, 3.25),  // 10
+    (6.111, 2.47),  // 22
+    (12.5, 2.47),   // 45
+    (13.889, 2.79), // 50
+    (15.278, 3.42), // 55
+];
+
 impl VehicleSpec {
+    /// The minimum turning radius at speed `v` (m/s) from `turn_radius`; 0 when the class has no table.
+    pub fn turn_radius_at(&self, v: f64) -> f64 {
+        let t = self.turn_radius;
+        if t.is_empty() {
+            return 0.0;
+        }
+        if v <= t[0].0 {
+            return t[0].1;
+        }
+        for k in 1..t.len() {
+            let (v1, r1) = t[k];
+            if v <= v1 {
+                let (v0, r0) = t[k - 1];
+                return r0 + (v - v0) * (r1 - r0) / (v1 - v0);
+            }
+        }
+        t[t.len() - 1].1
+    }
+
+    /// The highest speed in [0, `top`] at which a curvature `k` (1/m) can be driven, r(v) <= 1 / |k|; `top` when the
+    /// class has no table or the curve is straight. A curve tighter than every r(v) gets the highest speed of the smallest
+    /// radius (the lattice never asks for one: its radius is at least the low-speed minimum). Only + - * / are used.
+    pub fn max_speed_for_curvature(&self, k: f64, top: f64) -> f64 {
+        let t = self.turn_radius;
+        if t.is_empty() || k == 0.0 || top <= 0.0 {
+            return top;
+        }
+        let r_need = 1.0 / k.abs();
+        let last = t[t.len() - 1];
+        if top >= last.0 && last.1 <= r_need {
+            return top;
+        }
+        // Segments from the fastest down: the first feasible point found is the highest one.
+        for i in (0..t.len() - 1).rev() {
+            let (v0, r0) = t[i];
+            if v0 > top {
+                continue;
+            }
+            let hi = if t[i + 1].0 < top { t[i + 1].0 } else { top };
+            let r_hi = self.turn_radius_at(hi);
+            if r_hi <= r_need {
+                return hi;
+            }
+            if r0 <= r_need {
+                // r rises from r0 <= r_need to r_hi > r_need: the crossing.
+                return v0 + (r_need - r0) * (hi - v0) / (r_hi - r0);
+            }
+        }
+        // Nothing feasible: the highest speed of the smallest radius.
+        let mut best = t[0];
+        for &p in t {
+            if p.1 <= best.1 {
+                best = p;
+            }
+        }
+        if best.0 < top { best.0 } else { top }
+    }
+
     /// Light four-wheelers (HMMWV, Vodnik, Cobra, CAV; the `light_vehicle` class). Reach 0.8 m from DICE's wheel
     /// layout (HMMWV: wheels 3.67 m apart, radius 0.475 m: body >= 4.62 m, half 2.31 m beyond the 1.5 m disc);
     /// slope grip 20-35 deg (DICE), drive force zero at 35 deg [D].
     ///
-    /// Turning radius 4.6 m [D]: the widest of the class at 10 km/h, centre of the vehicle (front wheels'
+    /// Lattice radius 4.6 m [D]: the class's low-speed minimum (0-15 km/h), centre of the vehicle (front wheels'
     /// `SteeringSensitivity` x pi, wheelbase from the wheel transforms): Vodnik 0.2 = 36 deg on 3.12 m: 4.57 m;
-    /// Cobra 0.25 on 3.84 m: 4.29 m; CAV 0.2 on 2.84 m: 4.16 m; HMMWV 0.25 on 3.67 m: 4.10 m.
+    /// Cobra 0.25 on 3.84 m: 4.29 m; CAV 0.2 on 2.84 m: 4.16 m; HMMWV 0.25 on 3.67 m: 4.10 m. Faster, r(v) widens
+    /// to 5.75 m at 30 km/h and 8.86 m at 90 km/h (`JEEP_TURN_RADIUS`): the speed profile slows for tight curves.
     ///
     /// Speeds [E], below DICE's bounds [D]: forward <= 46.8 m/s (HMMWV at `RpmMax` 5000 in gear 4, 1.4 x 3.8,
     /// wheel 0.475 m; Vodnik / Cobra 54.1, CAV 49.0), reverse <= 10.9 m/s (HMMWV, reverse gear 1: -6).
@@ -160,12 +251,15 @@ impl VehicleSpec {
         slope_zero_deg: 35.0,
         slope_min_factor: 0.0,
         pivot_rate: 0.0,
+        turn_radius: &JEEP_TURN_RADIUS,
     };
     /// The quad bike (`light_vehicle` class). Its body (wheels 1.69 m apart, radius 0.32 m: >= 2.33 m long) fits
     /// in the 1.5 m disc, so reach 0; slope grip 20-45 deg (DICE), drive force zero at 45 deg [D].
     ///
-    /// Turning radius 3.3 m [D]: `SteeringSensitivity` rises with speed (0.1 at 0, 0.15 at 8, 0.2 at 22 km/h); at
-    /// 10 km/h 0.157 = 28.3 deg on the 1.69 m wheelbase: 3.25 m at the centre. Speeds [E], below DICE's bounds [D]:
+    /// Lattice radius 3.3 m [D]: `SteeringSensitivity` rises with speed (0.1 at 0, 0.15 at 8, 0.2 at 22 km/h), so the
+    /// quad's smallest radius (2.47 m) needs 22-45 km/h, where the lateral limit forbids it; the lattice uses r(10
+    /// km/h): 0.157 = 28.3 deg on the 1.69 m wheelbase, 3.25 m at the centre, drivable from about 9.5 km/h to 54
+    /// km/h (`QUAD_TURN_RADIUS`); above 54 km/h the profile slows it. Speeds [E], below DICE's bounds [D]:
     /// forward <= 33.5 m/s (`RpmMax` 5000, gear 3 2.0 x 2.5, wheel 0.32 m), reverse <= 11.2 m/s.
     pub const QUAD: Self = Self {
         name: "quad",
@@ -179,6 +273,7 @@ impl VehicleSpec {
         slope_zero_deg: 45.0,
         slope_min_factor: 0.0,
         pivot_rate: 0.0,
+        turn_radius: &QUAD_TURN_RADIUS,
     };
     /// Main battle tanks (M1A2, T-90; the `heavy_vehicle` class, DICE's 2.5 m Kynapse radius). Reach 1.6 m from
     /// DICE's track wheels (M1A2: 7.30 m between the end wheels, radius 0.48 m: >= 8.26 m long, half 4.13 m beyond
@@ -199,6 +294,7 @@ impl VehicleSpec {
         slope_zero_deg: 45.0,
         slope_min_factor: 0.0,
         pivot_rate: 0.6,
+        turn_radius: &[],
     };
     /// Tracked APCs (M3A3 Bradley, BMD-3, AA BMD-3; `heavy_vehicle`). Reach 0.8 m from DICE's track wheels (M3A3:
     /// 5.73 m between the end wheels, radius 0.4 m: >= 6.53 m long; BMD-3 0.43 m); slope grip 30-45 deg (DICE),
@@ -216,9 +312,10 @@ impl VehicleSpec {
         slope_zero_deg: 45.0,
         slope_min_factor: 0.0,
         pivot_rate: 0.7,
+        turn_radius: &[],
     };
-    /// rsnvhybrid's car unchanged (radius 4.5 m, reach 0.6 m), with the jeep's dynamics.
-    pub const CAR: Self = Self { name: "car", kind: KindSpec::CAR, ..Self::JEEP };
+    /// rsnvhybrid's car unchanged (radius 4.5 m, reach 0.6 m), with the jeep's dynamics but no r(v) table.
+    pub const CAR: Self = Self { name: "car", kind: KindSpec::CAR, turn_radius: &[], ..Self::JEEP };
     /// rsnvhybrid's boat (for CW7's water layer); dynamics [E].
     pub const BOAT: Self = Self {
         name: "boat",
@@ -232,6 +329,7 @@ impl VehicleSpec {
         slope_zero_deg: 90.0,
         slope_min_factor: 1.0,
         pivot_rate: 0.0,
+        turn_radius: &[],
     };
 
     /// Every preset.

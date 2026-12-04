@@ -1,4 +1,5 @@
-//! Speed profiles: a speed limit per trajectory point from curvature (v^2 |k| <= lateral grip), slope (DICE's slope
+//! Speed profiles: a speed limit per trajectory point from curvature (v^2 |k| <= lateral grip, and |k| <= 1 / r(v) with
+//! r(v) the class's DICE turning radius at speed: `VehicleSpec::turn_radius`), slope (DICE's slope
 //! grip band: full speed up to `SlopeGripMinAngle`, falling linearly to a fraction at `SlopeGripMaxAngle`) and
 //! direction (reverse top speed), stops at cusps and pivots, then the acceleration and braking limits by a forward
 //! and a backward pass (v_next^2 <= v^2 + 2 a ds); times from the mean speed of each step.
@@ -36,6 +37,8 @@ pub fn profile(pts: &mut [TrajPoint], spec: &VehicleSpec, v_start: f64, stop_at_
             v = 0.0;
         } else if p.curvature != 0.0 {
             v = v.min((spec.lateral / p.curvature.abs()).sqrt());
+            // DICE's steering lock shrinks (or, for the quad, grows) with speed: keep |curvature| <= 1 / r(v).
+            v = v.min(spec.max_speed_for_curvature(p.curvature, top));
         }
         if k > 0 {
             let q = pts[k - 1];
@@ -143,5 +146,48 @@ mod tests {
             (0..=100).map(|k| pt(k as f64, k as f64 * 0.577, 1, 0.0, Motion::Lattice)).collect();
         profile(&mut hill, &spec, 15.0, false);
         assert!(hill[50].speed < spec.v_max * 0.6 && hill[50].speed > spec.v_max * 0.3, "{}", hill[50].speed);
+    }
+
+    /// A curve of radius `r` between straights, run at `spec`; the speed at its middle.
+    fn curve_speed(spec: &VehicleSpec, r: f64) -> f64 {
+        let mut pts: Vec<TrajPoint> = (0..=200)
+            .map(|k| {
+                let c = if (90..110).contains(&k) { 1.0 / r } else { 0.0 };
+                pt(k as f64, 0.0, 1, c, Motion::Lattice)
+            })
+            .collect();
+        profile(&mut pts, spec, spec.v_max, false);
+        pts[100].speed
+    }
+
+    #[test]
+    fn jeep_slows_on_a_curve_it_takes_at_walking_speed() {
+        // Lateral grip out of the way: only r(v) limits. A 4.8 m curve: r(5 km/h) = 4.57 m fits, r(30 km/h) = 5.75
+        // does not; the speed is where r(v) = 4.8 m (between the 15 and 30 km/h points).
+        let spec = VehicleSpec { lateral: 1000.0, ..VehicleSpec::JEEP };
+        assert!(spec.turn_radius_at(1.389) <= 4.8);
+        let v = curve_speed(&spec, 4.8);
+        let want = 4.167 + (4.8 - 4.57) * (8.333 - 4.167) / (5.75 - 4.57);
+        assert!((v - want).abs() < 1e-9 && v < spec.v_max, "{v}");
+        assert!((spec.turn_radius_at(v) - 4.8).abs() < 1e-9);
+        // A wide curve runs at top speed; the real profile is still bounded by the lateral grip.
+        assert_eq!(curve_speed(&spec, 20.0), spec.v_max);
+        assert!(curve_speed(&VehicleSpec::JEEP, 4.8) <= (VehicleSpec::JEEP.lateral * 4.8).sqrt() + 1e-9);
+    }
+
+    #[test]
+    fn quad_slows_on_a_tight_curve() {
+        // The quad's lock grows with speed up to 45 km/h and shrinks after: a 3.0 m curve (tighter than its 3.95 m at
+        // walking speed) is drivable between about 14 and 52 km/h, so at speed the quad slows to where r(v) = 3.0 m (50-55 km/h segment).
+        let spec = VehicleSpec { lateral: 1000.0, ..VehicleSpec::QUAD };
+        assert!(spec.turn_radius_at(1.389) > 3.0);
+        let v = curve_speed(&spec, 3.0);
+        let want = 13.889 + (3.0 - 2.79) * (15.278 - 13.889) / (3.42 - 2.79);
+        assert!((v - want).abs() < 1e-9 && v < spec.v_max, "{v}");
+        // A 4.0 m curve fits at every speed from walking pace up: no slowing from r(v).
+        assert_eq!(curve_speed(&spec, 4.0), spec.v_max);
+        // Classes without a table are not limited.
+        let tank = VehicleSpec { lateral: 1000.0, ..VehicleSpec::TANK };
+        assert_eq!(curve_speed(&tank, 3.0), tank.v_max);
     }
 }
