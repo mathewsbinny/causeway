@@ -290,17 +290,43 @@ with `cwvbench`.
   replan when less than 25 m is left. Time-sliced: `VehiclePlanner::step(world, budget)`; any budget split gives the
   same plan (tested with budgets 1, 5 and 37). Deterministic: the trigonometry (`fmath`) uses only + - x / and
   sqrt, so x86_64 and i686 give identical plans (goldens).
-- **Speed profile:** v_max (v_reverse when backing), lateral limit v^2 |k| <= lateral, slope factor 1 up to the
+- **Speed profile:** v_max (v_reverse when backing), lateral limit v^2 |k| <= lateral, DICE's turning radius at
+  speed |k| <= 1 / r(v) (the highest speed in [0, top] where it holds, `VehicleSpec::max_speed_for_curvature`; CW-RE2),
+  slope factor 1 up to the
   slope grip minimum falling to `slope_min_factor` at the grip maximum, stops at cusps and pivots, then forward
   (accel) and backward (decel) passes; each point gets its speed and time (pivots at `pivot_rate` rad/s).
 - **Class table (DICE data where it exists):** from the prepared levels' `Objects/Vehicles/Land/*` data:
   SlopeGripMin / Max (wheeled 20 / 35 deg, quad 20 / 45, tracked 30 / 45) are DICE's and used as the slope band.
   Wheel spans (HMMWV 3.67 m, quad 1.69 m, M1A2 7.30 m, T-90 6.76 m, M3A3 5.73 m, BMD-3 5.11 m) set the body reach
   per preset (jeep 0.8 m, quad 0, tank 1.6 m, APC 0.8 m beyond the class clearance radius). DICE has no turning
-  radius or top speed field: `SteeringSensitivity` is a per-speed table of unresolved unit and the gearbox lists
-  shift speeds only, so the 4.5 m turn radius (rsnvhybrid's) and every speed / acceleration / lateral value are [E].
-  Presets: jeep 15 / 6 m/s, accel 4, decel 7, lateral 5; quad 18 / 5, 5, 8, 6; tank 10 / 4, 2, 5, 3, pivot
-  0.6 rad/s; APC 12 / 5, 2.5, 5, 3.5, pivot 0.7; `car` and `boat` keep rsnvhybrid's kinds unchanged.
+  radius or top speed field; round CW-RE2 derived what the engine computes from the stored fields ([D]; BFBC2Game.exe
+  PC build 795745, addresses only; `_rounds/cwre2/results.json` has every vehicle):
+  - *Steering* [D]: wheels with `SteeringType` 1 turn `pi x yaw input x S(|v| km/h)` radians, S the
+    `SteeringSensitivity` table (linear, clamped to +-0.5, 1 if empty; 0xAE34D0, 0xAE62D0, steer setter 0xAD5210 /
+    0xACD7F0): the unit is half-turns (HMMWV 0.25 = 45 deg). Kinematic radius of the vehicle's centre
+    `hypot(L / tan(steer), L / 2)` at 10 km/h: HMMWV 4.10 m, Vodnik 4.57, Cobra 4.29, CAV 4.16, quad 3.25 (its table
+    rises with speed: 0.1 at 0, 0.2 at 22 km/h).
+  - *Turning radius is a function of speed* [D] (the user, 2026-12-03): each wheeled class carries r(v), a small
+    piecewise-linear table sampled at DICE's table speeds (`VehicleSpec::turn_radius`, the widest member at each
+    point). Jeep: 4.57 m to 15 km/h, 5.75 m at 30-55, 6.06 at 58, 7.02 at 66, 7.31 at 68-75, 8.86 at 90 (CAV the
+    widest from 30 km/h). Quad: 5.26 m at 0, 3.95 at 5, 3.42 at 8, 3.25 at 10, 2.47 at 22-45, 2.79 at 50, 3.42 from 55
+    km/h: it turns tighter when moving. The lattice keeps the low-speed minimum (jeep 4.6 m; quad 3.3 m = r(10 km/h),
+    since its 2.47 m minimum needs 22-45 km/h where the lateral limit forbids it); the speed profile caps the speed
+    where a curve is tighter than r(v) (tests: the jeep slows on a 4.8 m curve it takes at walking speed; the quad
+    slows on a 3.0 m curve). Tracked, boat and `car` have no table.
+  - *Slope* [D]: drive force x `(1 - clamp((slope - Min) / (Max - Min)))^SlopeGripExponent` (0xAE5620), exponent 1
+    on every MP vehicle: `slope_min_factor` 0.
+  - *Tracked* turning is a torque, zero at a yaw rate of `2 / TrackedTurnSpeedLimit` (0xAE63A0): M1A2 1.21 rad/s,
+    T-90 1.00, M3A3 1.00, BMD-3 1.11; a ceiling for `pivot_rate`, not the rate reached.
+  - *Speed bounds* [D]: engine rpm = driven wheels' `|w| x 60 / 2 pi x gear x DiffGearRatio x
+    TransmissionEfficiency` (0xAEDFD0), clamped to `RpmMax` (0xAD89A0); the automatic gearbox keeps gear g up to
+    `ForwardGearSpeeds[g - 1]` km/h (0xAE4E80). Wheeled vehicles keep 3-6 % of their peak torque at `RpmMax`, so the
+    speed there bounds the top speed: HMMWV 46.8 m/s forward, 10.9 reverse; Vodnik / Cobra 54.1 / 12.6; CAV 49.0 /
+    6.1; quad 33.5 / 11.2. Tracked vehicles keep 54-59 %, so their 15.5-17.0 m/s is no bound.
+  - Still [E], to be measured in game by CW13 (the user chose measurement over re-simulating DICE's wheel model):
+    top speeds, accelerations, braking, lateral limits, pivot rates.
+    Presets: jeep 15 / 6 m/s, accel 4, decel 7, lateral 5; quad 18 / 5, 5, 8, 6; tank 10 / 4, 2, 5, 3, pivot
+    0.6 rad/s; APC 12 / 5, 2.5, 5, 3.5, pivot 0.7; `car` and `boat` keep rsnvhybrid's kinds unchanged.
 - **Measured (MP_005, 50 random routes, seed 1, release, one thread):** jeep (class 1) reached 47 / 50; first
   window median 3.3 ms, p95 18.1 ms; any window median 3.2 ms, p95 15.3 ms; whole route median 50 ms, p95 170 ms
   (median 14 windows over 757 m). Tank (class 2): 47 / 50; first window median 2.8 ms, p95 4.1 ms; window p95
