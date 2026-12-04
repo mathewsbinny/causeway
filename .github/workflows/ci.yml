@@ -1,0 +1,55 @@
+# causeway's checks on every push and pull request: the committed Cargo.lock resolves without any local patch,
+# then scripts/ci.ps1 (fmt, clippy -D warnings, tests on x86_64 and i686, the parallel bake, the goldens).
+name: ci
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09   # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: No local cargo patch
+        run: |
+          if (Test-Path .cargo/config.toml) { Write-Error ".cargo/config.toml is committed"; exit 1 }
+          if (Test-Path .cargo/config) { Write-Error ".cargo/config is committed"; exit 1 }
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy `
+            --target x86_64-pc-windows-msvc --target i686-pc-windows-msvc
+          rustup default stable
+          cargo --version
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0   # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cargo.lock resolves without a patch (--locked)
+        run: |
+          cargo metadata --locked --format-version 1 > $null
+          if ($LASTEXITCODE) { Write-Error "Cargo.lock is out of date or was written with a local patch"; exit $LASTEXITCODE }
+
+      - name: scripts/ci.ps1
+        run: ./scripts/ci.ps1

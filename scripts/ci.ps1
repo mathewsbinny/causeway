@@ -1,4 +1,4 @@
-# causeway's checks (no hosted CI: the repository has no remote). Run from anywhere:
+# causeway's checks (also run on GitHub by .github/workflows/ci.yml). Run from anywhere:
 #   powershell -File scripts\ci.ps1
 # Set CARGO_TARGET_DIR to your own build folder first if you share the machine with other builds.
 $ErrorActionPreference = 'Stop'
