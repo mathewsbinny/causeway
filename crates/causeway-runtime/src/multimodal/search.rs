@@ -1,0 +1,1613 @@
+//! The multimodal search (module docs of [`super`]): transition points, (node, mode) A*, legs.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
+
+use causeway_format::TileKey;
+use causeway_format::air::{LANE_LANDING, LANE_TAKEOFF};
+use causeway_format::watr::{XL_ALIGHT, XL_BEACH, XL_BOARD, XL_DOCK};
+
+use super::env::{AirLayer, MmEnv};
+use super::refine::LegRefiner;
+use super::reserve::{Claim, Reservations};
+use super::{
+    Action, Agent, Geometry, Leg, Meet, MmError, MmOptions, MmPlan, Mode, PlanRequest, Refine, SeatClaim, SeatRole,
+    Start, Vehicle, VehicleKind,
+};
+use crate::air::{FnvMap, ParachuteLink, parachute_at, parachute_links};
+use crate::cost::{AreaCosts, CostModel};
+use crate::geom::{P3, dist, mm};
+use crate::hpa::{side_gid, tile_key};
+use crate::query::{NodePool, PolySearch, Tiles, poly_rec};
+use crate::vehicle::VehicleSpec;
+use crate::vehicle::fmath::{TWO_PI, sin_cos};
+use crate::{AgentClassId, World, to32, water};
+
+const PT: u32 = 1 << 31;
+const NO_KEY: u64 = u64::MAX;
+const FOOT: u16 = 0;
+
+/// A navmesh layer the search walks: the foot class or a vehicle class.
+#[derive(Clone, Debug)]
+struct Layer {
+    ci: usize,
+    class: AgentClassId,
+    layer_id: u16,
+    hpa: bool,
+    costs: AreaCosts,
+}
+
+/// A leg the search went through before the start point (a swim, a fall).
+#[derive(Clone, Debug)]
+struct PreLeg {
+    mode: Mode,
+    from: P3,
+    to: P3,
+    time: u64,
+    danger: u64,
+    enter: Action,
+    exit: Action,
+}
+
+/// A transition point.
+#[derive(Clone, Debug)]
+struct Pt {
+    /// Navmesh layer (none: in the air).
+    layer: Option<u8>,
+    gid: u32,
+    pos: P3,
+    tile: (i32, i32),
+    /// Walked or driven to (needs reverse attachments).
+    target: bool,
+    goal: bool,
+    /// Board point of vehicle `i` (on the foot layer).
+    board: Option<u16>,
+    /// Vehicle `i`'s own point (its layer, or the air).
+    at: Option<u16>,
+    /// A stop point: the foot point stepped out to and the exit action (vehicle and seat filled in at use).
+    alight: Option<(u32, Action)>,
+    fwd: Option<Vec<(u32, u64)>>,
+    rev: Option<Vec<(u32, u64)>>,
+    /// Start: mode, time, danger, legs before it.
+    start: Option<(u16, u64, u64, Vec<PreLeg>)>,
+}
+
+impl Pt {
+    fn new(layer: Option<u8>, gid: u32, pos: P3, tile: (i32, i32)) -> Self {
+        Self {
+            layer,
+            gid,
+            pos,
+            tile,
+            target: false,
+            goal: false,
+            board: None,
+            at: None,
+            alight: None,
+            fwd: None,
+            rev: None,
+            start: None,
+        }
+    }
+}
+
+/// A flight from a vehicle's point to a foot point: land on a spot or a lane, or jump.
+#[derive(Clone, Debug)]
+struct Hop {
+    foot: u32,
+    /// Where the aircraft goes: the touchdown point, or the jump's exit point.
+    air_end: P3,
+    /// Route points of the flight (start, take-off outer point, ..., air_end).
+    route: Vec<P3>,
+    time: u64,
+    fly: u64,
+    danger: u64,
+    fly_danger: u64,
+    exit: Action,
+    /// For a jump: the landing point and the fall time.
+    fall: Option<(P3, u64)>,
+    takeoff: Action,
+}
+
+#[derive(Clone, Debug)]
+struct Veh {
+    v: Vehicle,
+    mode: Mode,
+    layer: Option<u8>,
+    /// Cruise speed, m/s.
+    cruise: f64,
+    spec: Option<VehicleSpec>,
+    drive_seat: Option<u8>,
+    ride_seat: Option<(u8, SeatRole)>,
+    /// When a driver is at the controls, host milliseconds (`now` if seated).
+    driver_ready: Option<u64>,
+    board_pt: Option<u32>,
+    at_pt: Option<u32>,
+    /// Where it is expected at the agent's arrival.
+    pred: P3,
+    hops: Vec<Hop>,
+    /// The seat the agent already sits in (an in-vehicle start).
+    seated: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Via {
+    Start,
+    Move,
+    Trans(u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Rec {
+    g: u64,
+    time: u64,
+    danger: u64,
+    parent: u64,
+    via: Via,
+    closed: bool,
+}
+
+#[derive(Clone, Debug)]
+struct TransRec {
+    action: Action,
+    hop: Option<(u16, u32)>,
+    seat: Option<(u8, SeatRole)>,
+}
+
+/// A time-sliced multimodal plan request: create it, then call [`MmPlanner::step`] with a work budget until it returns
+/// a plan. The world may change between steps (the search then starts again).
+pub struct MmPlanner<'e> {
+    env: &'e MmEnv<'e>,
+    req: PlanRequest,
+    holders: BTreeMap<(u32, u8), Claim>,
+    epoch: u64,
+    layers: Vec<Layer>,
+    pts: Vec<Pt>,
+    by_tile: BTreeMap<(u8, i32, i32), Vec<u32>>,
+    vehs: Vec<Veh>,
+    goal_pt: u32,
+    goal: P3,
+    vmax: f64,
+    foot_mps: f64,
+    recs: FnvMap<u64, Rec>,
+    open: BinaryHeap<Reverse<(u64, u64, u64)>>,
+    trans: Vec<TransRec>,
+    pool: NodePool,
+    danger_cache: FnvMap<(u64, u64, u8), u64>,
+    phase: PhaseE<'e>,
+    /// Work done (search expansions plus attachment polygon expansions).
+    pub work: u64,
+    /// Search expansions.
+    pub expansions: u64,
+    error: Option<MmError>,
+}
+
+enum PhaseE<'e> {
+    Search,
+    Refine(Box<MmPlan>, usize, Option<Box<LegRefiner<'e>>>),
+    Done,
+}
+
+impl std::fmt::Debug for MmPlanner<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MmPlanner")
+            .field("points", &self.pts.len())
+            .field("vehicles", &self.vehs.len())
+            .field("work", &self.work)
+            .finish_non_exhaustive()
+    }
+}
+
+fn key(mode: u16, node: u32) -> u64 {
+    ((mode as u64) << 32) | node as u64
+}
+
+fn split(k: u64) -> (u16, u32) {
+    ((k >> 32) as u16, k as u32)
+}
+
+fn vert(l: u8, v: u32) -> u32 {
+    ((l as u32) << 24) | v
+}
+
+fn ms(s: f64) -> u64 {
+    if s <= 0.0 { 0 } else { (s * 1000.0).round() as u64 }
+}
+
+fn d2(a: P3, b: P3) -> f64 {
+    ((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1])).sqrt()
+}
+
+fn p32(p: P3) -> [f32; 3] {
+    to32(p)
+}
+
+/// The time lost to a speed dip at a corner a-b-c for a vehicle cruising at `v` m/s (CW-RE2's r(v) and the lateral
+/// limit cap the speed through the corner's largest fillet), seconds.
+fn corner_loss(spec: &VehicleSpec, v: f64, a: P3, b: P3, c: P3) -> f64 {
+    let (ux, uy) = (b[0] - a[0], b[1] - a[1]);
+    let (wx, wy) = (c[0] - b[0], c[1] - b[1]);
+    let (lu, lw) = ((ux * ux + uy * uy).sqrt(), (wx * wx + wy * wy).sqrt());
+    if lu < 0.5 || lw < 0.5 || v <= 0.0 {
+        return 0.0;
+    }
+    let dot = ux * wx + uy * wy;
+    let cr = (ux * wy - uy * wx).abs();
+    if cr <= 1e-6 * lu * lw && dot > 0.0 {
+        return 0.0;
+    }
+    let den = lu * lw + dot;
+    let vc = if den <= 1e-9 {
+        0.0
+    } else {
+        // tan(deflection / 2) = |u x w| / (|u||w| + u.w); the largest fillet tangent to both halves.
+        let r = (lu.min(lw) / 2.0) * den / cr.max(1e-12);
+        let lat = (spec.lateral * r).sqrt();
+        spec.max_speed_for_curvature(1.0 / r, v).min(lat).min(v)
+    };
+    let dv = v - vc;
+    dv * dv / (2.0 * v) * (1.0 / spec.accel.max(0.1) + 1.0 / spec.decel.max(0.1))
+}
+
+impl<'e> MmPlanner<'e> {
+    /// Prepare a plan: snap the start and the goal, place the transition points, read the reservations the request's
+    /// vehicles hold now (a snapshot: the plan does not change if they change while it runs).
+    pub fn new(world: &World<'_>, env: &'e MmEnv<'e>, res: &Reservations, req: PlanRequest) -> Result<Self, MmError> {
+        let mut holders = BTreeMap::new();
+        for v in &req.vehicles {
+            for s in &v.seats {
+                if let Some(c) = res.holder(v.id, s.index, req.now_ms) {
+                    holders.insert((v.id, s.index), c);
+                }
+            }
+        }
+        let mut p = Self {
+            env,
+            req,
+            holders,
+            epoch: world.epoch(),
+            layers: Vec::new(),
+            pts: Vec::new(),
+            by_tile: BTreeMap::new(),
+            vehs: Vec::new(),
+            goal_pt: 0,
+            goal: [0.0; 3],
+            vmax: 1.0,
+            foot_mps: 1.0,
+            recs: FnvMap::default(),
+            open: BinaryHeap::new(),
+            trans: Vec::new(),
+            pool: NodePool::default(),
+            danger_cache: FnvMap::default(),
+            phase: PhaseE::Search,
+            work: 0,
+            expansions: 0,
+            error: None,
+        };
+        p.init(world)?;
+        Ok(p)
+    }
+
+    fn opts(&self) -> &MmOptions {
+        &self.req.options
+    }
+
+    fn agent(&self) -> Agent {
+        self.req.agent
+    }
+
+    // ---------------------------------------------------------------- set-up
+
+    fn layer_of(&mut self, world: &World<'_>, class: AgentClassId) -> Option<u8> {
+        if let Some(i) = self.layers.iter().position(|l| l.class == class) {
+            return Some(i as u8);
+        }
+        let ci = world.class_index(class).ok()?;
+        let m = &world.meshes[ci];
+        if m.slots.is_empty() {
+            return None;
+        }
+        self.layers.push(Layer {
+            ci,
+            class,
+            layer_id: m.class.layer,
+            hpa: world.hpa_of(ci).is_some(),
+            costs: AreaCosts::for_class(&m.class),
+        });
+        Some((self.layers.len() - 1) as u8)
+    }
+
+    /// A point on a layer near `p` within (plan radius, height), as a new transition point.
+    fn snap(&mut self, world: &World<'_>, l: u8, p: P3, ext: [f64; 2]) -> Option<u32> {
+        let class = self.layers[l as usize].class;
+        let e = [ext[0] as f32, ext[0] as f32, ext[1] as f32];
+        let np = world.nearest_in(class, p32(p), e).ok()?;
+        let m = &world.meshes[self.layers[l as usize].ci];
+        let tile = tile_key(m, np.poly.id);
+        let pos = [np.pos[0] as f64, np.pos[1] as f64, np.pos[2] as f64];
+        self.pts.push(Pt::new(Some(l), np.poly.id, pos, tile));
+        Some((self.pts.len() - 1) as u32)
+    }
+
+    fn air_pt(&mut self, p: P3) -> u32 {
+        self.pts.push(Pt::new(None, u32::MAX, p, (0, 0)));
+        (self.pts.len() - 1) as u32
+    }
+
+    fn init(&mut self, world: &World<'_>) -> Result<(), MmError> {
+        self.layers.clear();
+        self.pts.clear();
+        self.by_tile.clear();
+        self.vehs.clear();
+        self.recs.clear();
+        self.open.clear();
+        self.trans.clear();
+        self.danger_cache.clear();
+        self.epoch = world.epoch();
+        let agent = self.agent();
+        let foot = self.layer_of(world, agent.foot).ok_or(MmError::UnknownClass)?;
+        debug_assert_eq!(foot, 0);
+        let foot_class = world.class(agent.foot).ok_or(MmError::UnknownClass)?;
+        self.foot_mps = foot_class.speed_mmps.max(100) as f64 / 1000.0;
+        let o = self.opts().clone();
+        // The goal.
+        self.goal = self.req.goal;
+        let g = self.snap(world, 0, self.goal, o.snap).ok_or(MmError::OffMesh)?;
+        self.pts[g as usize].goal = true;
+        self.pts[g as usize].target = true;
+        self.goal_pt = g;
+        // The vehicles.
+        let start = self.req.start;
+        let start_vehicle = match start {
+            Start::InVehicle { vehicle, .. } => Some(vehicle),
+            _ => None,
+        };
+        let mut vmax = self.foot_mps;
+        let vehicles = self.req.vehicles.clone();
+        for v in &vehicles {
+            if !v.alive {
+                continue;
+            }
+            let mode = v.kind.mode();
+            if agent.modes & mode.bit() == 0 || (v.team != 0 && v.team != agent.team) {
+                continue;
+            }
+            let layer = match mode {
+                Mode::Ground | Mode::Boat => match self.layer_of(world, v.class) {
+                    Some(l) => Some(l),
+                    None => continue,
+                },
+                _ => {
+                    if self.env.field(v.class).is_none() || self.env.layer(v.class).is_none() {
+                        continue;
+                    }
+                    None
+                }
+            };
+            let seated = if start_vehicle == Some(v.id) {
+                match start {
+                    Start::InVehicle { seat, .. } => Some(seat),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let spec = match v.kind {
+                VehicleKind::Ground(s) | VehicleKind::Boat(s) => Some(s),
+                _ => None,
+            };
+            let cruise = v.kind.top_speed() * o.cruise_permille as f64 / 1000.0;
+            let may = match mode {
+                Mode::Heli | Mode::Plane => agent.may_pilot,
+                _ => agent.may_drive,
+            };
+            let free = |s: u8| {
+                let seat = v.seat(s);
+                seat.is_some_and(|x| x.occupant.is_none() || x.occupant == Some(agent.id))
+                    && self.holders.get(&(v.id, s)).is_none_or(|c| c.agent == agent.id)
+            };
+            let drv = v.driver_seat().map(|s| s.index);
+            let drive_seat = drv.filter(|&s| may && free(s));
+            // Riding needs a driver: seated (someone else) or holding the driver's seat with an ETA.
+            let driver_ready = drv.and_then(|s| {
+                let seat = v.seat(s)?;
+                match seat.occupant {
+                    Some(o) if o != agent.id => Some(self.req.now_ms),
+                    _ => self.holders.get(&(v.id, s)).filter(|c| c.agent != agent.id).map(|c| c.eta_ms),
+                }
+            });
+            let mut ride: Vec<(u8, SeatRole)> = v
+                .seats
+                .iter()
+                .filter(|s| s.role != SeatRole::Driver && free(s.index))
+                .map(|s| (s.index, s.role))
+                .collect();
+            ride.sort_by_key(|&(i, r)| (r != SeatRole::Passenger, i));
+            let ride_seat = if driver_ready.is_some() { ride.first().copied() } else { None };
+            if seated.is_none() && drive_seat.is_none() && ride_seat.is_none() {
+                continue;
+            }
+            vmax = vmax.max(cruise.max(v.kind.top_speed()));
+            self.vehs.push(Veh {
+                v: v.clone(),
+                mode,
+                layer,
+                cruise: cruise.max(0.5),
+                spec,
+                drive_seat,
+                ride_seat,
+                driver_ready,
+                board_pt: None,
+                at_pt: None,
+                pred: v.pos,
+                hops: Vec::new(),
+                seated,
+            });
+        }
+        self.vmax = vmax;
+        // The start.
+        self.place_start(world)?;
+        // Board points and vehicle points.
+        let start_pos = self.start_pos();
+        for vi in 0..self.vehs.len() {
+            self.place_vehicle(world, vi, start_pos);
+        }
+        // Stop points.
+        self.place_stops(world);
+        // Flights.
+        for vi in 0..self.vehs.len() {
+            if matches!(self.vehs[vi].mode, Mode::Heli | Mode::Plane) && self.vehs[vi].at_pt.is_some() {
+                self.place_hops(world, vi);
+            }
+        }
+        // Index the targets by tile.
+        for (i, p) in self.pts.iter().enumerate() {
+            if let (Some(l), true) = (p.layer, p.target) {
+                self.by_tile.entry((l, p.tile.0, p.tile.1)).or_default().push(i as u32);
+            }
+        }
+        // Seed the open list.
+        let mut seeds = Vec::new();
+        for (i, p) in self.pts.iter().enumerate() {
+            if let Some((mode, t, d, _)) = &p.start {
+                seeds.push((i as u32, *mode, *t, *d));
+            }
+        }
+        if seeds.is_empty() {
+            return Err(MmError::OffMesh);
+        }
+        for (i, mode, t, d) in seeds {
+            let k = key(mode, PT | i);
+            let g = self.cost_of(t, d);
+            if self.recs.get(&k).is_none_or(|r| g < r.g) {
+                self.recs.insert(k, Rec { g, time: t, danger: d, parent: NO_KEY, via: Via::Start, closed: false });
+                let h = self.h(self.pts[i as usize].pos);
+                self.open.push(Reverse((g + h, g, k)));
+            }
+        }
+        Ok(())
+    }
+
+    fn start_pos(&self) -> P3 {
+        match self.req.start {
+            Start::Foot(p) | Start::Swimming(p) => p,
+            Start::InVehicle { vehicle, pos, .. } => {
+                self.req.vehicles.iter().find(|v| v.id == vehicle).map_or(pos, |v| v.pos)
+            }
+            Start::Falling { pos, .. } => pos,
+        }
+    }
+
+    fn mark_start(&mut self, i: u32, mode: u16, t: u64, d: u64, pre: Vec<PreLeg>) {
+        self.pts[i as usize].start = Some((mode, t, d, pre));
+    }
+
+    fn place_start(&mut self, world: &World<'_>) -> Result<(), MmError> {
+        let o = self.opts().clone();
+        match self.req.start {
+            Start::Foot(p) => {
+                let s = self.snap(world, 0, p, o.snap).ok_or(MmError::OffMesh)?;
+                self.mark_start(s, FOOT, 0, 0, Vec::new());
+            }
+            Start::Swimming(p) => self.place_swim(world, p, Vec::new(), 0, 0)?,
+            Start::Falling { pos, parachute } => self.place_fall(world, pos, parachute, None)?,
+            Start::InVehicle { vehicle, seat, pos } => {
+                let listed = self.req.vehicles.iter().find(|v| v.id == vehicle).cloned();
+                let usable = self.vehs.iter().position(|v| v.v.id == vehicle && v.seated.is_some());
+                match (listed, usable) {
+                    (Some(_), Some(_)) => {} // placed with the vehicle (place_vehicle)
+                    (Some(v), None) => {
+                        // Destroyed, or not usable: bail out by its domain.
+                        let chute = v.seat(seat).is_none_or(|s| s.parachute);
+                        match v.kind.mode() {
+                            Mode::Heli | Mode::Plane => self.place_fall(world, v.pos, chute, Some(vehicle))?,
+                            Mode::Boat => self.place_swim(world, v.pos, Vec::new(), 0, 0)?,
+                            _ => {
+                                let s = self.snap(world, 0, v.pos, [8.0, 4.0]).ok_or(MmError::OffMesh)?;
+                                let a = Action::Dismount { vehicle, seat };
+                                let pre = vec![PreLeg {
+                                    mode: Mode::Ground,
+                                    from: v.pos,
+                                    to: v.pos,
+                                    time: ms(o.dismount_s),
+                                    danger: 0,
+                                    enter: Action::None,
+                                    exit: a,
+                                }];
+                                self.mark_start(s, FOOT, ms(o.dismount_s), 0, pre);
+                            }
+                        }
+                    }
+                    (None, _) => {
+                        // Not listed: judge by where the agent is.
+                        if let Ok(np) = world.nearest_in(self.agent().foot, p32(pos), [3.0, 3.0, 400.0])
+                            && pos[2] - (np.pos[2] as f64) > 5.0
+                        {
+                            self.place_fall(world, pos, true, Some(vehicle))?;
+                        } else if let Some(s) = self.snap(world, 0, pos, [8.0, 4.0]) {
+                            self.mark_start(s, FOOT, 0, 0, Vec::new());
+                        } else {
+                            self.place_swim(world, pos, Vec::new(), 0, 0)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Start points reached by swimming from `p`: the nearest foot mesh point and the water layer's beach and dock
+    /// land points within reach.
+    fn place_swim(&mut self, world: &World<'_>, p: P3, pre: Vec<PreLeg>, t0: u64, d0: u64) -> Result<(), MmError> {
+        let o = self.opts().clone();
+        let mut cands: Vec<P3> = Vec::new();
+        let r = o.swim_reach as f32;
+        if let Ok(np) = world.nearest_in(self.agent().foot, p32(p), [r, r, 6.0]) {
+            cands.push([np.pos[0] as f64, np.pos[1] as f64, np.pos[2] as f64]);
+        }
+        for c in world.classes().iter() {
+            for l in water::links(world, AgentClassId(c.id)) {
+                if l.flags & XL_ALIGHT == 0 || (l.kind != XL_BEACH && l.kind != XL_DOCK) {
+                    continue;
+                }
+                let land = water::mm(l.land);
+                if d2(land, p) <= o.swim_reach {
+                    cands.push(land);
+                }
+            }
+        }
+        let mut any = false;
+        for c in cands {
+            let Some(s) = self.snap(world, 0, c, [3.0, 3.0]) else { continue };
+            let to = self.pts[s as usize].pos;
+            let t = ms(d2(p, to) / o.swim_speed.max(0.1));
+            let d = self.seg_danger(Mode::Swim, p, to, t);
+            let mut legs = pre.clone();
+            legs.push(PreLeg {
+                mode: Mode::Swim,
+                from: p,
+                to,
+                time: t,
+                danger: d,
+                enter: if pre.is_empty() { Action::None } else { pre[pre.len() - 1].exit },
+                exit: Action::Swim,
+            });
+            self.mark_start(s, FOOT, t0 + t, d0 + d, legs);
+            any = true;
+        }
+        if any { Ok(()) } else { Err(MmError::OffMesh) }
+    }
+
+    /// Start points reached by falling from `p`: a parachute onto the foot mesh (CW8's drift cone), else the ground
+    /// below; over water, a splash and a swim.
+    fn place_fall(&mut self, world: &World<'_>, p: P3, chute: bool, from: Option<u32>) -> Result<(), MmError> {
+        let foot = self.agent().foot;
+        let field = self.env.any_field();
+        let jump = Action::Parachute { vehicle: from, drop: None };
+        if chute
+            && let Some(f) = field
+            && let Some(l) = parachute_at(world, f, foot, p)
+        {
+            let to = [l.ground.pos[0] as f64, l.ground.pos[1] as f64, l.ground.pos[2] as f64];
+            let s = self.snap(world, 0, to, [1.0, 1.0]).ok_or(MmError::OffMesh)?;
+            let t = ms(l.fall_s as f64);
+            let d = self.seg_danger(Mode::Parachute, p, to, t);
+            let pre = vec![PreLeg { mode: Mode::Parachute, from: p, to, time: t, danger: d, enter: jump, exit: jump }];
+            self.mark_start(s, FOOT, t, d, pre);
+            return Ok(());
+        }
+        // The ground below (no parachute, or none possible here).
+        if let Ok(np) = world.nearest_in(foot, p32(p), [4.0, 4.0, 1000.0]) {
+            let to = [np.pos[0] as f64, np.pos[1] as f64, np.pos[2] as f64];
+            let s = self.snap(world, 0, to, [1.0, 1.0]).ok_or(MmError::OffMesh)?;
+            let h = (p[2] - to[2]).max(0.0);
+            let t = if chute { ms(h / crate::air::links::DESCENT_RATE) } else { ms((2.0 * h / 9.81).sqrt()) };
+            let d = self.seg_danger(Mode::Parachute, p, to, t);
+            let pre = vec![PreLeg { mode: Mode::Parachute, from: p, to, time: t, danger: d, enter: jump, exit: jump }];
+            self.mark_start(s, FOOT, t, d, pre);
+            return Ok(());
+        }
+        // Water below: fall to the surface, swim.
+        let z = field.map_or(0.0, |f| f.floor_z(p[0], p[1]).min(p[2]));
+        let surf = [p[0], p[1], z.min(p[2])];
+        let h = (p[2] - surf[2]).max(0.0);
+        let t = if chute { ms(h / crate::air::links::DESCENT_RATE) } else { ms((2.0 * h / 9.81).sqrt()) };
+        let pre =
+            vec![PreLeg { mode: Mode::Parachute, from: p, to: surf, time: t, danger: 0, enter: jump, exit: jump }];
+        self.place_swim(world, surf, pre, t, 0)
+    }
+
+    /// Where a vehicle is expected when the agent reaches it (constant velocity, capped), its board point and its
+    /// own point.
+    fn place_vehicle(&mut self, world: &World<'_>, vi: usize, start: P3) {
+        let o = self.opts().clone();
+        let v = self.vehs[vi].v.clone();
+        let seated = self.vehs[vi].seated;
+        let pred = if seated.is_some() {
+            v.pos
+        } else {
+            let t = (d2(start, v.pos) / self.foot_mps).min(o.predict_max_s);
+            [v.pos[0] + v.vel[0] * t, v.pos[1] + v.vel[1] * t, v.pos[2] + v.vel[2] * t]
+        };
+        self.vehs[vi].pred = pred;
+        // Its own point.
+        let at = match self.vehs[vi].layer {
+            Some(l) => {
+                let c = world.class(v.class).map_or(2.0, |c| c.radius_mm as f64 / 1000.0);
+                let reach = if self.vehs[vi].mode == Mode::Boat { c + 6.0 } else { c + 3.0 };
+                self.snap(world, l, pred, [reach, 4.0])
+            }
+            None => Some(self.air_pt(pred)),
+        };
+        let Some(at) = at else { return };
+        self.pts[at as usize].at = Some(vi as u16);
+        self.vehs[vi].at_pt = Some(at);
+        if let Some(seat) = seated {
+            let role = v.seat(seat).map_or(SeatRole::Passenger, |s| s.role);
+            let mode = if role == SeatRole::Driver { 1 + 2 * vi as u16 } else { 2 + 2 * vi as u16 };
+            self.mark_start(at, mode, 0, 0, Vec::new());
+            // Getting out where it stands (ground vehicles; boats at beaches and docks only).
+            if self.vehs[vi].mode == Mode::Ground
+                && let Some(f) = self.snap(world, 0, self.pts[at as usize].pos, [5.0, 3.0])
+            {
+                self.pts[at as usize].alight = Some((f, Action::Dismount { vehicle: v.id, seat }));
+            }
+            return;
+        }
+        // The board point: beside the entry of the seat the agent would take.
+        let seat = self.vehs[vi].drive_seat.or(self.vehs[vi].ride_seat.map(|s| s.0));
+        let Some(info) = seat.and_then(|s| v.seat(s)).copied() else { return };
+        let entry = v.to_world(pred, info.entry);
+        let mut b = self.snap(world, 0, entry, [info.radius.max(0.5) + 1.0, 3.0]);
+        if b.is_none() && self.vehs[vi].mode == Mode::Boat {
+            // A boat off the foot mesh: the nearest boarding link of its class (a dock, a beach, a spawner seat).
+            let mut best: Option<(f64, P3)> = None;
+            for l in water::links(world, v.class) {
+                if l.flags & XL_BOARD == 0 {
+                    continue;
+                }
+                let d = d2(water::mm(l.water), pred);
+                if d <= 15.0 && best.is_none_or(|x| d < x.0) {
+                    best = Some((d, water::mm(l.land)));
+                }
+            }
+            if let Some((_, land)) = best {
+                b = self.snap(world, 0, land, [3.0, 3.0]);
+            }
+        }
+        if let Some(b) = b {
+            self.pts[b as usize].board = Some(vi as u16);
+            self.pts[b as usize].target = true;
+            self.vehs[vi].board_pt = Some(b);
+        }
+    }
+
+    /// Stop points on the vehicle layers: near the goal (the nearest and two rings) and near the other vehicles'
+    /// board points for ground vehicles; the water layer's beach and dock links for boats.
+    fn place_stops(&mut self, world: &World<'_>) {
+        let o = self.opts().clone();
+        let mut done: Vec<u8> = Vec::new();
+        for vi in 0..self.vehs.len() {
+            let (Some(l), mode) = (self.vehs[vi].layer, self.vehs[vi].mode) else { continue };
+            if done.contains(&l) {
+                continue;
+            }
+            done.push(l);
+            let class = self.layers[l as usize].class;
+            if mode == Mode::Boat {
+                let radius = world.class(class).map_or(2.0, |c| c.radius_mm as f64 / 1000.0);
+                for (li, link) in water::links(world, class).iter().enumerate() {
+                    if link.flags & XL_ALIGHT == 0 || (link.kind != XL_BEACH && link.kind != XL_DOCK) {
+                        continue;
+                    }
+                    // Baked against the intact world: re-snapped onto the live layers (a destroyed pier drops out).
+                    let Some(wp) = self.snap(world, l, water::mm(link.water), [radius + 2.0, 2.0]) else { continue };
+                    let Some(fp) = self.snap(world, 0, water::mm(link.land), [3.0, 3.0]) else {
+                        self.pts.pop();
+                        continue;
+                    };
+                    let a = if link.kind == XL_BEACH {
+                        Action::Beach { vehicle: 0, link: li as u32 }
+                    } else {
+                        Action::Dock { vehicle: 0, link: li as u32 }
+                    };
+                    self.pts[wp as usize].alight = Some((fp, a));
+                    self.pts[wp as usize].target = true;
+                }
+                continue;
+            }
+            let radius = world.class(class).map_or(1.5, |c| c.radius_mm as f64 / 1000.0);
+            let mut probes: Vec<(P3, [f64; 2])> = vec![(self.goal, [o.dismount_reach, 10.0])];
+            for &r in &o.dismount_radii {
+                for k in 0..o.dismount_dirs.max(1) {
+                    let (s, c) = sin_cos(TWO_PI * k as f64 / o.dismount_dirs.max(1) as f64);
+                    probes.push(([self.goal[0] + r * c, self.goal[1] + r * s, self.goal[2]], [6.0, 8.0]));
+                }
+            }
+            for wj in 0..self.vehs.len() {
+                if let Some(b) = self.vehs[wj].board_pt
+                    && self.vehs[wj].layer != Some(l)
+                {
+                    probes.push((self.pts[b as usize].pos, [20.0, 6.0]));
+                }
+            }
+            let mut seen: Vec<u32> = Vec::new();
+            for (p, ext) in probes {
+                let Some(sp) = self.snap(world, l, p, ext) else { continue };
+                let gid = self.pts[sp as usize].gid;
+                if seen.contains(&gid) {
+                    self.pts.pop();
+                    continue;
+                }
+                let q = self.pts[sp as usize].pos;
+                let Some(fp) = self.snap(world, 0, q, [radius + 2.5, 3.0]) else {
+                    self.pts.remove(sp as usize);
+                    continue;
+                };
+                seen.push(gid);
+                self.pts[sp as usize].alight = Some((fp, Action::Dismount { vehicle: 0, seat: 0 }));
+                self.pts[sp as usize].target = true;
+            }
+        }
+    }
+
+    /// The flights of an aircraft: to every landing spot (helicopters) or landing lane (aeroplanes) with the foot
+    /// mesh beside it, to every drop zone and over the goal with a parachute (when the seat has one).
+    fn place_hops(&mut self, world: &World<'_>, vi: usize) {
+        let o = self.opts().clone();
+        let foot = self.agent().foot;
+        let v = self.vehs[vi].v.clone();
+        let Some(field) = self.env.field(v.class) else { return };
+        let Some(layer) = self.env.layer(v.class) else { return };
+        let from = self.vehs[vi].pred;
+        let seat = self.vehs[vi].seated.or(self.vehs[vi].drive_seat).or(self.vehs[vi].ride_seat.map(|s| s.0));
+        let chute = seat.and_then(|s| v.seat(s)).is_some_and(|s| s.parachute);
+        // In the air: at or above the flight floor (parked aircraft sit under it).
+        let airborne = from[2] >= field.floor_z(from[0], from[1]) - 1.0;
+        let walk = self.foot_mps;
+        let mut hops: Vec<(u32, Hop)> = Vec::new();
+        let jumps = if chute { parachute_links(world, field, foot) } else { Vec::new() };
+        let over_goal = if chute {
+            let z = field.floor_z(self.goal[0], self.goal[1]) + o.jump_agl;
+            parachute_at(world, field, foot, [self.goal[0], self.goal[1], z.min(field.ceiling())])
+        } else {
+            None
+        };
+        match layer {
+            AirLayer::Heli(_) => {
+                let spec = match v.kind {
+                    VehicleKind::Heli(s) => s,
+                    _ => return,
+                };
+                let agl = if o.use_danger { 10.0 } else { spec.cruise_m };
+                let takeoff = if airborne { 0.0 } else { o.heli_takeoff_s };
+                let fly_z = |p: P3| field.floor_z(p[0], p[1]) + agl;
+                let fly_time = |a: P3, b: P3| {
+                    let dz = (fly_z(b) - fly_z(a)).abs();
+                    (d2(a, b) / spec.speed.max(1.0)).max(dz / spec.vrate.max(0.5))
+                };
+                let a0 = [from[0], from[1], if airborne { from[2] } else { fly_z(from) }];
+                for (si, s) in field.spots.iter().enumerate() {
+                    let sp = water::mm(s.pos);
+                    if d2(sp, from) < 20.0 {
+                        continue;
+                    }
+                    let r = o.pickup_reach as f32;
+                    let Ok(np) = world.nearest_in(foot, p32(sp), [r, r, 5.0]) else { continue };
+                    let fpos = [np.pos[0] as f64, np.pos[1] as f64, np.pos[2] as f64];
+                    let b = [sp[0], sp[1], fly_z(sp)];
+                    let f = fly_time(a0, b);
+                    let fly = ms(takeoff + f + o.heli_landing_s);
+                    let fly_d = self.seg_danger(Mode::Heli, a0, b, ms(f))
+                        + self.point_danger(Mode::Heli, b, ms(o.heli_landing_s + takeoff));
+                    let wt = ms(o.dismount_s + d2(sp, fpos) / walk);
+                    let fp = match self.snap(world, 0, fpos, [1.0, 1.0]) {
+                        Some(x) => x,
+                        None => continue,
+                    };
+                    hops.push((
+                        fp,
+                        Hop {
+                            foot: fp,
+                            air_end: sp,
+                            route: vec![from, a0, b, sp],
+                            time: fly + wt,
+                            fly,
+                            danger: fly_d,
+                            fly_danger: fly_d,
+                            exit: Action::Land { vehicle: v.id, spot: Some(si as u32), lane: None },
+                            fall: None,
+                            takeoff: Action::TakeOff { vehicle: v.id, lane: None },
+                        },
+                    ));
+                }
+                let jl: Vec<(Option<u32>, ParachuteLink)> =
+                    jumps.iter().map(|l| (Some(l.drop), *l)).chain(over_goal.map(|l| (None, l))).collect();
+                for (drop, l) in jl {
+                    let exit = [l.air[0] as f64, l.air[1] as f64, l.air[2] as f64];
+                    let land = [l.ground.pos[0] as f64, l.ground.pos[1] as f64, l.ground.pos[2] as f64];
+                    let f = fly_time(a0, exit);
+                    let fly = ms(takeoff + f);
+                    let fall = ms(l.fall_s as f64);
+                    let fly_d = self.seg_danger(Mode::Heli, a0, exit, ms(f));
+                    let fall_d = self.seg_danger(Mode::Parachute, exit, land, fall);
+                    let Some(fp) = self.snap(world, 0, land, [1.0, 1.0]) else { continue };
+                    hops.push((
+                        fp,
+                        Hop {
+                            foot: fp,
+                            air_end: exit,
+                            route: vec![from, a0, exit],
+                            time: fly + fall,
+                            fly,
+                            danger: fly_d + fall_d,
+                            fly_danger: fly_d,
+                            exit: Action::Parachute { vehicle: Some(v.id), drop },
+                            fall: Some((land, fall)),
+                            takeoff: Action::TakeOff { vehicle: v.id, lane: None },
+                        },
+                    ));
+                }
+            }
+            AirLayer::Plane(pl) => {
+                let spec = pl.spec;
+                // Take-off: the lane starting nearest the aircraft (within 60 m), unless it is airborne.
+                let mut lane: Option<(f64, usize)> = None;
+                if !airborne {
+                    for (li, ln) in field.lanes.iter().enumerate() {
+                        if ln.kind != LANE_TAKEOFF {
+                            continue;
+                        }
+                        let d = d2(water::mm(ln.start), from);
+                        if d <= 60.0 && lane.is_none_or(|x| d < x.0) {
+                            lane = Some((d, li));
+                        }
+                    }
+                    if lane.is_none() {
+                        return;
+                    }
+                }
+                let (t0, out, toff) = match lane {
+                    Some((_, li)) => {
+                        let ln = &field.lanes[li];
+                        let (s, e, out) = (water::mm(ln.start), water::mm(ln.end), water::mm(ln.outer));
+                        let t = dist(s, e) / (0.5 * spec.speed) + dist(e, out) / spec.speed;
+                        (t, out, Action::TakeOff { vehicle: v.id, lane: Some(li as u32) })
+                    }
+                    None => (0.0, from, Action::TakeOff { vehicle: v.id, lane: None }),
+                };
+                let cruise = |p: P3| field.floor_z(p[0], p[1]) + spec.cruise_agl;
+                let a0 = [out[0], out[1], out[2].max(cruise(out))];
+                for (li, ln) in field.lanes.iter().enumerate() {
+                    if ln.kind != LANE_LANDING {
+                        continue;
+                    }
+                    let (s, e, ap) = (water::mm(ln.start), water::mm(ln.end), water::mm(ln.outer));
+                    let Some(fp) = self.snap(world, 0, e, [30.0, 5.0]) else { continue };
+                    let fpos = self.pts[fp as usize].pos;
+                    let air =
+                        1.15 * dist(a0, ap) / spec.speed + dist(ap, s) / spec.speed + dist(s, e) / (0.5 * spec.speed);
+                    let fly = ms(t0 + air);
+                    let fly_d = self.seg_danger(Mode::Plane, a0, ap, ms(air));
+                    let wt = ms(o.dismount_s + d2(e, fpos) / walk);
+                    hops.push((
+                        fp,
+                        Hop {
+                            foot: fp,
+                            air_end: e,
+                            route: vec![from, out, a0, ap, s, e],
+                            time: fly + wt,
+                            fly,
+                            danger: fly_d,
+                            fly_danger: fly_d,
+                            exit: Action::Land { vehicle: v.id, spot: None, lane: Some(li as u32) },
+                            fall: None,
+                            takeoff: toff,
+                        },
+                    ));
+                }
+                let jl: Vec<(Option<u32>, ParachuteLink)> =
+                    jumps.iter().map(|l| (Some(l.drop), *l)).chain(over_goal.map(|l| (None, l))).collect();
+                for (drop, l) in jl {
+                    let exit = [
+                        l.air[0] as f64,
+                        l.air[1] as f64,
+                        (l.air[2] as f64).max(cruise([l.air[0] as f64, l.air[1] as f64, 0.0])),
+                    ];
+                    let land = [l.ground.pos[0] as f64, l.ground.pos[1] as f64, l.ground.pos[2] as f64];
+                    let air = 1.15 * dist(a0, exit) / spec.speed;
+                    let fly = ms(t0 + air);
+                    let fall = ms((exit[2] - land[2]).max(0.0) / crate::air::links::DESCENT_RATE);
+                    let fly_d = self.seg_danger(Mode::Plane, a0, exit, ms(air));
+                    let fall_d = self.seg_danger(Mode::Parachute, exit, land, fall);
+                    let Some(fp) = self.snap(world, 0, land, [1.0, 1.0]) else { continue };
+                    hops.push((
+                        fp,
+                        Hop {
+                            foot: fp,
+                            air_end: exit,
+                            route: vec![from, out, a0, exit],
+                            time: fly + fall,
+                            fly,
+                            danger: fly_d + fall_d,
+                            fly_danger: fly_d,
+                            exit: Action::Parachute { vehicle: Some(v.id), drop },
+                            fall: Some((land, fall)),
+                            takeoff: toff,
+                        },
+                    ));
+                }
+            }
+        }
+        self.vehs[vi].hops = hops.into_iter().map(|(_, h)| h).collect();
+    }
+
+    // ---------------------------------------------------------------- costs
+
+    fn cost_of(&self, time: u64, danger: u64) -> u64 {
+        time * self.opts().time_weight as u64 / 1000 + danger
+    }
+
+    fn h(&self, p: P3) -> u64 {
+        let o = self.opts();
+        let t = mm(dist(p, self.goal)) as f64 / self.vmax.max(0.1);
+        (t * o.time_weight as f64 / 1000.0 * o.heuristic_weight as f64 / 1000.0) as u64
+    }
+
+    /// Weighted danger of spending `t` ms on the segment a-b in `mode` (sampled every `danger_step_m`).
+    fn seg_danger(&self, mode: Mode, a: P3, b: P3, t: u64) -> u64 {
+        let o = self.opts();
+        let w = o.danger_weight[mode.index()] as u64;
+        if !o.use_danger || w == 0 || t == 0 {
+            return 0;
+        }
+        let n = ((dist(a, b) / o.danger_step_m.max(0.5)).ceil() as usize).max(1);
+        let mut sum = 0u64;
+        for k in 0..n {
+            let u = (k as f64 + 0.5) / n as f64;
+            let p = [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u];
+            sum += self.env.danger.cost_per_mille(mode, p) as u64;
+        }
+        t * sum / n as u64 / 1000 * w / 1000
+    }
+
+    fn point_danger(&self, mode: Mode, p: P3, t: u64) -> u64 {
+        let o = self.opts();
+        let w = o.danger_weight[mode.index()] as u64;
+        if !o.use_danger || w == 0 || t == 0 {
+            return 0;
+        }
+        t * self.env.danger.cost_per_mille(mode, p) as u64 / 1000 * w / 1000
+    }
+
+    fn mode_layer(&self, mode: u16) -> Option<u8> {
+        if mode == FOOT { Some(0) } else { self.vehs[((mode - 1) / 2) as usize].layer }
+    }
+
+    fn mode_kind(&self, mode: u16) -> Mode {
+        if mode == FOOT { Mode::Foot } else { self.vehs[((mode - 1) / 2) as usize].mode }
+    }
+
+    /// Speed of a mode on its layer, m/s (= mm per ms).
+    fn mode_speed(&self, mode: u16) -> f64 {
+        if mode == FOOT { self.foot_mps } else { self.vehs[((mode - 1) / 2) as usize].cruise }
+    }
+
+    fn node_pos(&self, world: &World<'_>, node: u32) -> P3 {
+        if node & PT != 0 {
+            return self.pts[(node & !PT) as usize].pos;
+        }
+        let l = (node >> 24) as usize;
+        let v = node & 0x00FF_FFFF;
+        let g = world.hpa_of(self.layers[l].ci).expect("abstract graph");
+        g.ents[(v / 2) as usize].pos(v % 2)
+    }
+
+    // ---------------------------------------------------------------- attachments
+
+    /// Forward attachments of a point: the abstract vertices of its tile and the targets in it (every target of the
+    /// layer when the layer has no abstract graph), with costs from one Dijkstra inside the tile.
+    fn ensure_fwd(&mut self, world: &World<'_>, i: u32) {
+        if self.pts[i as usize].fwd.is_some() {
+            return;
+        }
+        let p = self.pts[i as usize].clone();
+        let Some(l) = p.layer else {
+            self.pts[i as usize].fwd = Some(Vec::new());
+            return;
+        };
+        let layer = self.layers[l as usize].clone();
+        let m = &world.meshes[layer.ci];
+        let out = if world.is_valid(crate::PolyRef { class: layer.ci as u16, id: p.gid }) {
+            let tiles = if layer.hpa { Tiles::One(m.by_tile[&p.tile]) } else { Tiles::All };
+            let mut s = PolySearch::new(&mut self.pool, m, layer.ci, p.gid, p.pos, None, tiles, false, &layer.costs);
+            let mut b = u64::MAX;
+            s.run(world, &mut self.pool, &layer.costs, &mut b);
+            self.work += s.expanded;
+            let mut out = Vec::new();
+            if layer.hpa {
+                let g = world.hpa_of(layer.ci).expect("abstract graph");
+                for &v in g.tile_verts.get(&p.tile).map(Vec::as_slice).unwrap_or(&[]) {
+                    let e = &g.ents[(v / 2) as usize];
+                    if let Some(gid) = side_gid(m, e.side(v % 2))
+                        && let Some(c) = self.end_cost(world, &layer, gid, e.pos(v % 2))
+                    {
+                        out.push((vert(l, v), c));
+                    }
+                }
+            }
+            for (j, q) in self.pts.iter().enumerate() {
+                if j as u32 == i || q.layer != Some(l) || !q.target || (layer.hpa && q.tile != p.tile) {
+                    continue;
+                }
+                if let Some(c) = self.end_cost(world, &layer, q.gid, q.pos) {
+                    out.push((PT | j as u32, c));
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        self.pts[i as usize].fwd = Some(out);
+    }
+
+    fn end_cost(&self, world: &World<'_>, layer: &Layer, gid: u32, pos: P3) -> Option<u64> {
+        if !self.pool.seen(gid) {
+            return None;
+        }
+        let m = &world.meshes[layer.ci];
+        let (q, _, _) = poly_rec(world, m, gid)?;
+        let f = layer.costs.poly(q.area, q.flags, q.part)?;
+        Some(self.pool.g[gid as usize] + mm(dist(self.pool.pos[gid as usize], pos)) * f as u64 / 1000)
+    }
+
+    /// Reverse attachments of the targets of one tile: the cost from each of the tile's abstract vertices to them.
+    fn ensure_rev(&mut self, world: &World<'_>, l: u8, tile: (i32, i32)) {
+        let Some(list) = self.by_tile.get(&(l, tile.0, tile.1)).cloned() else { return };
+        let layer = self.layers[l as usize].clone();
+        let m = &world.meshes[layer.ci];
+        let Some(g) = world.hpa_of(layer.ci) else { return };
+        for i in list {
+            if self.pts[i as usize].rev.is_some() {
+                continue;
+            }
+            let p = self.pts[i as usize].clone();
+            let mut out = Vec::new();
+            if world.is_valid(crate::PolyRef { class: layer.ci as u16, id: p.gid }) {
+                let si = m.by_tile[&p.tile];
+                let mut s = PolySearch::new(
+                    &mut self.pool,
+                    m,
+                    layer.ci,
+                    p.gid,
+                    p.pos,
+                    None,
+                    Tiles::One(si),
+                    true,
+                    &layer.costs,
+                );
+                let mut b = u64::MAX;
+                s.run(world, &mut self.pool, &layer.costs, &mut b);
+                self.work += s.expanded;
+                for &v in g.tile_verts.get(&p.tile).map(Vec::as_slice).unwrap_or(&[]) {
+                    let e = &g.ents[(v / 2) as usize];
+                    if let Some(gid) = side_gid(m, e.side(v % 2))
+                        && let Some(c) = self.end_cost(world, &layer, gid, e.pos(v % 2))
+                    {
+                        out.push((v, c));
+                    }
+                }
+            }
+            self.pts[i as usize].rev = Some(out);
+        }
+    }
+
+    // ---------------------------------------------------------------- search
+
+    #[allow(clippy::too_many_arguments)]
+    fn relax(&mut self, from: u64, rec: Rec, to: u64, dt: u64, dd: u64, via: Via, pos: P3) {
+        let time = rec.time + dt;
+        let danger = rec.danger + dd;
+        let g = self.cost_of(time, danger);
+        if let Some(r) = self.recs.get(&to)
+            && (r.closed || g >= r.g)
+        {
+            return;
+        }
+        self.recs.insert(to, Rec { g, time, danger, parent: from, via, closed: false });
+        let h = self.h(pos);
+        self.open.push(Reverse((g + h, g, to)));
+    }
+
+    fn move_cost(&mut self, world: &World<'_>, from: u64, rec: Rec, to_node: u32, cost_mm: u64, pos: P3) {
+        let (mode, _) = split(from);
+        let to_pos = self.node_pos(world, to_node);
+        let speed = self.mode_speed(mode);
+        let mut t = (cost_mm as f64 / speed).round() as u64;
+        if mode != FOOT
+            && let Some(spec) = self.vehs[((mode - 1) / 2) as usize].spec
+            && rec.parent != NO_KEY
+            && split(rec.parent).0 == mode
+        {
+            let pp = self.node_pos(world, split(rec.parent).1);
+            t += ms(corner_loss(&spec, speed, pp, pos, to_pos));
+        }
+        let kind = self.mode_kind(mode);
+        let dk = (from.min(key(mode, to_node)), from.max(key(mode, to_node)), kind as u8);
+        let d = match self.danger_cache.get(&dk) {
+            Some(&d) => d * t / 1000,
+            None => {
+                // Danger per second of this edge (weighted, per mille), cached.
+                let per = self.seg_danger(kind, pos, to_pos, 1_000_000) / 1000;
+                self.danger_cache.insert(dk, per);
+                per * t / 1000
+            }
+        };
+        self.relax(from, rec, key(mode, to_node), t, d, Via::Move, to_pos);
+    }
+
+    fn expand(&mut self, world: &World<'_>, k: u64, rec: Rec) {
+        let (mode, node) = split(k);
+        let pos = self.node_pos(world, node);
+        let ml = self.mode_layer(mode);
+        if node & PT == 0 {
+            let l = (node >> 24) as u8;
+            let v = node & 0x00FF_FFFF;
+            let ci = self.layers[l as usize].ci;
+            let (succ, tile) = {
+                let g = world.hpa_of(ci).expect("abstract graph");
+                let mut s: Vec<(u32, u64)> = g.adj(v).iter().map(|&(_, t, c)| (vert(l, t), c as u64)).collect();
+                if let Some(c) = g.crossing(world, v) {
+                    s.push((vert(l, v ^ 1), c));
+                }
+                let sd = g.ents[(v / 2) as usize].side(v % 2);
+                (s, (sd.0, sd.1))
+            };
+            for (n, c) in succ {
+                self.move_cost(world, k, rec, n, c, pos);
+            }
+            self.ensure_rev(world, l, tile);
+            if let Some(list) = self.by_tile.get(&(l, tile.0, tile.1)).cloned() {
+                for j in list {
+                    let c = self.pts[j as usize].rev.as_ref().and_then(|r| r.iter().find(|x| x.0 == v).map(|x| x.1));
+                    if let Some(c) = c {
+                        self.move_cost(world, k, rec, PT | j, c, pos);
+                    }
+                }
+            }
+            return;
+        }
+        let i = node & !PT;
+        let pl = self.pts[i as usize].layer;
+        if pl.is_some() && pl == ml {
+            self.ensure_fwd(world, i);
+            let f = self.pts[i as usize].fwd.clone().unwrap_or_default();
+            for (n, c) in f {
+                self.move_cost(world, k, rec, n, c, pos);
+            }
+        }
+        let o = self.opts().clone();
+        // Boarding.
+        if mode == FOOT
+            && let Some(vi) = self.pts[i as usize].board
+        {
+            let vh = self.vehs[vi as usize].clone();
+            if let Some(at) = vh.at_pt {
+                let start_loss = vh.spec.map_or(0.0, |s| vh.cruise / (2.0 * s.accel.max(0.1)));
+                let arrive = self.req.now_ms + rec.time;
+                let mut opts: Vec<(u16, u8, SeatRole, u64)> = Vec::new();
+                if let Some(s) = vh.drive_seat {
+                    opts.push((1 + 2 * vi, s, SeatRole::Driver, 0));
+                }
+                if let (Some((s, role)), Some(ready)) = (vh.ride_seat, vh.driver_ready) {
+                    let wait = ready.saturating_sub(arrive);
+                    if wait <= ms(o.max_wait_s) {
+                        opts.push((2 + 2 * vi, s, role, wait));
+                    }
+                }
+                for (m2, seat, role, wait) in opts {
+                    let t = wait + ms(o.mount_s + start_loss);
+                    let d = self.point_danger(Mode::Foot, pos, wait + ms(o.mount_s));
+                    let a = Action::Board { vehicle: vh.v.id, seat, role, wait_s: wait as f64 / 1000.0 };
+                    self.trans.push(TransRec { action: a, hop: None, seat: Some((seat, role)) });
+                    let ti = (self.trans.len() - 1) as u32;
+                    let to = self.pts[at as usize].pos;
+                    self.relax(k, rec, key(m2, PT | at), t, d, Via::Trans(ti), to);
+                }
+            }
+        }
+        if mode != FOOT {
+            let vi = ((mode - 1) / 2) as usize;
+            let vh = self.vehs[vi].clone();
+            let seat =
+                if mode % 2 == 1 { vh.drive_seat.or(vh.seated) } else { vh.ride_seat.map(|s| s.0).or(vh.seated) };
+            // Getting out at a stop point of this vehicle's layer.
+            if let Some((fp, a)) = self.pts[i as usize].alight
+                && pl.is_some()
+                && pl == vh.layer
+            {
+                let stop_loss = vh.spec.map_or(0.0, |s| vh.cruise / (2.0 * s.decel.max(0.1)));
+                let t = ms(o.dismount_s + stop_loss);
+                let d = self.point_danger(vh.mode, pos, ms(o.dismount_s));
+                let a = match a {
+                    Action::Dismount { .. } => Action::Dismount { vehicle: vh.v.id, seat: seat.unwrap_or(0) },
+                    Action::Beach { link, .. } => Action::Beach { vehicle: vh.v.id, link },
+                    Action::Dock { link, .. } => Action::Dock { vehicle: vh.v.id, link },
+                    x => x,
+                };
+                self.trans.push(TransRec { action: a, hop: None, seat: None });
+                let ti = (self.trans.len() - 1) as u32;
+                let to = self.pts[fp as usize].pos;
+                self.relax(k, rec, key(FOOT, PT | fp), t, d, Via::Trans(ti), to);
+            }
+            // Flights.
+            if self.pts[i as usize].at == Some(vi as u16) {
+                for (hi, h) in vh.hops.iter().enumerate() {
+                    self.trans.push(TransRec { action: h.exit, hop: Some((vi as u16, hi as u32)), seat: None });
+                    let ti = (self.trans.len() - 1) as u32;
+                    let to = self.pts[h.foot as usize].pos;
+                    self.relax(k, rec, key(FOOT, PT | h.foot), h.time, h.danger, Via::Trans(ti), to);
+                }
+            }
+        }
+    }
+
+    /// Do up to `budget` units of work (search expansions and attachment polygon expansions; refinement work
+    /// after). `None`: not finished.
+    pub fn step(&mut self, world: &World<'_>, budget: u64) -> Option<Result<MmPlan, MmError>> {
+        if let Some(e) = self.error {
+            return Some(Err(e));
+        }
+        if world.epoch() != self.epoch {
+            self.phase = PhaseE::Search;
+            self.work = 0;
+            self.expansions = 0;
+            if let Err(e) = self.init(world) {
+                self.error = Some(e);
+                return Some(Err(e));
+            }
+        }
+        let mut budget = budget.max(1);
+        loop {
+            match &mut self.phase {
+                PhaseE::Search => {
+                    let start = self.work;
+                    loop {
+                        if self.work - start >= budget {
+                            return None;
+                        }
+                        if self.work >= self.opts().max_work {
+                            self.error = Some(MmError::WorkLimit);
+                            return Some(Err(MmError::WorkLimit));
+                        }
+                        let Some(Reverse((_f, g, k))) = self.open.pop() else {
+                            self.error = Some(MmError::NoPath);
+                            return Some(Err(MmError::NoPath));
+                        };
+                        let Some(rec) = self.recs.get(&k).copied() else { continue };
+                        if rec.closed || rec.g != g {
+                            continue;
+                        }
+                        self.recs.get_mut(&k).expect("record").closed = true;
+                        self.work += 1;
+                        self.expansions += 1;
+                        let (mode, node) = split(k);
+                        if mode == FOOT && node == PT | self.goal_pt {
+                            let plan = self.build(world, k);
+                            let used = self.work - start;
+                            budget = budget.saturating_sub(used);
+                            let first = match self.opts().refine {
+                                Refine::None => plan.legs.len(),
+                                _ => 0,
+                            };
+                            self.phase = PhaseE::Refine(Box::new(plan), first, None);
+                            break;
+                        }
+                        self.expand(world, k, rec);
+                    }
+                }
+                PhaseE::Refine(plan, idx, cur) => {
+                    let refine = self.req.options.refine;
+                    let done_with = |plan: &MmPlan, idx: usize| -> bool {
+                        if idx >= plan.legs.len() {
+                            return true;
+                        }
+                        match refine {
+                            Refine::None => true,
+                            Refine::All => false,
+                            // The first leg, and past it while legs are already refined (swims and falls).
+                            Refine::First => {
+                                idx > 0 && plan.legs[..idx].iter().any(|l| !matches!(l.geometry, Geometry::Points(_)))
+                            }
+                        }
+                    };
+                    if done_with(plan, *idx) {
+                        let p = (**plan).clone();
+                        self.phase = PhaseE::Done;
+                        return Some(Ok(p));
+                    }
+                    if !matches!(plan.legs[*idx].geometry, Geometry::Lazy) {
+                        *idx += 1;
+                        continue;
+                    }
+                    if cur.is_none() {
+                        *cur = Some(Box::new(LegRefiner::new(
+                            world,
+                            self.env,
+                            &plan.legs[*idx],
+                            &self.req.options,
+                            &self.req.vehicles,
+                        )));
+                    }
+                    let r = cur.as_mut().expect("refiner");
+                    let before = r.work;
+                    let out = r.step(world, budget);
+                    let used = r.work - before;
+                    self.work += used;
+                    budget = budget.saturating_sub(used.max(1));
+                    let geo = out?;
+                    let leg = &mut plan.legs[*idx];
+                    if let Geometry::Foot(p) = &geo {
+                        leg.actions = super::refine::actions_of(p);
+                    }
+                    leg.geometry = geo;
+                    *idx += 1;
+                    *cur = None;
+                    if budget == 0 {
+                        return None;
+                    }
+                }
+                PhaseE::Done => return Some(Err(MmError::NoPath)),
+            }
+        }
+    }
+
+    /// Plan to completion.
+    pub fn run(&mut self, world: &World<'_>) -> Result<MmPlan, MmError> {
+        loop {
+            if let Some(r) = self.step(world, u64::MAX / 4) {
+                return r;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- legs
+
+    #[allow(clippy::too_many_arguments)]
+    fn point_leg(mode: Mode, from: P3, to: P3, enter: Action, exit: Action, t0: u64, t1: u64, danger: u64) -> Leg {
+        Leg {
+            mode,
+            class: None,
+            vehicle: None,
+            seat: None,
+            role: None,
+            start: from,
+            end: to,
+            route: vec![from, to],
+            tiles: Vec::new(),
+            enter,
+            exit,
+            t_start: t0 as f64 / 1000.0,
+            eta: t1 as f64 / 1000.0,
+            danger: danger as f64 / 1000.0,
+            end_yaw: None,
+            geometry: Geometry::Points(vec![from, to]),
+            actions: Vec::new(),
+        }
+    }
+
+    fn build(&self, world: &World<'_>, goal: u64) -> MmPlan {
+        let mut chain: Vec<(u64, Rec)> = Vec::new();
+        let mut at = goal;
+        while at != NO_KEY {
+            let r = self.recs[&at];
+            chain.push((at, r));
+            at = r.parent;
+        }
+        chain.reverse();
+        let now = self.req.now_ms;
+        let mut legs: Vec<Leg> = Vec::new();
+        // Legs before the start point (a swim, a fall).
+        let (k0, r0) = chain[0];
+        let sp = &self.pts[(split(k0).1 & !PT) as usize];
+        let (mut t_acc, mut d_acc, mut enter) = (0u64, 0u64, Action::None);
+        if let Some((_, _, _, pre)) = &sp.start {
+            for pl in pre {
+                legs.push(Self::point_leg(
+                    pl.mode,
+                    pl.from,
+                    pl.to,
+                    pl.enter,
+                    pl.exit,
+                    t_acc,
+                    t_acc + pl.time,
+                    pl.danger,
+                ));
+                t_acc += pl.time;
+                d_acc += pl.danger;
+                enter = pl.exit;
+            }
+        }
+        let mut cur = self.open_leg(world, k0, r0, d_acc, enter);
+        let mut claims = Vec::new();
+        let mut meets = Vec::new();
+        for w in chain.windows(2) {
+            let ((pk, pr), (ck, cr)) = (w[0], w[1]);
+            let Via::Trans(ti) = cr.via else {
+                cur.add(self, world, ck, cr);
+                continue;
+            };
+            let tr = &self.trans[ti as usize];
+            let mut next_d0 = pr.danger;
+            if let Some((vi, hi)) = tr.hop {
+                // A flight: the leg that held the aircraft's point becomes the flight (and a fall after a jump).
+                let h = &self.vehs[vi as usize].hops[hi as usize];
+                let mut air = cur.finish();
+                air.route = h.route.clone();
+                air.start = h.route[0];
+                air.end = h.air_end;
+                air.exit = h.exit;
+                air.eta = (pr.time + h.fly) as f64 / 1000.0;
+                air.danger = (pr.danger - cur.d0 + h.fly_danger) as f64 / 1000.0;
+                air.actions = vec![(0, h.takeoff)];
+                air.tiles.clear();
+                air.end_yaw = None;
+                legs.push(air);
+                if let Some((land, fall)) = h.fall {
+                    let t = pr.time + h.fly;
+                    legs.push(Self::point_leg(
+                        Mode::Parachute,
+                        h.air_end,
+                        land,
+                        h.exit,
+                        h.exit,
+                        t,
+                        t + fall,
+                        h.danger - h.fly_danger,
+                    ));
+                }
+                next_d0 = pr.danger + h.danger;
+            } else {
+                cur.leg.exit = tr.action;
+                legs.push(cur.finish());
+            }
+            if let Action::Board { vehicle, seat, wait_s, .. } = tr.action {
+                let eta_ms = now + pr.time + ms(wait_s);
+                let travel = (pr.time as f64 / 1000.0).max(1.0);
+                claims.push(SeatClaim { vehicle, seat, eta_ms, deadline_ms: eta_ms + ms((0.5 * travel).max(10.0)) });
+                if let Some(vh) = self.vehs.iter().find(|v| v.v.id == vehicle) {
+                    meets.push(Meet {
+                        vehicle,
+                        pos: vh.v.pos,
+                        vel: vh.v.vel,
+                        plan_ms: now,
+                        board_ms: eta_ms,
+                        at: self.node_pos(world, split(pk).1),
+                    });
+                }
+            }
+            cur = self.open_leg(world, ck, cr, next_d0, tr.action);
+            if let Some((s, role)) = tr.seat {
+                cur.leg.seat = Some(s);
+                cur.leg.role = Some(role);
+            }
+        }
+        legs.push(cur.finish());
+        let mut tiles: Vec<TileKey> = legs.iter().flat_map(|l| l.tiles.iter().copied()).collect();
+        tiles.sort();
+        tiles.dedup();
+        let stamp = world.stamp(&tiles);
+        let (_, gr) = *chain.last().expect("chain");
+        MmPlan {
+            legs,
+            eta: gr.time as f64 / 1000.0,
+            cost: gr.g,
+            danger: gr.danger as f64 / 1000.0,
+            stamp,
+            claims,
+            meets,
+            work: self.work,
+        }
+    }
+
+    fn tile_of(&self, world: &World<'_>, node: u32) -> Option<TileKey> {
+        if node & PT != 0 {
+            let p = &self.pts[(node & !PT) as usize];
+            let l = p.layer?;
+            return Some(TileKey { layer: self.layers[l as usize].layer_id, tx: p.tile.0, ty: p.tile.1 });
+        }
+        let l = (node >> 24) as usize;
+        let v = node & 0x00FF_FFFF;
+        let g = world.hpa_of(self.layers[l].ci)?;
+        let sd = g.ents[(v / 2) as usize].side(v % 2);
+        Some(TileKey { layer: self.layers[l].layer_id, tx: sd.0, ty: sd.1 })
+    }
+
+    fn open_leg(&self, world: &World<'_>, k: u64, r: Rec, d0: u64, enter: Action) -> LegBuild {
+        let (mode, node) = split(k);
+        let pos = self.node_pos(world, node);
+        let (m, class, vehicle, seat, role) = if mode == FOOT {
+            (Mode::Foot, Some(self.agent().foot), None, None, None)
+        } else {
+            let vh = &self.vehs[((mode - 1) / 2) as usize];
+            let seat = vh.seated.or(if mode % 2 == 1 { vh.drive_seat } else { vh.ride_seat.map(|s| s.0) });
+            let role = seat.and_then(|s| vh.v.seat(s)).map(|s| s.role);
+            (vh.mode, Some(vh.v.class), Some(vh.v.id), seat, role)
+        };
+        LegBuild {
+            leg: Leg {
+                mode: m,
+                class,
+                vehicle,
+                seat,
+                role,
+                start: pos,
+                end: pos,
+                route: vec![pos],
+                tiles: self.tile_of(world, node).into_iter().collect(),
+                enter,
+                exit: Action::None,
+                t_start: r.time as f64 / 1000.0,
+                eta: r.time as f64 / 1000.0,
+                danger: r.danger.saturating_sub(d0) as f64 / 1000.0,
+                end_yaw: None,
+                geometry: Geometry::Lazy,
+                actions: Vec::new(),
+            },
+            d0,
+        }
+    }
+}
+
+/// A leg being assembled; `d0` is the danger before its entering transition (the transition's danger is the leg's).
+struct LegBuild {
+    leg: Leg,
+    d0: u64,
+}
+
+impl LegBuild {
+    fn add(&mut self, p: &MmPlanner<'_>, world: &World<'_>, k: u64, r: Rec) {
+        let node = split(k).1;
+        self.leg.route.push(p.node_pos(world, node));
+        if let Some(t) = p.tile_of(world, node) {
+            self.leg.tiles.push(t);
+        }
+        self.leg.eta = r.time as f64 / 1000.0;
+        self.leg.danger = r.danger.saturating_sub(self.d0) as f64 / 1000.0;
+    }
+
+    fn finish(&mut self) -> Leg {
+        let mut l = self.leg.clone();
+        l.end = *l.route.last().expect("route");
+        l.tiles.sort();
+        l.tiles.dedup();
+        if l.route.len() >= 2 && matches!(l.mode, Mode::Ground | Mode::Boat) {
+            let n = l.route.len();
+            let (a, b) = (l.route[n - 2], l.route[n - 1]);
+            if d2(a, b) > 1e-6 {
+                l.end_yaw = Some(crate::vehicle::fmath::atan2(b[1] - a[1], b[0] - a[0]));
+            }
+        }
+        l
+    }
+}

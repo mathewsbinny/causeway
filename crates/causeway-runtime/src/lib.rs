@@ -37,6 +37,7 @@ pub mod dynamic;
 pub mod geom;
 pub mod hpa;
 pub mod mesh;
+pub mod multimodal;
 pub mod query;
 pub mod tact;
 pub mod vehicle;

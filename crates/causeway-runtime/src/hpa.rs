@@ -1023,10 +1023,27 @@ impl<C: CostModel> Planner<C> {
     }
 
     fn finish(&mut self, w: &World<'_>, partial: bool) -> Path {
-        let m = &w.meshes[self.class];
-        let ci = self.class as u16;
-        let pulled = query::straight(m, &self.corr, self.start.1, self.goal.1);
-        let mut points = vec![Waypoint { pos: to32(self.start.1), kind: WaypointKind::Start }];
+        path_from(w, self.class, &self.corr, self.start, self.goal, self.total, self.hier, partial)
+    }
+}
+
+/// A [`Path`] from a polygon corridor: the funnel's waypoints (link ends marked), the corridor, its tiles' stamp.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn path_from(
+    w: &World<'_>,
+    class: usize,
+    corr: &[Step],
+    start: (u32, P3),
+    goal: (u32, P3),
+    cost: u64,
+    hier: bool,
+    partial: bool,
+) -> Path {
+    {
+        let m = &w.meshes[class];
+        let ci = class as u16;
+        let pulled = query::straight(m, corr, start.1, goal.1);
+        let mut points = vec![Waypoint { pos: to32(start.1), kind: WaypointKind::Start }];
         let link_kind = |c: &crate::mesh::Conn| {
             m.link_of(c)
                 .map(|le| (LinkKind::from_u8(le.rec.kind).unwrap_or(LinkKind::JumpUp), le.rec.reference))
@@ -1052,19 +1069,19 @@ impl<C: CostModel> Planner<C> {
         {
             last.kind = WaypointKind::End;
         }
-        let corridor: Vec<PolyRef> = self.corr.iter().map(|s| PolyRef { class: ci, id: s.gid }).collect();
-        let mut keys: Vec<_> = self.corr.iter().map(|s| m.slots[m.slot_of(s.gid) as usize].key).collect();
+        let corridor: Vec<PolyRef> = corr.iter().map(|s| PolyRef { class: ci, id: s.gid }).collect();
+        let mut keys: Vec<_> = corr.iter().map(|s| m.slots[m.slot_of(s.gid) as usize].key).collect();
         keys.sort();
         keys.dedup();
         let stamp = w.stamp(&keys);
         Path {
             points,
             corridor,
-            cost: self.total,
+            cost,
             stamp,
-            start: NavPoint { pos: to32(self.start.1), poly: PolyRef { class: ci, id: self.start.0 } },
-            goal: NavPoint { pos: to32(self.goal.1), poly: PolyRef { class: ci, id: self.goal.0 } },
-            hierarchical: self.hier,
+            start: NavPoint { pos: to32(start.1), poly: PolyRef { class: ci, id: start.0 } },
+            goal: NavPoint { pos: to32(goal.1), poly: PolyRef { class: ci, id: goal.0 } },
+            hierarchical: hier,
             partial,
         }
     }

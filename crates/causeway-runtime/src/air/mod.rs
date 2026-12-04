@@ -9,11 +9,16 @@
 pub mod dubins3;
 pub mod field;
 pub mod heli;
+pub mod hybrid;
 pub mod links;
 pub mod plane;
 
 pub use field::AirField;
-pub use heli::{Exposure, HeliLayer, HeliPlan, HeliPlanner, HeliSpec, MaskedThreats, Threat, ThreatSite, attack_point};
+pub use heli::{
+    Exposure, HeliLayer, HeliPlan, HeliPlanner, HeliSpec, MaskedThreats, PreferredHeight, Threat, ThreatSite,
+    attack_point,
+};
+pub use hybrid::{HybridPlanner, HybridSpec, StretchInfo, ThreatZones};
 pub use links::{ParachuteLink, PickupPoint, parachute_at, parachute_links, pickup_points};
 pub use plane::{PlaneLayer, PlanePath, PlaneSpec};
 
