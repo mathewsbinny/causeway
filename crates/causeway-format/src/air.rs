@@ -1,4 +1,4 @@
-//! `AIRF`: the air layer (docs/06-format.md 6.3.5, docs/03-techniques.md 3.7.1), round CW8.
+//! `AIRF`: the air layer (docs/06-format.md 6.3.7, docs/03-techniques.md 3.7.1), round CW8.
 //!
 //! Per air class (rotary or fixed wing) a **2.5-D flight field** on the class's own grid (`cell_mm`, tiles of
 //! `tile_cells`): per cell the highest solid top (terrain, collision, water surface) and the **flight floor** (that

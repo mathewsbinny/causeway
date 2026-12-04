@@ -103,6 +103,7 @@ fn round_trip_is_byte_identical() {
     assert_eq!(t.flags.get(4), Some(1));
     assert!(a.tile(4, 0, 0).is_none());
     assert_eq!(v.to_owned_data().to_bytes(), b);
+    assert_eq!(v.container.header.minor, nav::MINOR_AIR);
     assert_eq!(nav(air()), b, "deterministic");
     // The chunk sits before META and its payload is 16-byte aligned.
     let c = v.container.chunk(AIRF).unwrap();
@@ -110,6 +111,7 @@ fn round_trip_is_byte_identical() {
     // An empty air layer writes no chunk.
     let e = nav(AirData::default());
     assert!(NavView::open(&e).unwrap().air.is_none());
+    assert_eq!(NavView::open(&e).unwrap().container.header.minor, nav::MINOR);
 }
 
 fn refused(a: AirData) -> FormatError {

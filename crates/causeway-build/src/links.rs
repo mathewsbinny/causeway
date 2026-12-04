@@ -10,6 +10,7 @@
 //!   centre. The planner may route through it when the agent can destroy the part; a rebuild after the part is
 //!   destroyed makes it real ground.
 
+use causeway_format::brch::BreachRecord;
 use causeway_format::common::NONE_U16;
 use causeway_format::nav::{LINK_BIDIR, LINK_INACTIVE, LinkKind, OffMeshLink};
 use causeway_format::scene::{PieceKind, SceneView};
@@ -90,6 +91,33 @@ pub struct BreachCandidate {
     pub long: f32,
     /// Bottom of the intact pieces, metres.
     pub zmin: f32,
+}
+
+impl BreachCandidate {
+    /// As a `BRCH` record.
+    pub fn to_record(&self) -> BreachRecord {
+        BreachRecord {
+            part: self.part as u32,
+            axis: self.axis as u8,
+            center: self.center,
+            half_thick: self.half_thick,
+            long: self.long,
+            zmin: self.zmin,
+            ..BreachRecord::default()
+        }
+    }
+
+    /// From a `BRCH` record.
+    pub fn from_record(r: &BreachRecord) -> Self {
+        Self {
+            part: r.part as u16,
+            center: r.center,
+            axis: r.axis as usize,
+            half_thick: r.half_thick,
+            long: r.long,
+            zmin: r.zmin,
+        }
+    }
 }
 
 /// The breach candidates of a scene, in part order.

@@ -1,5 +1,5 @@
 //! The flight field of one air class, read in place from the `.cwnav`'s `AIRF` chunk: per cell the highest solid
-//! and the flight floor (docs/06-format.md 6.3.5), plus the class's spots, lanes and drop zones.
+//! and the flight floor (docs/06-format.md 6.3.7), plus the class's spots, lanes and drop zones.
 
 use causeway_format::NavView;
 use causeway_format::air::{AirClassRec, AirDrop, AirLane, AirSpot, AirTileView};

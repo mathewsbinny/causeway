@@ -4,9 +4,10 @@
 //! The bake driver ([`bake`]), the tile-cache rasterisation ([`raster`]), the ground pipeline after it
 //! ([`pipeline`]: filters, compact heightfield, erosion, watershed regions, contours, polygons, detail, BV trees;
 //! round CW2), off-mesh links ([`links`]), a navmesh inspector for tests and goldens ([`inspect`]), the synthetic
-//! corpus ([`corpus`]; the vehicle scenes of CW6 in [`vcorpus`]) and the golden ratchet ([`golden`]). Vehicle
-//! planning itself is in causeway-runtime (`vehicle`); the air layer's bake ([`air`]: flight fields, landing spots,
-//! lanes, drop zones, the overhang measurement; round CW8) with its test scenes in [`acorpus`]; boats are CW7.
+//! corpus ([`corpus`]; the vehicle scenes of CW6 in [`vcorpus`], the steering scenes of CW10 in [`scorpus`]) and
+//! the golden ratchet ([`golden`]). Vehicle planning itself is in causeway-runtime (`vehicle`), steering in
+//! causeway-steer; the air layer's bake ([`air`]: flight fields, landing spots, lanes, drop zones, the overhang
+//! measurement; round CW8) with its test scenes in [`acorpus`]; boats are CW7.
 //!
 //! The only external dependency is `rayon`, behind the `parallel` feature; the bytes are the same either way.
 
@@ -19,6 +20,9 @@ pub mod inspect;
 pub mod links;
 pub mod pipeline;
 pub mod raster;
+pub mod rebuild;
+pub mod scorpus;
 pub mod vcorpus;
 
-pub use bake::{BAKER_VERSION, BakeOptions, BakeReport, bake};
+pub use bake::{BAKER_VERSION, BakeOptions, BakeReport, bake, bake_states};
+pub use rebuild::Rebuilder;

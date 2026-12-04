@@ -1,22 +1,22 @@
 //! `cwabench`: air layer timings and the overhang measurement (round CW8).
 //!
 //! ```text
-//! cwabench [<file.cwscene>] [--nav <file.cwnav>] [--add-plane] [--pairs N] [--seed S] [--threads N]
+//! cwabench [<file.cwscene>] [--overhangs] [--add-plane] [--pairs N] [--seed S] [--threads N]
 //! ```
 //!
 //! Bakes the air layer of the scene alone (`causeway_build::air::bake_air`; time, `AIRF` bytes, tiles, cells,
 //! spots, lanes, drops), then plans `N` random helicopter routes (start and goal 20 m over the floor inside the
 //! scene's bounds, threatened and transit alternately) and `N` random aeroplane routes (cruise height, random
 //! headings), and prints their times. `--add-plane` adds the air scenes' aeroplane class (id 5) to a scene without
-//! one (BFBC2 levels have no fixed-wing spawner). `--nav` names the scene's full bake: the overhang measurement of
-//! every air class against its tile cache (time and counts). Without a file the `air_valley` scene is used.
+//! one (BFBC2 levels have no fixed-wing spawner). `--overhangs`: the overhang measurement of every air class over
+//! the whole scene, rasterised again tile by tile (time and counts). Without a file the `air_valley` scene is used.
 
 use std::process::ExitCode;
 use std::time::Instant;
 
 use causeway_build::acorpus;
 use causeway_build::air::field::{bounds, scene_tris};
-use causeway_build::air::measure::measure_overhangs;
+use causeway_build::air::measure::measure_overhangs_scene;
 use causeway_build::air::{AirParams, bake_air};
 use causeway_format::scene::{Scene, SceneView};
 use causeway_format::{Domain, NavData, NavView};
@@ -186,12 +186,10 @@ fn run(args: &[String]) -> Result<(), String> {
         stats("  mean height over the floor, threatened", "m", &mut agl_low);
         stats("  mean height over the floor, transit", "m", &mut agl_high);
     }
-    if let Some(path) = opt("--nav") {
-        let nb = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-        let nv = NavView::open(&nb).map_err(|e| e.to_string())?;
+    if args.iter().any(|a| a == "--overhangs") {
         for c in scene.classes.iter().filter(|c| AirParams::of(c).is_some()) {
             let t = Instant::now();
-            let r = measure_overhangs(&nv, c);
+            let r = measure_overhangs_scene(&sv, c, threads);
             println!("overhangs, class {} ({:.1} s): {}", c.id, t.elapsed().as_secs_f64(), r.line());
         }
     }

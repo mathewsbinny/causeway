@@ -1,7 +1,8 @@
 //! The measurement doc 03 (3.7) asks for before any sparse voxel octree: how much flyable space lies *under*
 //! solids, which the 2.5-D floor cannot represent (it always routes over them).
 //!
-//! From the `.cwnav`'s tile cache (the finest ground rasterisation, 0.2 m columns on BFBC2 levels): per column the
+//! From the finest ground rasterisation (0.2 m columns on BFBC2 levels; the scene rasterised again, or a
+//! `.cwnav`'s tile cache, which since round CW5 holds only the tiles that can change): per column the
 //! intact solid spans are merged and the free gaps between them measured. A column **overhangs** when a gap of at
 //! least 2 m lies under a solid; it is a **passage** column when the gap fits the air class (its height plus twice
 //! its vertical clearance). Columns are gathered into the class's field cells (a cell counts when at least half its
@@ -13,10 +14,13 @@
 
 use std::collections::BTreeMap;
 
-use causeway_format::nav::{AREA_WATER_SURFACE, NavView, SPAN_INACTIVE};
+use causeway_format::nav::{AREA_WATER_SURFACE, CacheTile, NavView, SPAN_INACTIVE};
+use causeway_format::scene::SceneView;
 use causeway_format::{AgentClass, TileKey};
 
 use super::AirParams;
+use crate::bake::{ground_groups, par_map, tile_jobs};
+use crate::raster::{Grid, rasterise_tile, scene_tris};
 
 /// The overhang measurement of one air class over a `.cwnav`'s tile cache.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -69,74 +73,121 @@ impl OverhangReport {
 /// Per field cell: (solid columns, overhang columns, passage columns).
 type CellCounts = (u32, u32, u32);
 
-/// Measure the overhangs of air class `air` against the tile cache of the finest ground layer.
+/// Measure the overhangs of air class `air` against a `.cwnav`'s tile cache. Since round CW5 the cache holds only
+/// the tiles that can change (those with destructible parts), so on such files this sees only those; measure a
+/// whole level with [`measure_overhangs_scene`].
 pub fn measure_overhangs(nav: &NavView<'_>, air: &AgentClass) -> OverhangReport {
     let mut r = OverhangReport::default();
     let Some(p) = AirParams::of(air) else { return r };
-    let need_mm = air.height_mm as u64 + 2 * p.clear_v_mm as u64;
-    r.need_m = need_mm as f64 / 1000.0;
     let mut cells: BTreeMap<(i64, i64), CellCounts> = BTreeMap::new();
     let classes = nav.classes.to_vec();
-    let air_cell = air.cell_mm as i64;
     for rec in nav.cache.iter() {
         let Some(leader) = classes.iter().filter(|c| c.layer == rec.key.layer).min_by_key(|c| c.id) else { continue };
         let Some(Ok(t)) = nav.cache_tile(TileKey { layer: rec.key.layer, tx: rec.key.tx, ty: rec.key.ty }) else {
             continue;
         };
-        let h = t.header;
-        let (cs, ch) = (leader.cell_mm as i64, leader.cell_h_mm as u64);
-        let n = leader.tile_cells as i64;
-        let b = h.border as i64;
-        let gap2 = 2000u64.div_ceil(ch.max(1));
-        let gap_need = need_mm.div_ceil(ch.max(1));
-        let mut local: BTreeMap<(i64, i64), CellCounts> = BTreeMap::new();
-        let mut merged: Vec<(u64, u64)> = Vec::new();
-        for y in b..b + n {
-            for x in b..b + n {
-                r.columns += 1;
-                let c = (y * h.width as i64 + x) as usize;
-                let (a, e) = (t.columns[c] as usize, t.columns[c + 1] as usize);
-                merged.clear();
-                for s in &t.spans[a..e] {
-                    if s.area & SPAN_INACTIVE != 0 || s.area & 0x7F == AREA_WATER_SURFACE {
-                        continue;
-                    }
-                    let (lo, hi) = (s.smin as u64, s.smax as u64);
-                    match merged.last_mut() {
-                        Some(m) if lo <= m.1 => m.1 = m.1.max(hi),
-                        _ => merged.push((lo, hi)),
-                    }
-                }
-                if merged.is_empty() {
-                    continue;
-                }
-                r.solid_columns += 1;
-                let best_gap = merged.windows(2).map(|w| w[1].0.saturating_sub(w[0].1)).max().unwrap_or(0);
-                let wx = leader.origin_mm[0] as i64 + (rec.key.tx as i64 * n + x - b) * cs;
-                let wy = leader.origin_mm[1] as i64 + (rec.key.ty as i64 * n + y - b) * cs;
-                let key = (
-                    (wx - air.origin_mm[0] as i64).div_euclid(air_cell),
-                    (wy - air.origin_mm[1] as i64).div_euclid(air_cell),
-                );
-                let e = local.entry(key).or_default();
-                e.0 += 1;
-                if best_gap >= gap2 {
-                    r.overhang_columns += 1;
-                    e.1 += 1;
-                }
-                if best_gap >= gap_need {
-                    r.passage_columns += 1;
-                    e.2 += 1;
-                }
-            }
-        }
-        for (k, v) in local {
-            let e = cells.entry(k).or_default();
-            e.0 += v.0;
-            e.1 += v.1;
-            e.2 += v.2;
+        add_tile(&mut r, &mut cells, leader, &t, air, &p);
+    }
+    finish(r, cells, air, &p)
+}
+
+/// Measure the overhangs of air class `air` over a whole scene: every tile of the finest ground rasterisation group
+/// rasterised again exactly as the bake does (the same spans the tile cache held for every tile before round CW5),
+/// `threads` at a time, and dropped once counted.
+pub fn measure_overhangs_scene(scene: &SceneView<'_>, air: &AgentClass, threads: usize) -> OverhangReport {
+    let mut r = OverhangReport::default();
+    let Some(p) = AirParams::of(air) else { return r };
+    let classes = scene.classes.to_vec();
+    let Some((leader, _)) = ground_groups(&classes).into_iter().next() else { return r };
+    let g = Grid::of(&leader);
+    let tris = scene_tris(scene, &g);
+    let jobs = tile_jobs(&g, &tris);
+    let mut cells: BTreeMap<(i64, i64), CellCounts> = BTreeMap::new();
+    for chunk in jobs.chunks(threads.max(1) * 4) {
+        for t in
+            par_map(chunk, threads, |((tx, ty), idx)| rasterise_tile(&g, *tx, *ty, &tris, idx)).into_iter().flatten()
+        {
+            add_tile(&mut r, &mut cells, &leader, &t, air, &p);
         }
     }
+    finish(r, cells, air, &p)
+}
+
+/// Count one cache tile's interior columns into the report and the air class's field cells.
+fn add_tile(
+    r: &mut OverhangReport,
+    cells: &mut BTreeMap<(i64, i64), CellCounts>,
+    leader: &AgentClass,
+    t: &CacheTile,
+    air: &AgentClass,
+    p: &AirParams,
+) {
+    let need_mm = air.height_mm as u64 + 2 * p.clear_v_mm as u64;
+    r.need_m = need_mm as f64 / 1000.0;
+    let air_cell = air.cell_mm as i64;
+    let h = t.header;
+    let (cs, ch) = (leader.cell_mm as i64, leader.cell_h_mm as u64);
+    let n = leader.tile_cells as i64;
+    let b = h.border as i64;
+    let gap2 = 2000u64.div_ceil(ch.max(1));
+    let gap_need = need_mm.div_ceil(ch.max(1));
+    let mut local: BTreeMap<(i64, i64), CellCounts> = BTreeMap::new();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for y in b..b + n {
+        for x in b..b + n {
+            r.columns += 1;
+            let c = (y * h.width as i64 + x) as usize;
+            let (a, e) = (t.columns[c] as usize, t.columns[c + 1] as usize);
+            merged.clear();
+            for s in &t.spans[a..e] {
+                if s.area & SPAN_INACTIVE != 0 || s.area & 0x7F == AREA_WATER_SURFACE {
+                    continue;
+                }
+                let (lo, hi) = (s.smin as u64, s.smax as u64);
+                match merged.last_mut() {
+                    Some(m) if lo <= m.1 => m.1 = m.1.max(hi),
+                    _ => merged.push((lo, hi)),
+                }
+            }
+            if merged.is_empty() {
+                continue;
+            }
+            r.solid_columns += 1;
+            let best_gap = merged.windows(2).map(|w| w[1].0.saturating_sub(w[0].1)).max().unwrap_or(0);
+            let wx = leader.origin_mm[0] as i64 + (h.tx as i64 * n + x - b) * cs;
+            let wy = leader.origin_mm[1] as i64 + (h.ty as i64 * n + y - b) * cs;
+            let key = (
+                (wx - air.origin_mm[0] as i64).div_euclid(air_cell),
+                (wy - air.origin_mm[1] as i64).div_euclid(air_cell),
+            );
+            let e = local.entry(key).or_default();
+            e.0 += 1;
+            if best_gap >= gap2 {
+                r.overhang_columns += 1;
+                e.1 += 1;
+            }
+            if best_gap >= gap_need {
+                r.passage_columns += 1;
+                e.2 += 1;
+            }
+        }
+    }
+    for (k, v) in local {
+        let e = cells.entry(k).or_default();
+        e.0 += v.0;
+        e.1 += v.1;
+        e.2 += v.2;
+    }
+}
+
+/// Classify the field cells, erode the passages by the clearance radius and count the components.
+fn finish(
+    mut r: OverhangReport,
+    cells: BTreeMap<(i64, i64), CellCounts>,
+    air: &AgentClass,
+    p: &AirParams,
+) -> OverhangReport {
+    let air_cell = air.cell_mm as i64;
     r.cells = cells.len() as u64;
     let mut passage: Vec<(i64, i64)> = Vec::new();
     for (&k, &(solid, over, pass)) in &cells {

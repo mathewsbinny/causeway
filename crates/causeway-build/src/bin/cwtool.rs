@@ -10,6 +10,11 @@
 //! cwtool qbench [<file.cwnav>] [--grid M] [--pairs N] [--threads N] [--class ID] [--seed S]
 //!                                              query timings: nearest, A*, HPA*, raycast (synthetic M m grid
 //!                                              baked first when no file is given)
+//! cwtool dynbench <in.cwscene> [--nav <baked.cwnav>] [--threads N] [--no-verify] [--churn N]
+//!                                              destruction scenarios (a wall with a breach link, the largest
+//!                                              collapsing object, the part carrying the most walkable area):
+//!                                              rebuild and swap times, memory, and (unless --no-verify) the
+//!                                              rebuilt world against a fresh bake of the same part states
 //! ```
 
 use std::process::ExitCode;
@@ -22,7 +27,8 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage: cwtool corpus <dir> | bake <in.cwscene> <out.cwnav> [--threads N] | json <file> [--full] | \
          obj <file> [--spans] | check <file> | bench [--runs N] [--threads N] | \
-         qbench [<file.cwnav>] [--grid M] [--pairs N] [--threads N] [--class ID] [--seed S]"
+         qbench [<file.cwnav>] [--grid M] [--pairs N] [--threads N] [--class ID] [--seed S] | \
+         dynbench <in.cwscene> [--nav <file.cwnav>] [--threads N] [--no-verify] [--churn N]"
     );
     ExitCode::from(2)
 }
@@ -62,6 +68,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
         Some("qbench") => qbench(args, &num)?,
+        Some("dynbench") => dynbench(args, &num)?,
         Some("corpus") => {
             let dir = args.get(1).ok_or("missing <dir>")?;
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -250,6 +257,175 @@ fn qbench(args: &[String], num: &dyn Fn(&str, usize) -> Result<usize, String>) -
     stats("hpa_work", "expansions", &mut w_hpa);
     stats("hpa_length_over_astar_length", "", &mut ratio);
     stats("pair_distance", "m", &mut dist);
+    Ok(())
+}
+
+fn dynbench(args: &[String], num: &dyn Fn(&str, usize) -> Result<usize, String>) -> Result<(), String> {
+    use causeway_build::rebuild::{Rebuilder, compare_world};
+    use causeway_format::nav::LinkKind;
+    use causeway_runtime::{NavEvent, TileBuilder, World};
+    use std::time::Instant;
+    let scene_path = args.get(1).filter(|a| !a.starts_with("--")).ok_or("missing <in.cwscene>")?;
+    let sb = read(scene_path)?;
+    let threads = num("--threads", 1)?;
+    let churn = num("--churn", 40)?;
+    let verify = !args.iter().any(|a| a == "--no-verify");
+    let nav = match args.iter().position(|a| a == "--nav").and_then(|k| args.get(k + 1)) {
+        Some(p) => read(p)?,
+        None => {
+            let t = Instant::now();
+            let (b, r) = bake(&sb, BakeOptions { threads }).map_err(|e| e.to_string())?;
+            println!("bake {:.1} s, {} bytes, {}", t.elapsed().as_secs_f64(), b.len(), r.line());
+            b
+        }
+    };
+    let t = Instant::now();
+    let base = World::load(&nav).map_err(|e| e.to_string())?;
+    println!(
+        "load {:.1} ms, file {} bytes, world heap {} bytes, pointer width {} bits",
+        t.elapsed().as_secs_f64() * 1e3,
+        nav.len(),
+        base.heap_bytes(),
+        usize::BITS
+    );
+    let rb = Rebuilder::new(&base.classes().to_vec());
+    let v = base.file();
+    let g = &v.parts;
+    // Scenarios.
+    let wall = v
+        .tiles
+        .iter()
+        .flat_map(|r| v.tile(r.key).map(|t| t.links.iter().collect::<Vec<_>>()).unwrap_or_default())
+        .filter(|l| LinkKind::from_u8(l.kind) == Some(LinkKind::Breach))
+        .map(|l| l.reference)
+        .min();
+    let house = g
+        .objects
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.ruin_part != u16::MAX)
+        .max_by_key(|(i, o)| (o.part_count, usize::MAX - i))
+        .map(|(_, o)| o.object_ref);
+    let infantry_layer = v.classes.iter().map(|c| c.layer).min().unwrap_or(0);
+    let mut area: std::collections::BTreeMap<u16, i64> = std::collections::BTreeMap::new();
+    for r in v.tiles.iter().filter(|r| r.key.layer == infantry_layer) {
+        let Some(t) = v.tile(r.key) else { continue };
+        let two_state = |p: u16| g.parts.get(p as usize).is_some_and(|d| d.state_count >= 2);
+        for p in t.polys.iter().filter(|p| p.part != u16::MAX && two_state(p.part)) {
+            let n = p.vert_count as usize;
+            let q: Vec<[i64; 2]> = (0..n)
+                .map(|k| t.verts.get(p.verts[k] as usize).unwrap_or([0; 3]))
+                .map(|x| [x[0] as i64, x[1] as i64])
+                .collect();
+            let a2: i64 = (0..n).map(|k| q[k][0] * q[(k + 1) % n][1] - q[(k + 1) % n][0] * q[k][1]).sum();
+            *area.entry(p.part).or_default() += a2.abs();
+        }
+    }
+    let bridge = area.iter().max_by_key(|&(p, a)| (*a, u16::MAX - p)).map(|(&p, _)| p as u32);
+    let part_ev = |p: u32| -> Option<NavEvent> {
+        let dp = g.parts.get(p as usize)?;
+        let o = g.objects.get(dp.object as usize)?;
+        Some(NavEvent::PartState {
+            object: o.object_ref,
+            part: dp.part_number,
+            state: dp.state_count.saturating_sub(1) as u8,
+        })
+    };
+    let scenarios: Vec<(&str, Option<NavEvent>)> = vec![
+        ("wall", wall.and_then(part_ev)),
+        ("house_collapse", house.map(|object| NavEvent::ObjectCollapsed { object })),
+        ("bridge_part", bridge.and_then(part_ev)),
+    ];
+    let mut all_build = Vec::new();
+    let mut all_swap = Vec::new();
+    for (name, ev) in scenarios {
+        let Some(ev) = ev else {
+            println!("{name}: no candidate");
+            continue;
+        };
+        let mut w = World::load(&nav).map_err(|e| e.to_string())?;
+        let t = Instant::now();
+        let inv = w.apply(&ev);
+        let apply_us = t.elapsed().as_secs_f64() * 1e6;
+        let (mut build, mut swap) = (Vec::new(), Vec::new());
+        while let Some(job) = w.next_job() {
+            let t = Instant::now();
+            let tile = rb.build(&job);
+            build.push(t.elapsed().as_secs_f64() * 1e3);
+            let t = Instant::now();
+            w.finish_job(&job, tile).map_err(|e| e.to_string())?;
+            swap.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        println!(
+            "{name}: {ev:?} -> {} tiles queued ({} classes), {} link tiles, apply {apply_us:.0} us, heap {} bytes",
+            inv.tiles.len(),
+            inv.tiles.iter().map(|k| k.layer).collect::<std::collections::BTreeSet<_>>().len(),
+            inv.links.len(),
+            w.heap_bytes()
+        );
+        let mut wb = World::load(&nav).map_err(|e| e.to_string())?;
+        wb.apply(&ev);
+        let r = wb.rebuild(causeway_runtime::RebuildBudget::default(), &rb);
+        println!(
+            "{name}: one rebuild() call: {} tiles, build {:.1} ms, swap {:.1} ms (islands once per call)",
+            r.rebuilt.len(),
+            r.build_us as f64 / 1e3,
+            r.swap_us as f64 / 1e3
+        );
+        all_build.extend_from_slice(&build);
+        all_swap.extend_from_slice(&swap);
+        stats(&format!("{name} build"), "ms", &mut build);
+        stats(&format!("{name} swap"), "ms", &mut swap);
+        if verify {
+            let t = Instant::now();
+            let (fresh, _) = causeway_build::bake_states(&sb, BakeOptions { threads }, w.part_states())
+                .map_err(|e| e.to_string())?;
+            let fv = NavView::open(&fresh).map_err(|e| e.to_string())?;
+            let d = compare_world(&w, &fv);
+            println!(
+                "{name}: fresh bake {:.1} s; {} tiles compared, polygons {}, authored links {}, breach links differ in {} {:?} \
+                 tiles, abstract graph {}",
+                t.elapsed().as_secs_f64(),
+                d.tiles,
+                if d.poly_mismatch.is_empty() {
+                    "IDENTICAL".to_string()
+                } else {
+                    format!("DIFFER in {:?}", d.poly_mismatch)
+                },
+                if d.link_mismatch.is_empty() {
+                    "identical".to_string()
+                } else {
+                    format!("DIFFER in {:?}", d.link_mismatch)
+                },
+                d.breach_mismatch.len(),
+                d.breach_mismatch,
+                if d.hpa_equal { "identical" } else { "DIFFERS" }
+            );
+        }
+    }
+    stats("all build", "ms", &mut all_build);
+    stats("all swap", "ms", &mut all_swap);
+    // Churn: toggle the wall part, then compact.
+    if let Some(p) = wall.or(bridge)
+        && let Some(NavEvent::PartState { object, part, .. }) = part_ev(p)
+    {
+        let mut w = World::load(&nav).map_err(|e| e.to_string())?;
+        let h0 = w.heap_bytes();
+        let mut swaps = 0;
+        for k in 0..churn {
+            w.apply(&NavEvent::PartState { object, part, state: ((k + 1) % 2) as u8 });
+            let r = w.rebuild(causeway_runtime::RebuildBudget { compact: false, ..Default::default() }, &rb);
+            swaps += r.rebuilt.len();
+        }
+        let h1 = w.heap_bytes();
+        let t = Instant::now();
+        w.compact();
+        println!(
+            "churn: {churn} toggles, {swaps} swaps: heap {h0} -> {h1} bytes; compact {:.1} ms -> {} bytes",
+            t.elapsed().as_secs_f64() * 1e3,
+            w.heap_bytes()
+        );
+    }
     Ok(())
 }
 

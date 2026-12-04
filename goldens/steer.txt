@@ -1,0 +1,16 @@
+# causeway steering goldens: <scenario> <outcome> hash=<hash128 of every simulated state, every tick>
+# Simulated agents (causeway_steer::sim models) on baked scenes; recorded on x86_64, checked on i686.
+# One-way ratchet: any change fails the tests until re-recorded with CAUSEWAY_BLESS_REASON="<why>".
+# change: CW10: first record of the steering runs (crowds: ORCA with navmesh walls, keep-right bias, standoff yields, local re-funnels; ladder and breach traversals; jeep U-turn, tank pivot and receding-horizon tracking on CW6 plans; helicopter and fixed-wing tracking)
+crossing_pillars arrived=20 ticks=535 replans=16 hash=a010cc9d7895dd29eee7c573882fc152
+crossing_plaza arrived=20 ticks=316 replans=19 hash=58fe4e2eb0d92a14ce745aa39e2ff436
+doorway arrived=10 ticks=658 replans=4 hash=9b9dc5fddc37d4a5c555f5e089a9b8ed
+doorway_both arrived=10 ticks=1135 replans=4 hash=42e750d7a9a040ab6307b0865ceb3fbb
+heli hash=c61d368cb99da3c28d1215f17424b4fb
+ladder ladder_ticks=88 hash=6dd8edf2ca654a7130e572f90722220b 186
+long_road_jeep windows=5 ticks=1252 hash=344413f487acfa382b8f55495a3d1d36
+pivot_tank ticks=408 hash=a8142f8328da0617d39721b2fbcc789c
+plane hash=a8368103769ef17f4083d6505a415246
+uturn_jeep_auto ticks=235 hash=5bea26453012d2fa782f7d27861dbc55
+uturn_jeep_pp ticks=252 hash=8b1caa521e79e447b3238be272c29ac6
+uturn_jeep_stanley ticks=233 hash=78fd1fd1dbb0293421d5f67e96364a8b

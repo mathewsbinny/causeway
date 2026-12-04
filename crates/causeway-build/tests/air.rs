@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use causeway_build::acorpus::{self, HELI, PLANE};
-use causeway_build::air::measure::measure_overhangs;
+use causeway_build::air::measure::{measure_overhangs, measure_overhangs_scene};
 use causeway_build::golden::Goldens;
 use causeway_build::{BakeOptions, bake};
 use causeway_format::NavView;
@@ -17,6 +17,7 @@ use causeway_format::air::{
 };
 use causeway_format::hash::{Hash128, hash128, hex};
 use causeway_format::nav::LinkKind;
+use causeway_format::scene::SceneView;
 use causeway_runtime::air::dubins3::{Pose3, tan};
 use causeway_runtime::air::{
     AirField, AirPoint, AirPointKind, HeliLayer, HeliPlan, HeliPlanner, HeliSpec, PlaneLayer, PlaneSpec, Threat,
@@ -291,10 +292,14 @@ fn parachute_links_and_pickup_points_reach_the_infantry_mesh() {
 
 #[test]
 fn overhangs_are_measured() {
+    let scene = acorpus::air_valley().to_bytes();
+    let sv = SceneView::open(&scene).unwrap();
+    let heli = sv.classes.iter().find(|c| c.id == HELI).unwrap();
+    let r = measure_overhangs_scene(&sv, &heli, 1);
+    // Since round CW5 the tile cache holds only the tiles that can change (none here): measured from it, nothing.
     let nav = baked("air_valley");
     let v = NavView::open(&nav).unwrap();
-    let heli = v.classes.iter().find(|c| c.id == HELI).unwrap();
-    let r = measure_overhangs(&v, &heli);
+    assert_eq!(measure_overhangs(&v, &heli).solid_columns, 0);
     // The hangar (60 x 60 m under a roof 23 m over the ground) is a usable passage; the bridge (a 12 m deck over a
     // 20 m gap) overhangs but is narrower than the clearance disc.
     assert!(r.overhang_cells >= 900 + 200, "{r:?}");
