@@ -17,9 +17,9 @@ boats / air are next.
 | Crate | What | Dependencies |
 |---|---|---|
 | `causeway-format` | the on-disk containers, zero-copy views, the `CWLZ1` codec, JSON / OBJ debug export | none |
-| `causeway-build` | the baker (`cwtool`), the synthetic corpus and vehicle scenes, the goldens, `cwvbench` | `causeway-runtime` (for `HPA0`), `rayon` behind `parallel` |
+| `causeway-build` | the baker (`cwtool`), the synthetic corpus, vehicle and steering scenes, the goldens, `cwvbench`, `cwsbench` | `causeway-runtime` (for `HPA0`), `rayon` behind `parallel` |
 | `causeway-runtime` | load a `.cwnav` in place, tile revisions, hot-swap; nearest, A*, funnel, raycast, cost overlays, HPA*, time-sliced planner; ground vehicle planning (CW6: lattice hybrid A*, shots, receding horizon, speed profiles) | none |
-| `causeway-steer` | steering (CW10; stubs) | none |
+| `causeway-steer` | steering: infantry follower, ORCA crowd with navmesh walls, ground and aircraft trackers, `SteerOutput` (CW10) | `causeway-format`, `causeway-runtime` |
 | `causeway-nemesis` | the bridge to nemesis (CW12; stubs) | the two above |
 
 Checks: `powershell -File scripts\ci.ps1` (fmt, clippy `-D warnings`, tests on x86_64 and i686).
