@@ -20,6 +20,7 @@ pub mod common;
 pub mod container;
 pub mod debug;
 pub mod hash;
+pub mod hpa;
 pub mod le;
 pub mod lz;
 pub mod nav;

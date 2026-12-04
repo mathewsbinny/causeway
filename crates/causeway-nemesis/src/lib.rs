@@ -25,9 +25,10 @@ impl<'w, 'a> Bridge<'w, 'a> {
         self.world.nearest(self.class, p, 1.0).is_ok()
     }
 
-    /// `NavBackend::find_path`: a polyline from `from` to `to`, `None` when there is no route (or no queries yet).
+    /// `NavBackend::find_path`: a polyline from `from` to `to` (start and goal snapped onto the mesh within 4 m),
+    /// `None` when there is no route.
     pub fn find_path(&self, from: Vec3, to: Vec3) -> Option<Vec<Vec3>> {
-        self.world.find_path(self.class, from, to).ok()
+        self.world.find_path(self.class, from, to).ok().map(|p| p.positions())
     }
 
     /// Steering for an agent of this class (forwarded to causeway-steer).

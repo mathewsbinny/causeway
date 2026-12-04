@@ -1,0 +1,10 @@
+# causeway query goldens: <scene> queries=<n> ok=<paths found> hpa_entrances=.. hpa_edges=.. hash=<hash128 of every result>
+# Fixed paths (3 classes x 25 start points), nearest points and raycasts per corpus scene; recorded on x86_64, checked on i686.
+# One-way ratchet: any change fails the tests until re-recorded with CAUSEWAY_BLESS_REASON="<why>".
+# change: CW3: first query goldens (A* / HPA* paths, nearest, raycasts per corpus scene; default costs; 4 m / 8 m snap)
+bridge queries=75 ok=35 hpa_entrances=9 hpa_edges=42 hash=c98050bce0c02bfac5989d8095e73ca7
+destructible_wall queries=75 ok=75 hpa_entrances=6 hpa_edges=26 hash=259f0c93bfc72f48d8bef8e6df653ad2
+house queries=75 ok=73 hpa_entrances=6 hpa_edges=26 hash=3f8f18c20836995dfc31b83b88c2d102
+ladder queries=75 ok=27 hpa_entrances=0 hpa_edges=0 hash=03af1e31d272b43ec9f45bac4b752690
+shore queries=75 ok=49 hpa_entrances=4 hpa_edges=18 hash=5bb2fa6f15c3cc74d42e8cd292d38bdf
+stairs queries=75 ok=75 hpa_entrances=6 hpa_edges=26 hash=0812829e7be284e99fa0a1bbabc3e65a

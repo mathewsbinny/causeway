@@ -27,7 +27,7 @@ use crate::pipeline::{Source, TileStats, tile_from_cache};
 use crate::raster::{Grid, Tri, rasterise_tile, scene_tris};
 
 /// The baker's identity, part of every `.cwnav` source hash: bump the algorithm tag when output bytes change.
-pub const BAKER_VERSION: &str = concat!("causeway-build ", env!("CARGO_PKG_VERSION"), " navmesh-1");
+pub const BAKER_VERSION: &str = concat!("causeway-build ", env!("CARGO_PKG_VERSION"), " navmesh-1 hpa-1");
 
 /// Bake options.
 #[derive(Clone, Copy, Debug)]
@@ -73,6 +73,10 @@ pub struct BakeReport {
     pub cache_raw_bytes: u64,
     /// Tile-cache bytes after compression.
     pub cache_stored_bytes: u64,
+    /// Abstract-graph entrances (`HPA0`, all classes).
+    pub hpa_entrances: u64,
+    /// Abstract-graph intra-tile edges.
+    pub hpa_edges: u64,
 }
 
 impl BakeReport {
@@ -80,7 +84,7 @@ impl BakeReport {
     pub fn line(&self) -> String {
         format!(
             "tiles={} polys={} verts={} detail_tris={} links={} breach={} bad_tri={} cache_tiles={} spans={} \
-             tagged={} inactive={} overflow={} cache_raw={} cache_stored={}",
+             tagged={} inactive={} overflow={} cache_raw={} cache_stored={} hpa_entrances={} hpa_edges={}",
             self.tiles,
             self.polys,
             self.verts,
@@ -94,7 +98,9 @@ impl BakeReport {
             self.inactive_spans,
             self.overflow_tags,
             self.cache_raw_bytes,
-            self.cache_stored_bytes
+            self.cache_stored_bytes,
+            self.hpa_entrances,
+            self.hpa_edges
         )
     }
 }
@@ -347,8 +353,23 @@ pub fn bake(scene_bytes: &[u8], opts: BakeOptions) -> Result<(Vec<u8>, BakeRepor
     if let Some((_, v)) = scene_meta.iter().find(|(k, _)| k == "scene") {
         meta.push(("scene".to_string(), v.clone()));
     }
+    let mut nav = NavData {
+        source_hash: source_hash(scene_bytes),
+        classes,
+        parts: s.parts.to_owned_graph(),
+        tiles,
+        cache,
+        meta: meta.clone(),
+        ..NavData::default()
+    };
+    // The abstract graph (HPA0) is computed by the run time's own code from the finished tiles.
+    let first = nav.to_bytes();
+    let world = causeway_runtime::World::load_without_hpa(&first)?;
+    nav.hpa = causeway_runtime::hpa::bake(&world);
+    drop(world);
+    report.hpa_entrances = nav.hpa.entrances.len() as u64;
+    report.hpa_edges = nav.hpa.edges.len() as u64;
     meta.push(("report".to_string(), report.line()));
-    let nav =
-        NavData { source_hash: source_hash(scene_bytes), classes, parts: s.parts.to_owned_graph(), tiles, cache, meta };
+    nav.meta = meta;
     Ok((nav.to_bytes(), report))
 }

@@ -12,6 +12,7 @@ parallel = ["dep:rayon"]
 
 [dependencies]
 causeway-format.workspace = true
+causeway-runtime.workspace = true
 rayon = { workspace = true, optional = true }
 
 [[bin]]

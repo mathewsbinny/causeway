@@ -115,6 +115,66 @@ id), costs in integer millimetres, and the funnel for string pulling. D* Lite wa
 rejected: per-agent search state for up to 64 agents and frequent goal changes costs more than an HPA* re-query,
 which is sub-millisecond on the abstract graph.
 
+### 3.3.1 As built (round CW3): run-time queries and HPA*
+
+`causeway_runtime` (`mesh.rs`, `query.rs`, `hpa.rs`, `cost.rs`); `HPA0` is computed by the same code at bake time
+(`causeway_runtime::hpa::bake`, called by `causeway_build::bake`) and loaded at run time.
+
+- **Mesh access:** tiles are read in place; per class the world keeps *slots* (one per loaded tile version, never
+  reused: a swapped tile gets new polygon ids, so a `PolyRef` from before the swap is recognisably stale), dense
+  polygon ids, and owned *connections*: shared edges, tile portals matched by overlap on the same grid line with
+  heights within step + 2 cell heights (the clipped overlap is the portal), and off-mesh links snapped onto the mesh
+  (radius search; ends within one tile of the owning tile). A swap recomputes connections two tiles around it.
+  Islands (union-find, links only while usable) are kept for fast "no route" answers and snapping.
+- **Nearest polygon:** the BV trees of the tiles under a query box; the closest point is on the polygon's detail
+  surface when the point is over it, else on its boundary; nearest by plan distance squared + height squared, ties
+  by id. Default snap extent for plans: 4 m in plan, 2 m in height; the planner takes up to 16 candidates per end
+  and picks the nearest start / goal *pair on one island*, so a bot 1-4 m off the mesh (NAV-HPD-FIX) or beside a wall
+  snaps to the side it can actually reach from the goal.
+- **A*:** Detour-style: one node per polygon, positioned at the portal midpoint where it was entered (link ends for
+  links), costs in integer millimetres x per-mille factors, open list ordered by (f, g, polygon id), resumable.
+  Links: ladders, jumps, drops, doors always (doors while open); breach links only once their part is breached
+  (`NavEvent::PartState` with state > 0, `ObjectCollapsed`); `LINK_INACTIVE` links otherwise never.
+- **Funnel:** the simple stupid funnel in plan over the corridor's portals (z from the portal ends); each off-mesh
+  link splits the corridor: the funnel ends at the link start (`LinkStart` waypoint with kind and reference) and
+  restarts at its end (`LinkEnd`).
+- **Raycast:** walks polygons along the plan segment (convex clipping, exit edge, the connection that covers the
+  exit point and that the cost overlay allows), returns t, the wall normal, the stop point on the surface and the
+  polygons crossed.
+- **Cost overlays:** a `CostModel` trait (polygon factor by area / posture flags / part; link cost by kind,
+  reference, length; a lower bound for the heuristic). Defaults per class (`AreaCosts::for_class`) [E]: shallow
+  water 2x infantry / 1.5x vehicles; crouch 1.5x, prone 3x; ladders 3x length + 2 s, jump / drop / door + 1 s,
+  breach (rubble) 1.5x; vehicles no walk-only areas and no links. Times become distances at the class speed.
+- **Version stamps:** every plan carries (tile, revision) of the tiles its corridor crosses; `still_valid`
+  compares them; a `Planner` restarts by itself when the world's epoch moves (swap or event).
+- **HPA*:** entrances are portal runs on each tile border (portals clustered where they touch along the border and
+  lie within a step in height; a run longer than half a tile split into equal chunks, one entrance per chunk at
+  its middle) and off-mesh links whose ends lie in different tiles. Two vertices per entrance (one per side);
+  intra-tile edges from one Dijkstra per vertex inside its tile (class default costs, links as they stand).
+  Query: Dijkstra from the start inside its tile, backward Dijkstra from the goal inside its tile, A* on the
+  abstract graph, then **one A* over the polygons of the tiles the abstract route visits** (the doc's "only the tiles
+  on the route are searched at polygon level"; leg-by-leg refinement was tried first and gave detours of up to 15 %
+  at entrance midpoints), then the funnel. Auto mode uses HPA* when start and goal are more than one tile apart and
+  the abstract graph has fewer vertices than the class has polygons. A swapped tile or a link state change
+  recomputes the entrances of the borders and links around it and the edges of the tiles they touch (identical to a
+  rebuild from scratch: tested).
+- **Time slicing:** `Planner::step(world, budget)`: the budget counts polygon and abstract-node expansions, so a
+  sliced plan is the same path as a one-shot plan (tested at a budget of 5).
+
+Measured (release, this PC, `cwtool qbench`, 200-300 random same-island polygon pairs, single thread):
+
+| mesh | polygons (class) | abstract graph | nearest median | A* median / p95 | HPA* median / p95 | HPA / A* length |
+|---|---|---|---|---|---|---|
+| synthetic 512 m grid | 3,148 (infantry) | 3,850 v / 27,606 e | 1.4 us | 0.11 / 0.37 ms | 0.18 / 0.48 ms | 0.999 median |
+| synthetic 1024 m grid | 12,509 (infantry) | 16,786 v / 133,462 e | 2.4 us | 0.52 / 1.56 ms | 0.67 / 1.97 ms | 0.996 median |
+| MP_005 (CW4 scene, core box) | 40,294 (infantry) | 22,988 v / 189,012 e | 6.2 us | 1.87 / 6.06 ms | 1.62 / 3.99 ms | 0.990 median |
+| MP_005 | 6,846 (light vehicle) | 2,538 v / 19,298 e | 2.3 us | 0.25 / 1.02 ms | 0.25 / 0.68 ms | 1.000 median |
+
+Raycasts: median 3-5 us. MP_005: bake 40.7 s with 4 threads (peak 2.07 GB; 313.5 MB `.cwnav`), world load 0.67 s
+(validation + connections), abstract graph from scratch 0.18 s for all classes. On the open synthetic terrain the
+polygons are few and large (about 12 per infantry tile) so the abstract graph is not coarser than the mesh and plain
+A* is cheaper (hence the auto rule); on MP_005 HPA* wins at the median and by a third at p95.
+
 ## 3.4 Destruction (overturned in part: per-part tags, not per-state tile variants)
 
 **What the data says (doc 04, spec DSTR-*):** BFBC2 destruction is per *part*: 599 destructible blueprints, 1-107

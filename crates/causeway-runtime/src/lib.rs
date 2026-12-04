@@ -1,19 +1,43 @@
-//! causeway's run time: a navigation world loaded in place from `.cwnav` bytes.
+//! causeway's run time: a navigation world loaded in place from `.cwnav` bytes, and its queries.
 //!
-//! Round CW1 provides loading (validated once, then zero-copy), tile lookup, tile revisions and version stamps,
-//! and hot-swapping of re-baked tiles. The queries (path, nearest, raycast) are round CW3, the event-driven
-//! rebuilds CW5; their API is stubbed here with the shape of docs/02-integration.md 2.4 / 2.6 and returns
-//! [`QueryError::NotYet`] or an empty result.
+//! - **Loading** (CW1): the file is validated once, tiles are read in place; re-baked tiles hot-swap in with a
+//!   newer revision.
+//! - **Mesh access** (CW3, [`mesh`]): per class, tile slots with dense polygon ids, connections (shared edges,
+//!   tile portals matched by overlap, off-mesh links snapped onto the mesh), islands.
+//! - **Queries** (CW3, [`query`]): nearest polygon through the BV trees with a search extent; A* over polygons and
+//!   links (breach links only once their part is breached, doors only while open); the funnel to a straight path
+//!   with link waypoints; raycasts along the surface; per-class cost overlays ([`cost`]); version stamps on plans.
+//! - **Hierarchy** (CW3, [`hpa`]): HPA* over tile portals from the baked `HPA0` graph, recomputed per tile when a
+//!   tile is swapped or a link changes state, and a time-sliced [`hpa::Planner`] (plan in steps under a budget).
+//!
+//! Start and goal points slightly off the mesh are snapped onto the nearest polygon within the request's extent
+//! (4 m in plan, 2 m in height by default), preferring a start / goal pair on the same island, so a bot standing
+//! 1-4 m off the mesh still gets a route (NAV-HPD-FIX's finding).
 //!
 //! The world borrows the file bytes (`World<'a>`): the host memory-maps the `.cwnav` (or reads it into a buffer)
-//! and keeps it alive for as long as the world.
+//! and keeps it alive for as long as the world. No dependencies, no `unsafe`; results are identical on x86_64 and
+//! i686.
 
-use std::collections::BTreeMap;
+pub mod cost;
+pub mod geom;
+pub mod hpa;
+pub mod mesh;
+pub mod query;
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 
 use causeway_format::common::AgentClass;
 use causeway_format::le::Records;
-use causeway_format::nav::{NavTileView, NavView, check_nav_record};
+use causeway_format::nav::{LinkKind, NavTileView, NavView, OffMeshLink, check_nav_record};
 use causeway_format::{FormatError, OwnedTileRecord, TileKey};
+
+pub use cost::{AreaCosts, CostModel};
+pub use hpa::{AbstractGraph, PlanOptions, Planner};
+pub use query::RayHit;
+
+use geom::P3;
+use mesh::{ClassMesh, LinkEnds, NONE, Src, Store};
 
 /// A point in the world frame (Z up, metres).
 pub type Vec3 = [f32; 3];
@@ -21,6 +45,24 @@ pub type Vec3 = [f32; 3];
 /// Agent class id (the `CLAS` id).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AgentClassId(pub u16);
+
+/// A polygon of one class: the class's index in the world and the polygon id (stale once its tile is swapped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PolyRef {
+    /// Class index (order of `CLAS`).
+    pub class: u16,
+    /// Polygon id within the class.
+    pub id: u32,
+}
+
+/// A point on the navmesh.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavPoint {
+    /// Position on the polygon's surface.
+    pub pos: Vec3,
+    /// The polygon.
+    pub poly: PolyRef,
+}
 
 /// The tile revisions a plan was made against: a plan stays valid while none of its tiles changed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -32,15 +74,84 @@ pub struct VersionStamp {
 /// Why a query gave no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueryError {
-    /// The query is not implemented yet (round CW3).
-    NotYet,
     /// No class with that id.
     UnknownClass,
-    /// No navmesh at the start or the goal.
+    /// No navmesh near the start or the goal (within the request's extent).
     OffMesh,
+    /// Start and goal are not connected (for this class, cost overlay and link states).
+    NoPath,
+    /// A polygon reference is stale (its tile was swapped) or invalid.
+    StaleRef,
 }
 
-/// A world change reported by the host (docs/02-integration.md 2.6). Handled from round CW5 on.
+/// What a straight-path point is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaypointKind {
+    /// The (snapped) start.
+    Start,
+    /// A corner of the straight path.
+    Corner,
+    /// Start of an off-mesh link traversal (ladder bottom, jump take-off, breach entry ...).
+    LinkStart {
+        /// The link's kind.
+        kind: LinkKind,
+        /// The link's reference (scene link id, part index for breaches).
+        reference: u32,
+    },
+    /// End of an off-mesh link traversal.
+    LinkEnd {
+        /// The link's kind.
+        kind: LinkKind,
+        /// The link's reference.
+        reference: u32,
+    },
+    /// The (snapped) goal.
+    End,
+}
+
+/// A point of a straight path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Waypoint {
+    /// Position.
+    pub pos: Vec3,
+    /// What it is.
+    pub kind: WaypointKind,
+}
+
+/// A planned path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Path {
+    /// The straight path: start, corners, link ends, goal.
+    pub points: Vec<Waypoint>,
+    /// The polygon corridor.
+    pub corridor: Vec<PolyRef>,
+    /// Cost (millimetre-equivalents under the search's cost overlay).
+    pub cost: u64,
+    /// Revisions of every tile the corridor crosses.
+    pub stamp: VersionStamp,
+    /// The snapped start.
+    pub start: NavPoint,
+    /// The snapped goal.
+    pub goal: NavPoint,
+    /// Whether the plan went through the abstract graph (HPA*).
+    pub hierarchical: bool,
+    /// The goal was unreachable and the path ends at the reachable polygon nearest to it
+    /// ([`PlanOptions::partial`]).
+    pub partial: bool,
+}
+
+impl Path {
+    /// The positions of the straight path.
+    pub fn positions(&self) -> Vec<Vec3> {
+        self.points.iter().map(|p| p.pos).collect()
+    }
+    /// The length of the straight path in metres (3-D).
+    pub fn length(&self) -> f64 {
+        self.points.windows(2).map(|w| geom::dist(to64(w[0].pos), to64(w[1].pos))).sum()
+    }
+}
+
+/// A world change reported by the host (docs/02-integration.md 2.6).
 #[derive(Clone, Debug, PartialEq)]
 pub enum NavEvent {
     /// A destructible part changed state.
@@ -66,24 +177,124 @@ pub enum NavEvent {
     },
 }
 
-/// Tiles marked for rebuild by an event.
+/// Tiles affected by an event.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Invalidation {
-    /// The tiles, sorted.
+    /// Tiles to rebuild (round CW5): tiles holding polygons on a changed part, sorted.
     pub tiles: Vec<TileKey>,
+    /// Tiles whose link states changed (their abstract-graph edges were recomputed), sorted.
+    pub links: Vec<TileKey>,
 }
 
 /// A navigation world over borrowed `.cwnav` bytes.
 #[derive(Clone, Debug)]
 pub struct World<'a> {
     view: NavView<'a>,
-    swapped: BTreeMap<TileKey, OwnedTileRecord>,
+    owned: Vec<OwnedTileRecord>,
+    pub(crate) meshes: Vec<ClassMesh<'a>>,
+    hpa: Vec<Option<AbstractGraph>>,
+    breached: BTreeSet<u32>,
+    closed_doors: BTreeSet<u32>,
+    epoch: u64,
 }
 
 impl<'a> World<'a> {
-    /// Validate the file once and build the world; no tile data is copied.
+    /// Validate the file once and build the world: tile data is read in place; connections, islands and the
+    /// abstract graph (from `HPA0`, or computed when the file has none) are owned.
     pub fn load(bytes: &'a [u8]) -> Result<Self, FormatError> {
-        Ok(Self { view: NavView::open(bytes)?, swapped: BTreeMap::new() })
+        let mut w = Self::load_without_hpa(bytes)?;
+        let n = w.meshes.len();
+        let loaded = match w.view.hpa {
+            Some(h) => hpa::from_view(&w, &h)?,
+            None => vec![None; n],
+        };
+        for (ci, g) in loaded.into_iter().enumerate() {
+            w.hpa[ci] = match g {
+                Some(g) => Some(g),
+                None if !w.meshes[ci].slots.is_empty() => Some(AbstractGraph::build(&w, ci)),
+                None => None,
+            };
+        }
+        Ok(w)
+    }
+
+    /// Like [`Self::load`] but ignoring any `HPA0` chunk and computing no abstract graph (plans use plain A*):
+    /// what the baker uses to compute `HPA0`.
+    pub fn load_without_hpa(bytes: &'a [u8]) -> Result<Self, FormatError> {
+        let view = NavView::open(bytes)?;
+        let mut meshes: Vec<ClassMesh<'a>> = view.classes.iter().map(ClassMesh::new).collect();
+        for r in view.tiles.iter() {
+            let Some(t) = NavTileView::parse_trusted(r.stored) else { continue };
+            if let Some(ci) = meshes.iter().position(|m| m.class.id == t.header.class && m.class.layer == r.key.layer) {
+                meshes[ci].add_slot(r.key, r.revision, Src::File(t), t.polys.len() as u32);
+            }
+        }
+        let n = meshes.len();
+        let mut w = Self {
+            view,
+            owned: Vec::new(),
+            meshes,
+            hpa: vec![None; n],
+            breached: BTreeSet::new(),
+            closed_doors: BTreeSet::new(),
+            epoch: 0,
+        };
+        for ci in 0..n {
+            let all: Vec<u32> = (0..w.meshes[ci].slots.len() as u32).collect();
+            w.connect(ci, &all, &all);
+        }
+        Ok(w)
+    }
+
+    pub(crate) fn store(&self) -> Store<'_, 'a> {
+        Store::new(&self.owned)
+    }
+
+    /// Re-resolve the links of `resolve` slots, then rebuild the connections of `rebuild` slots and the islands.
+    fn connect(&mut self, ci: usize, resolve: &[u32], rebuild: &[u32]) {
+        for &si in resolve {
+            if !self.meshes[ci].slots[si as usize].live {
+                continue;
+            }
+            let links = {
+                let buf = RefCell::new(Vec::new());
+                let near = |p: P3, r: f64, dz: f64| {
+                    let mut b = buf.borrow_mut();
+                    query::candidates(self, ci, p, [r, r, dz], &mut b);
+                    b.first().map(|c| (c.gid, c.point))
+                };
+                mesh::resolve_links(&self.meshes[ci], &self.store(), si, &near)
+            };
+            self.meshes[ci].slots[si as usize].links = links;
+        }
+        for &si in rebuild {
+            if !self.meshes[ci].slots[si as usize].live {
+                continue;
+            }
+            let (first, conns) = mesh::build_conns(&self.meshes[ci], &self.store(), si);
+            let s = &mut self.meshes[ci].slots[si as usize];
+            s.conn_first = first;
+            s.conns = conns;
+        }
+        self.refresh_islands(ci);
+    }
+
+    fn refresh_islands(&mut self, ci: usize) {
+        let isl = {
+            let active = |le: &LinkEnds| self.link_usable(le);
+            mesh::islands(&self.meshes[ci], &active)
+        };
+        self.meshes[ci].island = isl;
+    }
+
+    /// Whether an off-mesh link may be traversed now (breach links once their part is breached, doors while
+    /// open, other links unless baked inactive).
+    pub fn link_usable(&self, le: &LinkEnds) -> bool {
+        self.link_rec_usable(&le.rec)
+    }
+
+    pub(crate) fn link_rec_usable(&self, rec: &OffMeshLink) -> bool {
+        mesh::link_active(rec, &|p| self.breached.contains(&p), &|d| self.closed_doors.contains(&d))
     }
 
     /// The validated file.
@@ -101,39 +312,98 @@ impl<'a> World<'a> {
         self.view.classes.iter().find(|c| c.id == id.0)
     }
 
+    pub(crate) fn class_index(&self, id: AgentClassId) -> Result<usize, QueryError> {
+        self.meshes.iter().position(|m| m.class.id == id.0).ok_or(QueryError::UnknownClass)
+    }
+
+    /// The abstract graph of a class (if it has tiles).
+    pub fn abstract_graph(&self, class: AgentClassId) -> Option<&AbstractGraph> {
+        self.class_index(class).ok().and_then(|ci| self.hpa[ci].as_ref())
+    }
+
+    pub(crate) fn hpa_of(&self, ci: usize) -> Option<&AbstractGraph> {
+        self.hpa.get(ci).and_then(|g| g.as_ref())
+    }
+
+    /// A counter bumped by every change of the world (swaps, events): planners restart when it moves.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Polygons of a class (ids in use, retired slots included).
+    pub fn poly_count(&self, class: AgentClassId) -> usize {
+        self.class_index(class).map_or(0, |ci| self.meshes[ci].poly_total as usize)
+    }
+
     /// The navmesh tile at a key: a swapped-in tile if there is one, else the file's, read in place.
     pub fn tile(&self, key: TileKey) -> Option<NavTileView<'_>> {
-        if let Some(r) = self.swapped.get(&key) {
-            return NavTileView::parse(&r.stored).ok();
-        }
-        self.view.tile(key)
+        let m = self.meshes.iter().find(|m| m.class.layer == key.layer)?;
+        let &si = m.by_tile.get(&(key.tx, key.ty))?;
+        Some(self.store().view(&m.slots[si as usize]))
     }
 
     /// The current revision of a tile (`None` if absent).
     pub fn tile_revision(&self, key: TileKey) -> Option<u32> {
-        self.swapped.get(&key).map(|r| r.revision).or_else(|| self.view.tiles.get(key).map(|r| r.revision))
+        let m = self.meshes.iter().find(|m| m.class.layer == key.layer)?;
+        m.by_tile.get(&(key.tx, key.ty)).map(|&si| m.slots[si as usize].revision)
     }
 
     /// Replace (or add) one navmesh tile with a re-baked record. The record is checked (CRC, layout, key) and its
-    /// revision must be newer than the tile's current one. Returns the new revision.
+    /// revision must be newer than the tile's current one. Connections of the tiles around it, islands and the
+    /// abstract graph around it are recomputed. Returns the new revision.
     pub fn swap_tile(&mut self, rec: OwnedTileRecord) -> Result<u32, FormatError> {
         check_nav_record(&rec)?;
+        let bad = |what: String| FormatError::Malformed { id: causeway_format::nav::TILE, what };
         if let Some(cur) = self.tile_revision(rec.key)
             && rec.revision <= cur
         {
-            return Err(FormatError::Malformed {
-                id: causeway_format::nav::TILE,
-                what: format!("swapped tile revision {} is not newer than {cur}", rec.revision),
-            });
+            return Err(bad(format!("swapped tile revision {} is not newer than {cur}", rec.revision)));
         }
-        let r = rec.revision;
-        self.swapped.insert(rec.key, rec);
+        let t = NavTileView::parse(&rec.stored)?;
+        let ci = self
+            .meshes
+            .iter()
+            .position(|m| m.class.id == t.header.class && m.class.layer == rec.key.layer)
+            .ok_or_else(|| bad("swapped tile's class / layer not in CLAS".into()))?;
+        let polys = t.polys.len() as u32;
+        let (key, r) = (rec.key, rec.revision);
+        // Drop the retired slot's bytes if they were swapped in.
+        if let Some(&old) = self.meshes[ci].by_tile.get(&(key.tx, key.ty))
+            && let Src::Owned(i) = self.meshes[ci].slots[old as usize].src
+        {
+            self.owned[i].stored = Vec::new();
+        }
+        self.owned.push(rec);
+        let oi = self.owned.len() - 1;
+        self.meshes[ci].add_slot(key, r, Src::Owned(oi), polys);
+        let around = |d: i32| -> Vec<u32> {
+            let m = &self.meshes[ci];
+            let mut v: Vec<u32> = m
+                .by_tile
+                .iter()
+                .filter(|(k, _)| (k.0 - key.tx).abs() <= d && (k.1 - key.ty).abs() <= d)
+                .map(|(_, &s)| s)
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        let (resolve, rebuild) = (around(mesh::LINK_REACH), around(2 * mesh::LINK_REACH));
+        self.connect(ci, &resolve, &rebuild);
+        self.refresh_hpa(ci, &[(key.tx, key.ty)]);
+        self.epoch += 1;
         Ok(r)
+    }
+
+    fn refresh_hpa(&mut self, ci: usize, tiles: &[(i32, i32)]) {
+        if let Some(mut g) = self.hpa[ci].take() {
+            g.recompute(self, tiles);
+            self.hpa[ci] = Some(g);
+        }
     }
 
     /// Number of tiles swapped in since loading.
     pub fn swapped_count(&self) -> usize {
-        self.swapped.len()
+        self.owned.len()
     }
 
     /// The stamp of a set of tiles (their current revisions).
@@ -149,22 +419,205 @@ impl<'a> World<'a> {
         s.tiles.iter().all(|&(k, r)| self.tile_revision(k).unwrap_or(0) == r)
     }
 
-    /// A path on one class's layer (round CW3).
-    pub fn find_path(&self, class: AgentClassId, _from: Vec3, _to: Vec3) -> Result<Vec<Vec3>, QueryError> {
-        self.class(class).ok_or(QueryError::UnknownClass)?;
-        Err(QueryError::NotYet)
+    /// Whether a polygon reference is still current.
+    pub fn is_valid(&self, p: PolyRef) -> bool {
+        self.meshes.get(p.class as usize).is_some_and(|m| m.is_live(p.id))
     }
 
-    /// The nearest navmesh point within `max_dist` (round CW3).
-    pub fn nearest(&self, class: AgentClassId, _p: Vec3, _max_dist: f32) -> Result<Vec3, QueryError> {
-        self.class(class).ok_or(QueryError::UnknownClass)?;
-        Err(QueryError::NotYet)
+    /// The island (connected component under the current link states) of a polygon.
+    pub fn island(&self, p: PolyRef) -> Option<u32> {
+        let m = self.meshes.get(p.class as usize)?;
+        m.island.get(p.id as usize).copied().filter(|&i| i != NONE)
     }
 
-    /// Report a world change; marks the tiles to rebuild (round CW5: today nothing is marked).
-    pub fn apply(&mut self, _ev: &NavEvent) -> Invalidation {
-        Invalidation::default()
+    /// The live polygons of a class, in id order.
+    pub fn polys(&self, class: AgentClassId) -> Vec<PolyRef> {
+        let Ok(ci) = self.class_index(class) else { return Vec::new() };
+        let m = &self.meshes[ci];
+        m.slots
+            .iter()
+            .filter(|s| s.live)
+            .flat_map(|s| (s.poly_base..s.poly_base + s.poly_count).map(move |id| PolyRef { class: ci as u16, id }))
+            .collect()
     }
+
+    /// A point inside a polygon on its surface (the mean of its corners, height from the detail mesh).
+    pub fn poly_center(&self, p: PolyRef) -> Option<Vec3> {
+        let m = self.meshes.get(p.class as usize)?;
+        if !m.is_live(p.id) {
+            return None;
+        }
+        let (poly, t, i) = query::poly_rec(self, m, p.id)?;
+        let g = m.poly_geo(&t, &poly);
+        let n = g.n as f64;
+        let (x, y) = (g.verts().iter().map(|v| v[0]).sum::<f64>() / n, g.verts().iter().map(|v| v[1]).sum::<f64>() / n);
+        Some(to32([x, y, m.poly_height(&t, i, &g, x, y)]))
+    }
+
+    /// The tile key of a polygon.
+    pub fn tile_of(&self, p: PolyRef) -> Option<TileKey> {
+        let m = self.meshes.get(p.class as usize)?;
+        m.is_live(p.id).then(|| m.slots[m.slot_of(p.id) as usize].key)
+    }
+
+    /// The nearest navmesh point within `max_dist` metres (in plan and in height) of `p`.
+    pub fn nearest(&self, class: AgentClassId, p: Vec3, max_dist: f32) -> Result<NavPoint, QueryError> {
+        self.nearest_in(class, p, [max_dist, max_dist, max_dist])
+    }
+
+    /// The nearest navmesh point: within `ext[0]` metres in plan and `ext[2]` metres in height (`ext[1]` is
+    /// ignored: the plan extent is a radius).
+    pub fn nearest_in(&self, class: AgentClassId, p: Vec3, ext: Vec3) -> Result<NavPoint, QueryError> {
+        let ci = self.class_index(class)?;
+        let mut c = Vec::new();
+        query::candidates(self, ci, to64(p), [ext[0] as f64, ext[0] as f64, ext[2] as f64], &mut c);
+        c.first()
+            .map(|c| NavPoint { pos: to32(c.point), poly: PolyRef { class: ci as u16, id: c.gid } })
+            .ok_or(QueryError::OffMesh)
+    }
+
+    /// A path with the class's default costs and default options (HPA* when start and goal are more than a tile
+    /// apart, plain A* otherwise).
+    pub fn find_path(&self, class: AgentClassId, from: Vec3, to: Vec3) -> Result<Path, QueryError> {
+        let ci = self.class_index(class)?;
+        let costs = AreaCosts::for_class(&self.meshes[ci].class);
+        self.find_path_with(class, from, to, &PlanOptions::default(), costs)
+    }
+
+    /// A path with explicit options and costs, planned to completion.
+    pub fn find_path_with<C: CostModel>(
+        &self,
+        class: AgentClassId,
+        from: Vec3,
+        to: Vec3,
+        opts: &PlanOptions,
+        cost: C,
+    ) -> Result<Path, QueryError> {
+        let mut p = Planner::new(self, class, from, to, opts.clone(), cost)?;
+        loop {
+            if let Some(r) = p.step(self, u64::MAX) {
+                return r;
+            }
+        }
+    }
+
+    /// A surface raycast from a navmesh point towards `to` (in plan): where it stops and why.
+    pub fn raycast(&self, from: NavPoint, to: Vec3, cost: &dyn CostModel) -> Result<RayHit, QueryError> {
+        if !self.is_valid(from.poly) {
+            return Err(QueryError::StaleRef);
+        }
+        Ok(query::raycast(self, from.poly.class as usize, from.poly.id, to64(from.pos), to64(to), cost))
+    }
+
+    /// Mark a destructible part (index into `PART` parts) breached or intact: breach links through it become
+    /// usable / unusable. Returns the tiles whose links changed.
+    pub fn set_breached(&mut self, part: u32, breached: bool) -> Vec<TileKey> {
+        let changed = if breached { self.breached.insert(part) } else { self.breached.remove(&part) };
+        if !changed {
+            return Vec::new();
+        }
+        self.links_changed(|l| LinkKind::from_u8(l.kind) == Some(LinkKind::Breach) && l.reference == part)
+    }
+
+    /// Open or close a door link (by its reference).
+    pub fn set_door(&mut self, door: u32, open: bool) -> Vec<TileKey> {
+        let changed = if open { self.closed_doors.remove(&door) } else { self.closed_doors.insert(door) };
+        if !changed {
+            return Vec::new();
+        }
+        self.links_changed(|l| LinkKind::from_u8(l.kind) == Some(LinkKind::Door) && l.reference == door)
+    }
+
+    fn links_changed(&mut self, hit: impl Fn(&OffMeshLink) -> bool) -> Vec<TileKey> {
+        let mut out = Vec::new();
+        for ci in 0..self.meshes.len() {
+            let mut tiles: BTreeSet<(i32, i32)> = BTreeSet::new();
+            let m = &self.meshes[ci];
+            for s in m.slots.iter().filter(|s| s.live) {
+                for le in s.links.iter().filter(|le| hit(&le.rec)) {
+                    tiles.insert((s.key.tx, s.key.ty));
+                    for g in [le.a_gid, le.b_gid] {
+                        if g != NONE {
+                            let k = m.slots[m.slot_of(g) as usize].key;
+                            tiles.insert((k.tx, k.ty));
+                        }
+                    }
+                }
+            }
+            if tiles.is_empty() {
+                continue;
+            }
+            let layer = m.class.layer;
+            out.extend(tiles.iter().map(|&(tx, ty)| TileKey { layer, tx, ty }));
+            self.refresh_islands(ci);
+            let t: Vec<(i32, i32)> = tiles.into_iter().collect();
+            self.refresh_hpa(ci, &t);
+        }
+        self.epoch += 1;
+        out.sort();
+        out
+    }
+
+    /// The part index of (object reference, part number), from `PART`.
+    pub fn part_index(&self, object: u32, part: u16) -> Option<u32> {
+        let g = &self.view.parts;
+        let o = g.objects.iter().find(|o| o.object_ref == object)?;
+        (o.part_first..o.part_first + o.part_count)
+            .find(|&i| g.parts.get(i as usize).is_some_and(|p| p.part_number == part))
+    }
+
+    /// Report a world change: breach links of a part changed to a later state become usable (back to state 0:
+    /// unusable again); a collapse breaches every part of the object; doors open and close. Returns the tiles
+    /// holding polygons on the changed parts (for CW5's rebuilds) and the tiles whose links changed.
+    pub fn apply(&mut self, ev: &NavEvent) -> Invalidation {
+        let mut inv = Invalidation::default();
+        let parts: Vec<(u32, bool)> = match *ev {
+            NavEvent::PartState { object, part, state } => {
+                self.part_index(object, part).map(|p| vec![(p, state > 0)]).unwrap_or_default()
+            }
+            NavEvent::ObjectCollapsed { object } => {
+                let g = &self.view.parts;
+                g.objects
+                    .iter()
+                    .find(|o| o.object_ref == object)
+                    .map(|o| (o.part_first..o.part_first + o.part_count).map(|p| (p, true)).collect())
+                    .unwrap_or_default()
+            }
+            NavEvent::LinkState { link, open } => {
+                inv.links = self.set_door(link, open);
+                return inv;
+            }
+        };
+        let mut links = Vec::new();
+        for &(p, b) in &parts {
+            links.extend(self.set_breached(p, b));
+        }
+        links.sort();
+        links.dedup();
+        inv.links = links;
+        let st = self.store();
+        let mut tiles: Vec<TileKey> = Vec::new();
+        for m in &self.meshes {
+            for s in m.slots.iter().filter(|s| s.live) {
+                let t = st.view(s);
+                if t.polys.iter().any(|q| parts.iter().any(|&(p, _)| q.part as u32 == p)) {
+                    tiles.push(s.key);
+                }
+            }
+        }
+        tiles.sort();
+        tiles.dedup();
+        inv.tiles = tiles;
+        inv
+    }
+}
+
+pub(crate) fn to64(p: Vec3) -> P3 {
+    [p[0] as f64, p[1] as f64, p[2] as f64]
+}
+
+pub(crate) fn to32(p: P3) -> Vec3 {
+    [p[0] as f32, p[1] as f32, p[2] as f32]
 }
 
 #[cfg(test)]
@@ -178,7 +631,14 @@ mod tests {
         NavTile {
             header: NavTileHeader { layer: 0, class: 0, tx, ty: 0, ..NavTileHeader::default() },
             verts: vec![[0, 0, 0], [n, 0, 0], [n, n, 0]],
-            polys: vec![Poly { verts: [0, 1, 2, 0, 0, 0], vert_count: 3, area: 1, part: 0xFFFF, ..Poly::default() }],
+            polys: vec![Poly {
+                verts: [0, 1, 2, 0, 0, 0],
+                vert_count: 3,
+                area: 1,
+                flags: 1,
+                part: 0xFFFF,
+                ..Poly::default()
+            }],
             ..NavTile::default()
         }
     }
@@ -190,6 +650,7 @@ mod tests {
             cell_mm: 200,
             cell_h_mm: 100,
             tile_cells: 128,
+            speed_mmps: 3500,
             ..AgentClass::default()
         }
         .with_name("infantry");
@@ -209,16 +670,23 @@ mod tests {
         assert_eq!(w.tile(k).unwrap().verts.get(1), Some([10, 0, 0]));
         let stamp = w.stamp(&[k, TileKey { layer: 0, tx: 0, ty: 0 }]);
         assert!(w.still_valid(&stamp));
-        // Same revision is refused; a newer one goes in and invalidates the stamp.
+        let old = w.nearest(AgentClassId(0), [26.0, 0.1, 0.0], 0.5).unwrap();
+        // Same revision is refused; a newer one goes in and invalidates the stamp and the old polygon refs.
         assert!(w.swap_tile(tile(1, 20).to_record(0)).is_err());
         assert_eq!(w.swap_tile(tile(1, 20).to_record(1)), Ok(1));
         assert_eq!(w.tile(k).unwrap().verts.get(1), Some([20, 0, 0]));
         assert!(!w.still_valid(&stamp));
+        assert!(!w.is_valid(old.poly));
+        assert!(w.is_valid(w.nearest(AgentClassId(0), [26.0, 0.1, 0.0], 0.5).unwrap().poly));
         // A corrupt record is refused.
         let mut bad = tile(1, 30).to_record(2);
         bad.stored[60] ^= 1;
         assert!(w.swap_tile(bad).is_err());
-        assert_eq!(w.find_path(AgentClassId(0), [0.0; 3], [1.0; 3]), Err(QueryError::NotYet));
         assert_eq!(w.find_path(AgentClassId(9), [0.0; 3], [1.0; 3]), Err(QueryError::UnknownClass));
+        // Inside one triangle: a two-point path.
+        let p = w.find_path(AgentClassId(0), [1.0, 0.2, 0.0], [1.5, 0.5, 0.0]).unwrap();
+        assert_eq!(p.points.len(), 2);
+        assert_eq!(p.points[0].kind, WaypointKind::Start);
+        assert_eq!(p.points[1].kind, WaypointKind::End);
     }
 }

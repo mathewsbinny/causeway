@@ -1,7 +1,8 @@
 //! `.cwnav`: the baked navigation world (docs/06-format.md, section 3).
 //!
-//! Chunks (canonical order): `CLAS`, `PART`, `TILE`, `TCAC`, `META`. Readers skip chunks they do not know (the
-//! later rounds' `WATR`, `AIRF`, `XLNK`, `HPA0`, `TACT`); a different file major version is refused.
+//! Chunks (canonical order): `CLAS`, `PART`, `TILE`, `TCAC`, `HPA0` (since 1.1, round CW3), `META`. Readers skip
+//! chunks they do not know (the later rounds' `WATR`, `AIRF`, `XLNK`, `TACT`); a different file major version is
+//! refused.
 //!
 //! `TILE` records hold one navmesh tile per (layer, tx, ty), stored raw so they are read in place from the mapped
 //! file. `TCAC` records hold the tile cache (pre-filter spans with part tags), compressed with `CWLZ1`, decoded
@@ -13,6 +14,7 @@ use crate::common::{
 };
 use crate::container::ChunkId;
 use crate::container::{Container, ContainerWriter, FormatError, malformed};
+use crate::hpa::{HPA0, HpaData, HpaView};
 use crate::le::{Record, Records, push_all};
 use crate::sect;
 use crate::tiles::{OwnedTileRecord, TileKey, TileSet, write_tile_set};
@@ -21,8 +23,8 @@ use crate::tiles::{OwnedTileRecord, TileKey, TileSet, write_tile_set};
 pub const MAGIC: [u8; 4] = *b"CWNV";
 /// Format major version this crate reads and writes.
 pub const MAJOR: u16 = 1;
-/// Format minor version this crate writes.
-pub const MINOR: u16 = 0;
+/// Format minor version this crate writes (1: the `HPA0` abstract graph, round CW3).
+pub const MINOR: u16 = 1;
 /// `TILE`: navmesh tiles.
 pub const TILE: ChunkId = ChunkId(*b"TILE");
 /// `TCAC`: the tile cache.
@@ -379,6 +381,31 @@ impl<'a> NavTileView<'a> {
         Ok(v)
     }
 
+    /// View a payload that was validated before (by [`Self::parse`] or [`check_nav_record`]): only the section
+    /// offsets are computed, O(1). Still memory-safe on any input (every record read is bounds-checked); a payload
+    /// that was not validated may give wrong indices, never a panic in the view itself.
+    pub fn parse_trusted(d: &'a [u8]) -> Option<Self> {
+        if d.len() < NavTileHeader::SIZE {
+            return None;
+        }
+        let h = NavTileHeader::read(d);
+        let sizes = nav_sizes(&h)?;
+        let (o, total) = sect::layout(NavTileHeader::SIZE, &sizes)?;
+        if total != d.len() {
+            return None;
+        }
+        Some(Self {
+            header: h,
+            verts: Records::new(d.get(o[0]..)?, h.vert_count as usize)?,
+            polys: Records::new(d.get(o[1]..)?, h.poly_count as usize)?,
+            detail_meshes: Records::new(d.get(o[2]..)?, h.detail_mesh_count as usize)?,
+            detail_verts: Records::new(d.get(o[3]..)?, h.detail_vert_count as usize)?,
+            detail_tris: Records::new(d.get(o[4]..)?, h.detail_tri_count as usize)?,
+            bv_nodes: Records::new(d.get(o[5]..)?, h.bv_node_count as usize)?,
+            links: Records::new(d.get(o[6]..)?, h.link_count as usize)?,
+        })
+    }
+
     /// Copy into an owned tile.
     pub fn to_owned_tile(&self) -> NavTile {
         NavTile {
@@ -580,6 +607,8 @@ pub struct NavData {
     pub tiles: Vec<OwnedTileRecord>,
     /// Tile-cache records.
     pub cache: Vec<OwnedTileRecord>,
+    /// The abstract graph (`HPA0`, written when not empty).
+    pub hpa: HpaData,
     /// Provenance.
     pub meta: Vec<(String, String)>,
 }
@@ -592,6 +621,9 @@ impl NavData {
         w.add(PART, 1, 0, self.parts.encode());
         w.add(TILE, 1, 0, write_tile_set(&self.tiles));
         w.add(TCAC, 1, 0, write_tile_set(&self.cache));
+        if !self.hpa.is_empty() {
+            w.add(HPA0, 1, 0, self.hpa.encode());
+        }
         w.add(META, 1, 0, encode_meta(&self.meta));
         w.finish()
     }
@@ -610,6 +642,8 @@ pub struct NavView<'a> {
     pub tiles: TileSet<'a>,
     /// Tile cache.
     pub cache: TileSet<'a>,
+    /// The abstract graph, if the file has one.
+    pub hpa: Option<HpaView<'a>>,
 }
 
 impl<'a> NavView<'a> {
@@ -639,10 +673,17 @@ impl<'a> NavView<'a> {
         };
         let tiles = set(TILE)?;
         let cache = set(TCAC)?;
+        let hpa = match container.chunk(HPA0) {
+            Some(c) => {
+                c.require_major(1)?;
+                Some(HpaView::parse(c)?)
+            }
+            None => None,
+        };
         if let Some(m) = container.chunk(META) {
             decode_meta(m)?;
         }
-        let v = Self { container, classes, parts, tiles, cache };
+        let v = Self { container, classes, parts, tiles, cache, hpa };
         for r in v.tiles.iter() {
             if r.payload_version != NAV_TILE_VERSION || r.codec != crate::tiles::CODEC_NONE {
                 return Err(malformed(TILE, "tile payload version or codec"));
@@ -690,6 +731,7 @@ impl<'a> NavView<'a> {
             parts: self.parts.to_owned_graph(),
             tiles: self.tiles.iter().map(|r| r.to_owned_record()).collect(),
             cache: self.cache.iter().map(|r| r.to_owned_record()).collect(),
+            hpa: self.hpa.map(|h| h.to_owned_data()).unwrap_or_default(),
             meta: self.meta(),
         }
     }

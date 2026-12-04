@@ -150,6 +150,14 @@ replans only when its own corridor changed. For replay exactness the same events
 proposal is a `WorldEvent::Nav(NavEventRecord)` variant in nemesis-proto (opaque bytes + a kind tag, so nemesis-proto
 stays ignorant of causeway's types) - an open question for the user.
 
+As built in CW3 (`causeway_runtime::World`): `apply` handles `PartState` (a part's breach links become usable at a
+state above 0 and unusable again at 0), `ObjectCollapsed` (every part of the object breached) and `LinkState`
+(doors), recomputes islands and the abstract graph around the affected links, and returns the tiles holding
+polygons of the changed parts (for CW5's rebuilds, which also bring `rebuild(budget)`) and the tiles whose links
+changed. `swap_tile` takes CW5's rebuilt tiles. Plans carry `VersionStamp`s; a time-sliced `Planner` restarts by
+itself when the world changes between its steps. Changing a link's state does not invalidate stamps (existing plans
+stay walkable; agents re-plan to profit from a new opening).
+
 ## 2.7 The BFBC2 adapter
 
 **Offline half: the suite, new crate `bc2-causeway`** (depends on `bc2-scene`, `bc2-formats`, `bc2-navbuild`'s

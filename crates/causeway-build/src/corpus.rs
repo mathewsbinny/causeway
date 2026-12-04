@@ -399,6 +399,52 @@ pub fn shore() -> Scene {
     b.scene
 }
 
+/// A large synthetic field for benchmarks (not part of [`NAMES`]): `size` metres square of rolling terrain (2 m
+/// samples) with deterministic pseudo-random buildings (4-14 m boxes, 3-9 m tall, some hollow with a door gap)
+/// and long walls, from `seed`.
+pub fn grid_scene(size: f32, seed: u64) -> Scene {
+    let mut b = SceneBuilder::new("grid");
+    let n = (size / 2.0) as u32 + 1;
+    let h = |x: f32, y: f32| 1.5 * (x * 0.031).sin() * (y * 0.027).cos() + 0.004 * x;
+    b.add_heightfield([0.0, 0.0], n, n, 2.0, h);
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut rnd = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f32 / (1u64 << 53) as f32
+    };
+    let count = (size * size / 900.0) as u32;
+    for _ in 0..count {
+        let (x, y) = (5.0 + rnd() * (size - 20.0), 5.0 + rnd() * (size - 20.0));
+        let (w, d, t) = (4.0 + rnd() * 10.0, 4.0 + rnd() * 10.0, 3.0 + rnd() * 6.0);
+        let z = h(x, y).min(h(x + w, y)).min(h(x, y + d)).min(h(x + w, y + d)) - 0.3;
+        if rnd() < 0.3 {
+            // Hollow: four walls with a 1.6 m door gap in the south wall, and a floor slab.
+            let k = 0.3;
+            b.add_box([x, y, z], [x + w, y + d, z + 0.5], PieceKind::Static);
+            b.add_box([x, y, z], [x + w / 2.0 - 0.8, y + k, z + t], PieceKind::Static);
+            b.add_box([x + w / 2.0 + 0.8, y, z], [x + w, y + k, z + t], PieceKind::Static);
+            b.add_box([x, y + d - k, z], [x + w, y + d, z + t], PieceKind::Static);
+            b.add_box([x, y, z], [x + k, y + d, z + t], PieceKind::Static);
+            b.add_box([x + w - k, y, z], [x + w, y + d, z + t], PieceKind::Static);
+        } else {
+            b.add_box([x, y, z], [x + w, y + d, z + t], PieceKind::Static);
+        }
+    }
+    for _ in 0..(size / 64.0) as u32 {
+        let (x, y) = (rnd() * size, rnd() * size);
+        let len = 20.0 + rnd() * 60.0;
+        let z = h(x, y) - 2.0;
+        if rnd() < 0.5 {
+            b.add_box([x, y, z], [(x + len).min(size), y + 0.6, z + 5.0], PieceKind::Static);
+        } else {
+            b.add_box([x, y, z], [x + 0.6, (y + len).min(size), z + 5.0], PieceKind::Static);
+        }
+    }
+    b.scene
+}
+
 /// A corpus scene by name.
 pub fn scene(name: &str) -> Option<Scene> {
     Some(match name {

@@ -1,7 +1,8 @@
 # 6. On-disk formats, as built (round CW1)
 
 Round CW1, 2026-12-03. The code is `crates/causeway-format`; this page is the spec it implements. Both files are
-little-endian, Z-up, metres. Format version **1.0** for both.
+little-endian, Z-up, metres. Format version **1.0** for `.cwscene`, **1.1** for `.cwnav` (1.1, round CW3: the `HPA0`
+abstract graph, 6.3.4; a 1.0 reader skips it).
 
 Design rules (the user's refinements of 2026-12-03):
 
@@ -123,8 +124,9 @@ and state exist, reserved fields zero.
 | `PART` | 6.4.2 | destruction graph (copied from the scene) | CW1 |
 | `TILE` | tile set (6.4), records raw | navmesh tiles, read in place | CW1 format, filled by CW2 |
 | `TCAC` | tile set (6.4), records `CWLZ1` | tile cache: rasterised spans with part tags | CW1 |
+| `HPA0` | 6.3.4 | abstract graph for HPA* (written when there are navmesh tiles; before `META`) | CW3 |
 | `META` | 6.4.3 | provenance, no clocks | CW1 |
-| `WATR`, `AIRF`, `XLNK`, `HPA0`, `TACT` | reserved ids | water layer, flight field, transitions, abstract graph, tactical layer | CW7-CW11 |
+| `WATR`, `AIRF`, `XLNK`, `TACT` | reserved ids | water layer, flight field, transitions, tactical layer | CW7-CW11 |
 
 ### 6.3.1 Navmesh tile payload (`TILE` record, payload version 1)
 
@@ -190,8 +192,36 @@ Area ids: 0 not walkable (too steep, no-nav, ladder geometry), 1 ground, 2 walk-
 ### 6.3.3 Source hash
 
 `FNV-1a-128("causeway-bake\0" || len64 || baker version || len64 || scene file bytes)` with
-`BAKER_VERSION = "causeway-build <crate version> navmesh-1"` (CW1: `raster-1`). The scene bytes hold the classes and bake settings,
+`BAKER_VERSION = "causeway-build <crate version> navmesh-1 hpa-1"` (CW1: `raster-1`; CW2: `navmesh-1`). The scene bytes hold the classes and bake settings,
 so the hash covers scene + settings + baker. The algorithm tag is bumped whenever the baker's output bytes change.
+
+### 6.3.4 Abstract graph (`HPA0`, chunk version 1.0, since file 1.1)
+
+Built by the baker from the finished navmesh tiles with the run time's own code (`causeway_runtime::hpa`), so the
+run time can recompute any tile's part of it after a swap or a link change and get the same records.
+
+Payload: a 16-byte header (`class_count`, `entrance_count`, `edge_count`, reserved; u32 each), then three sections
+at 16-byte boundaries, padded to 16:
+
+| Section | Record |
+|---|---|
+| classes | `HpaClass` (32 B): `class u16, layer u16, entrance_first u32, entrance_count u32, edge_first u32, edge_count u32, reserved [u32; 3]`, sorted by class id; ranges contiguous, every record owned by one class |
+| entrances | `Entrance` (64 B): `kind u8 (0 portal run on the border to tile (tx + 1, ty), 1 to (tx, ty + 1), 2 link), flags u8 (1 cross A -> B, 2 cross B -> A), ord u16, tx_a i32, ty_a i32, poly_a u32, tx_b i32, ty_b i32, poly_b u32, pos_a [i32; 3], pos_b [i32; 3]` (world millimetres), `cost_ab u32, cost_ba u32, owner_dx i8, owner_dy i8, reserved u16` |
+| edges | `HpaEdge` (12 B): `from u32, to u32, cost u32`, sorted by (from, to) within a class |
+
+Semantics: an entrance has two vertices, `2 e` (side A: polygon `poly_a` of tile (tx_a, ty_a)) and `2 e + 1`
+(side B), numbered within the class. Portal entrances: side A is the lower tile, `ord` the run's index along the
+border, both points equal, crossing costs 0, owner offset 0. Link entrances: an off-mesh link whose snapped ends
+lie in different tiles; side A holds its start; the link is link `ord` of tile (tx_a + owner_dx, ty_a + owner_dy)
+(within one tile of side A); costs are the class's default link cost (`cost_ba` 0 and no `CROSS_BA` flag for
+one-way links); the run time crosses it only while the link is usable (breach links once breached). Edges join two
+vertices of one tile with the cost of the best path between them inside the tile. Costs are millimetres weighted
+by the class's default costs (`causeway_runtime::AreaCosts::for_class`). Entrances are sorted by (ty_a, tx_a, kind,
+owner_dy, owner_dx, ord).
+
+Validated at open: canonical layout, contiguous class ranges, edge vertices in range and sorted, known kinds and
+flags, reserved fields zero, owner offsets only on links; at load the run time checks every entrance against the
+tiles (tile present, polygon index in range) and that every edge joins two vertices of one tile.
 
 ## 6.4 Shared layouts
 
@@ -241,7 +271,10 @@ table: deterministic on every platform.
 ## 6.6 Tools and tests
 
 - `cwtool corpus <dir>`, `cwtool bake <in> <out> [--threads N]`, `cwtool json <file> [--full]`,
-  `cwtool obj <file> [--spans]`, `cwtool check <file>`.
+  `cwtool obj <file> [--spans]`, `cwtool check <file>`, `cwtool bench`, `cwtool qbench [<file.cwnav>] [--grid M]
+  [--pairs N] [--threads N] [--class ID] [--seed S]` (query timings; a synthetic grid of M metres when no file).
+- `goldens/queries.txt` (CW3): per corpus scene a hash of fixed paths, nearest points and raycasts for the three
+  ground classes; recorded on x86_64 and checked on i686 (`tests/queries.rs`).
 - `corpus/*.cwscene`: the synthetic corpus (stairs, two-storey house, bridge over a river, destructible wall with a
   ruin, ladder tower, shore with pier, dock and boat spawner), byte-checked against the generator
   (`CAUSEWAY_REGEN_CORPUS=1` rewrites them).

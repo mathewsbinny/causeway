@@ -6,6 +6,9 @@ use causeway_format::common::{
 };
 use causeway_format::container::{ChunkId, Container, ContainerWriter, FormatError};
 use causeway_format::debug::{nav_to_json, nav_to_obj, scene_to_json, scene_to_obj};
+use causeway_format::hpa::{
+    CROSS_AB, CROSS_BA, ENTRANCE_LINK, ENTRANCE_PORTAL_X, Entrance, HpaClass, HpaData, HpaEdge,
+};
 use causeway_format::nav::{
     self, BvNode, CacheSpan, CacheTile, CacheTileHeader, DetailMesh, DetailTri, LINK_BIDIR, LinkKind, NavData, NavTile,
     NavTileHeader, NavView, OffMeshLink, Poly, SpanPart,
@@ -136,7 +139,42 @@ fn sample_nav() -> NavData {
         parts: graph(),
         tiles: vec![nav_tile(1, 0).to_record(0), nav_tile(0, 0).to_record(3), nav_tile(-2, 5).to_record(0)],
         cache: vec![cache_tile(0, 0).to_record(0), cache_tile(1, 0).to_record(0)],
+        hpa: sample_hpa(),
         meta: vec![("baker".into(), "test".into()), ("note".into(), "a=b is fine in values".into())],
+    }
+}
+
+fn sample_hpa() -> HpaData {
+    let e = |kind, ord, tx_b, owner_dx| Entrance {
+        kind,
+        flags: CROSS_AB | CROSS_BA,
+        ord,
+        tx_a: 0,
+        ty_a: 0,
+        poly_a: 0,
+        tx_b,
+        ty_b: 0,
+        poly_b: 0,
+        pos_a: [25_600, 1_000, 300],
+        pos_b: [25_600, 1_000, 300],
+        cost_ab: 0,
+        cost_ba: 0,
+        owner_dx,
+        owner_dy: 0,
+        reserved: 0,
+    };
+    HpaData {
+        classes: vec![HpaClass {
+            class: 0,
+            layer: 0,
+            entrance_first: 0,
+            entrance_count: 2,
+            edge_first: 0,
+            edge_count: 2,
+            reserved: [0; 3],
+        }],
+        entrances: vec![e(ENTRANCE_PORTAL_X, 0, 1, 0), e(ENTRANCE_LINK, 0, 1, 1)],
+        edges: vec![HpaEdge { from: 0, to: 2, cost: 5000 }, HpaEdge { from: 2, to: 0, cost: 5100 }],
     }
 }
 
@@ -284,6 +322,31 @@ fn checksums_valid_but_contents_malformed_are_refused() {
     let b = d.to_bytes();
     let v = NavView::open(&b).unwrap();
     assert!(v.cache_tile(TileKey { layer: 0, tx: 0, ty: 0 }).unwrap().is_err());
+    // HPA0: an edge to a vertex past the class's entrances, unsorted edges, an owner offset on a portal.
+    let mut d = sample_nav();
+    d.hpa.edges[1].to = 4;
+    assert!(matches!(NavView::open(&d.to_bytes()), Err(FormatError::Malformed { .. })));
+    let mut d = sample_nav();
+    d.hpa.edges.swap(0, 1);
+    assert!(matches!(NavView::open(&d.to_bytes()), Err(FormatError::Malformed { .. })));
+    let mut d = sample_nav();
+    d.hpa.entrances[0].owner_dx = 1;
+    assert!(matches!(NavView::open(&d.to_bytes()), Err(FormatError::Malformed { .. })));
+}
+
+#[test]
+fn hpa_chunk_round_trips_and_is_optional() {
+    let d = sample_nav();
+    let b = d.to_bytes();
+    let v = NavView::open(&b).unwrap();
+    assert_eq!(v.hpa.unwrap().to_owned_data(), d.hpa);
+    assert_eq!(v.container.header.minor, nav::MINOR);
+    // Without an abstract graph the chunk is not written at all.
+    let d = NavData { hpa: HpaData::default(), ..sample_nav() };
+    let b = d.to_bytes();
+    let v = NavView::open(&b).unwrap();
+    assert!(v.hpa.is_none());
+    assert!(v.container.chunk(causeway_format::hpa::HPA0).is_none());
 }
 
 #[test]

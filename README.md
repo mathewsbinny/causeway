@@ -7,14 +7,16 @@ transitions (boarding, dismounting, beaching, take-off, landing, parachuting, la
 It is engine-agnostic. Its first user is Project OPFOR's offline Battlefield: Bad Company 2 host, where it replaces the
 legacy NavKit / k-navbuild path data for the Nemesis bots.
 
-**Status:** foundation (round CW1, 2026-12-03): the workspace, the `.cwscene` / `.cwnav` formats, the tile-cache
-rasterisation, a synthetic corpus and the golden ratchet. The navmesh pipeline (CW2) and the queries (CW3) are next.
+**Status** (2026-12-03): foundation (CW1: the workspace, the `.cwscene` / `.cwnav` formats, the tile-cache
+rasterisation, a synthetic corpus and the golden ratchet), the ground navmesh pipeline (CW2), and the run-time
+queries with HPA* (CW3: nearest polygon, A* with off-mesh links, the funnel, raycasts, cost overlays, version stamps,
+the `HPA0` abstract graph and a time-sliced planner). Dynamic rebuilds (CW5) and vehicles / boats / air are next.
 
 | Crate | What | Dependencies |
 |---|---|---|
 | `causeway-format` | the on-disk containers, zero-copy views, the `CWLZ1` codec, JSON / OBJ debug export | none |
-| `causeway-build` | the baker (`cwtool`), the synthetic corpus, the goldens | `rayon` behind `parallel` |
-| `causeway-runtime` | load a `.cwnav` in place, tile revisions, hot-swap; queries from CW3 | none |
+| `causeway-build` | the baker (`cwtool`), the synthetic corpus, the goldens | `causeway-runtime` (for `HPA0`), `rayon` behind `parallel` |
+| `causeway-runtime` | load a `.cwnav` in place, tile revisions, hot-swap; nearest, A*, funnel, raycast, cost overlays, HPA*, time-sliced planner | none |
 | `causeway-steer` | steering (CW10; stubs) | none |
 | `causeway-nemesis` | the bridge to nemesis (CW12; stubs) | the two above |
 
@@ -27,7 +29,7 @@ Checks: `powershell -File scripts\ci.ps1` (fmt, clippy `-D warnings`, tests on x
 | [docs/03-techniques.md](docs/03-techniques.md) | The techniques, component by component, with parameters |
 | [docs/04-bfbc2-feasibility.md](docs/04-bfbc2-feasibility.md) | Measurements on real BFBC2 levels and build-time estimates |
 | [docs/05-plan.md](docs/05-plan.md) | Phased rounds with hours, retirement of NavKit, risks, open questions |
-| [docs/06-format.md](docs/06-format.md) | The on-disk formats as built (round CW1) |
+| [docs/06-format.md](docs/06-format.md) | The on-disk formats as built (rounds CW1-CW3) |
 
 Licence: MIT OR Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)); decided
 2026-12-03 (docs/05-plan.md, 5.6).
