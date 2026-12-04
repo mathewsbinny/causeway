@@ -55,7 +55,9 @@ fn mound_surface_follows_the_ground_and_polygons_agree_at_edges() {
     let (nav, _) = bake(&sb, BakeOptions::default()).unwrap();
     let w = World::load(&nav).unwrap();
     let (ground, gap, n, at) = survey(&w);
-    println!("mound: {n} points, worst surface - ground {ground:.3} m at {at:?}, worst gap between polygons {gap:.3} m");
+    println!(
+        "mound: {n} points, worst surface - ground {ground:.3} m at {at:?}, worst gap between polygons {gap:.3} m"
+    );
     assert!(n > 10_000, "{n}");
     assert!(gap < 0.3, "polygons disagree by {gap:.3} m at a shared edge");
     // Before CW14 3.0 m (a square polygon's fan diagonal across the mound, never refined). What is left (0.38 m at

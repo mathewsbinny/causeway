@@ -134,6 +134,45 @@ fn cross(a: [i64; 2], b: [i64; 2], c: [i64; 2]) -> i64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
 }
 
+/// A candidate sample's place: the triangle holding it, the side it lies on (`s` -> `s + 1`; 3 = inside), and its
+/// height error against the triangle as a fraction `err / d` (cell heights).
+#[derive(Clone, Copy)]
+struct Slot {
+    ti: usize,
+    side: usize,
+    err: i64,
+    d: i64,
+}
+
+/// The sample `c` against triangle `ti`: its [`Slot`] if the triangle holds it (inside or on one side, not at a
+/// corner).
+fn locate(pts: &[[i64; 3]], tris: &[[usize; 3]], c: [i64; 3], ti: usize) -> Option<Slot> {
+    let t = tris[ti];
+    let (a, bb, cc) = (pts[t[0]], pts[t[1]], pts[t[2]]);
+    let d = cross([a[0], a[1]], [bb[0], bb[1]], [cc[0], cc[1]]);
+    if d <= 0 {
+        return None;
+    }
+    let q = [c[0], c[1]];
+    let wa = cross([bb[0], bb[1]], [cc[0], cc[1]], q);
+    let wb = cross([cc[0], cc[1]], [a[0], a[1]], q);
+    let wc = cross([a[0], a[1]], [bb[0], bb[1]], q);
+    // On a side (one weight zero) counts: samples on a fan diagonal are otherwise never taken.
+    if wa < 0 || wb < 0 || wc < 0 || [wa, wb, wc].iter().filter(|&&x| x == 0).count() > 1 {
+        return None;
+    }
+    let side = if wc == 0 {
+        0
+    } else if wa == 0 {
+        1
+    } else if wb == 0 {
+        2
+    } else {
+        3
+    };
+    Some(Slot { ti, side, err: (c[2] * d - (wa * a[2] + wb * bb[2] + wc * cc[2])).abs(), d })
+}
+
 /// Whether `d` lies strictly inside the circle through the counter-clockwise `a`, `b`, `c` (plan view).
 fn in_circle(a: [i64; 3], b: [i64; 3], c: [i64; 3], d: [i64; 3]) -> bool {
     let r = |p: [i64; 3]| {
@@ -146,9 +185,9 @@ fn in_circle(a: [i64; 3], b: [i64; 3], c: [i64; 3], d: [i64; 3]) -> bool {
 
 /// Lawson flips from the sides in `stack` (each the side u -> v of a triangle holding the point just added): a side
 /// whose triangle across has its far corner inside this triangle's circle is flipped, and the two sides beyond are
-/// checked in turn. Polygon edges have no triangle across and stay. Keeps the detail triangles near Delaunay, so
+/// checked in turn; the triangles rewritten are added to `changed`. Polygon edges have no triangle across and stay. Keeps the detail triangles near Delaunay, so
 /// they do not degrade into slivers between the lattice samples that could refine them.
-fn legalise(pts: &[[i64; 3]], tris: &mut [[usize; 3]], mut stack: Vec<(usize, usize)>) {
+fn legalise(pts: &[[i64; 3]], tris: &mut [[usize; 3]], mut stack: Vec<(usize, usize)>, changed: &mut Vec<usize>) {
     let mut guard = 0usize;
     while let Some((u, v)) = stack.pop() {
         guard += 1;
@@ -156,7 +195,9 @@ fn legalise(pts: &[[i64; 3]], tris: &mut [[usize; 3]], mut stack: Vec<(usize, us
             break;
         }
         let find = |tris: &[[usize; 3]], a: usize, b: usize| {
-            tris.iter().enumerate().find_map(|(ti, t)| (0..3).find(|&s| t[s] == a && t[(s + 1) % 3] == b).map(|s| (ti, s)))
+            tris.iter()
+                .enumerate()
+                .find_map(|(ti, t)| (0..3).find(|&s| t[s] == a && t[(s + 1) % 3] == b).map(|s| (ti, s)))
         };
         let (Some((t1, s1)), Some((t2, s2))) = (find(tris, u, v), find(tris, v, u)) else { continue };
         let w = tris[t1][(s1 + 2) % 3];
@@ -169,6 +210,7 @@ fn legalise(pts: &[[i64; 3]], tris: &mut [[usize; 3]], mut stack: Vec<(usize, us
         }
         tris[t1] = [u, o, w];
         tris[t2] = [o, v, w];
+        changed.extend([t1, t2]);
         stack.push((u, o));
         stack.push((o, v));
     }
@@ -229,7 +271,7 @@ pub fn build(m: &PolyMesh, ch: &Compact, reg: &[u16]) -> (Vec<DetailMesh>, Vec<[
                 let (u, v, w) = (tr[s], tr[(s + 1) % 3], tr[(s + 2) % 3]);
                 tris[ti] = [u, k, w];
                 tris.push([k, v, w]);
-                legalise(&pts, &mut tris, vec![(w, u), (v, w)]);
+                legalise(&pts, &mut tris, vec![(w, u), (v, w)], &mut Vec::new());
             }
         }
         // Candidate samples.
@@ -261,76 +303,66 @@ pub fn build(m: &PolyMesh, ch: &Compact, reg: &[u16]) -> (Vec<DetailMesh>, Vec<[
             }
             y += step;
         }
-        // Insert the worst sample while it is off by more than the error.
-        let mut used = vec![false; cand.len()];
+        // Insert the worst sample while it is off by more than the error. Each candidate keeps the triangle that
+        // holds it and its error there; an insertion re-locates only the candidates of the triangles it changed.
+        let mut slot: Vec<Option<Slot>> =
+            cand.iter().map(|&c| (0..tris.len()).find_map(|ti| locate(&pts, &tris, c, ti))).collect();
+        let mut changed: Vec<usize> = Vec::new();
         while pts.len() - nv < MAX_DETAIL_VERTS {
-            // (error numerator, denominator, candidate, triangle, side the sample lies on: 3 = inside)
-            let mut best: Option<(i64, i64, usize, usize, usize)> = None;
-            for (ci, c) in cand.iter().enumerate() {
-                if used[ci] {
-                    continue;
-                }
-                let q = [c[0], c[1]];
-                for (ti, t) in tris.iter().enumerate() {
-                    let (a, bb, cc) = (pts[t[0]], pts[t[1]], pts[t[2]]);
-                    let d = cross([a[0], a[1]], [bb[0], bb[1]], [cc[0], cc[1]]);
-                    if d <= 0 {
-                        continue;
-                    }
-                    let wa = cross([bb[0], bb[1]], [cc[0], cc[1]], q);
-                    let wb = cross([cc[0], cc[1]], [a[0], a[1]], q);
-                    let wc = cross([a[0], a[1]], [bb[0], bb[1]], q);
-                    // On a side (one weight zero) counts: samples on a fan diagonal are otherwise never taken.
-                    if wa < 0 || wb < 0 || wc < 0 || [wa, wb, wc].iter().filter(|&&x| x == 0).count() > 1 {
-                        continue;
-                    }
-                    // the side (from corner s to s + 1) the sample lies on
-                    let side = if wc == 0 {
-                        0
-                    } else if wa == 0 {
-                        1
-                    } else if wb == 0 {
-                        2
-                    } else {
-                        3
-                    };
-                    let err = (c[2] * d - (wa * a[2] + wb * bb[2] + wc * cc[2])).abs();
-                    if err > DETAIL_MAX_ERROR * d
-                        && best.is_none_or(|(e, dd, ..)| (err as i128) * (dd as i128) > (e as i128) * (d as i128))
-                    {
-                        best = Some((err, d, ci, ti, side));
-                    }
-                    break;
+            let mut best: Option<(usize, Slot)> = None;
+            for (ci, sl) in slot.iter().enumerate() {
+                let Some(sl) = *sl else { continue };
+                if sl.err > DETAIL_MAX_ERROR * sl.d
+                    && best.is_none_or(|(_, b)| (sl.err as i128) * (b.d as i128) > (b.err as i128) * (sl.d as i128))
+                {
+                    best = Some((ci, sl));
                 }
             }
-            let Some((_, _, ci, ti, side)) = best else { break };
-            used[ci] = true;
+            let Some((ci, Slot { ti, side, .. })) = best else { break };
+            slot[ci] = None;
             let k = pts.len();
             pts.push(cand[ci]);
             let tr = tris[ti];
+            changed.clear();
+            changed.push(ti);
             if side == 3 {
                 let [a, bb, cc] = tr;
                 tris[ti] = [a, bb, k];
                 tris.push([bb, cc, k]);
                 tris.push([cc, a, k]);
-                legalise(&pts, &mut tris, vec![(a, bb), (bb, cc), (cc, a)]);
+                changed.extend([tris.len() - 2, tris.len() - 1]);
+                legalise(&pts, &mut tris, vec![(a, bb), (bb, cc), (cc, a)], &mut changed);
             } else {
                 // On the side u -> v: split this triangle and the one across the side (samples keep a margin from
                 // the polygon's edges, so the side is inside and has a neighbour).
                 let (u, v, w) = (tr[side], tr[(side + 1) % 3], tr[(side + 2) % 3]);
                 tris[ti] = [u, k, w];
                 tris.push([k, v, w]);
-                let across = tris.iter().enumerate().find_map(|(tj, t)| {
-                    (0..3).find(|&s| t[s] == v && t[(s + 1) % 3] == u).map(|s| (tj, s))
-                });
+                changed.push(tris.len() - 1);
+                let across = tris
+                    .iter()
+                    .enumerate()
+                    .find_map(|(tj, t)| (0..3).find(|&s| t[s] == v && t[(s + 1) % 3] == u).map(|s| (tj, s)));
                 let mut sides = vec![(w, u), (v, w)];
                 if let Some((tj, s)) = across {
                     let o = tris[tj][(s + 2) % 3];
                     tris[tj] = [v, k, o];
                     tris.push([k, u, o]);
+                    changed.extend([tj, tris.len() - 1]);
                     sides.extend([(u, o), (o, v)]);
                 }
-                legalise(&pts, &mut tris, sides);
+                legalise(&pts, &mut tris, sides, &mut changed);
+            }
+            changed.sort_unstable();
+            changed.dedup();
+            for (cj, sl) in slot.iter_mut().enumerate() {
+                if sl.is_some_and(|x| changed.binary_search(&x.ti).is_ok()) {
+                    let c = cand[cj];
+                    *sl = changed
+                        .iter()
+                        .find_map(|&tj| locate(&pts, &tris, c, tj))
+                        .or_else(|| (0..tris.len()).find_map(|tj| locate(&pts, &tris, c, tj)));
+                }
             }
         }
         let vert_base = dverts.len() as u32;
