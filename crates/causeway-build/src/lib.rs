@@ -4,7 +4,8 @@
 //! The bake driver ([`bake`]), the tile-cache rasterisation ([`raster`]), the ground pipeline after it
 //! ([`pipeline`]: filters, compact heightfield, erosion, watershed regions, contours, polygons, detail, BV trees;
 //! round CW2), off-mesh links ([`links`]), a navmesh inspector for tests and goldens ([`inspect`]), the synthetic
-//! corpus ([`corpus`]) and the golden ratchet ([`golden`]). Vehicles' hybrid planning, boats and air are CW6-CW8.
+//! corpus ([`corpus`]; the vehicle scenes of CW6 in [`vcorpus`]) and the golden ratchet ([`golden`]). Vehicle
+//! planning itself is in causeway-runtime (`vehicle`); boats and air are CW7-CW8.
 //!
 //! The only external dependency is `rayon`, behind the `parallel` feature; the bytes are the same either way.
 
@@ -15,5 +16,6 @@ pub mod inspect;
 pub mod links;
 pub mod pipeline;
 pub mod raster;
+pub mod vcorpus;
 
 pub use bake::{BAKER_VERSION, BakeOptions, BakeReport, bake};

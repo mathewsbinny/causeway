@@ -226,13 +226,66 @@ destructible parts), so this is generic machinery for other engines and WW2 maps
   (Dolgov's speed-up; Dubins for classes that may not reverse), and a **planning horizon** of 60-100 m along the
   corridor, re-planned as the vehicle advances (receding horizon), so a long route never runs a big hybrid search.
 - Parameters per class (from BF1943's table, BFBC2 values [E] until measured in game): car turn radius 4.5 m,
-  pitch 0.5 m, 16 headings, reverse x2, switch 3 m; tracked: pivot turns allowed (radius 0) at a cost, reverse
-  x1.5; boat: radius 8 m, pitch 2 m, reverse x3.
+  pitch 0.8 m, 16 headings, reverse x2, switch 3 m; tracked: pivot turns allowed (radius 0) at a cost, reverse
+  x1.5; boat: radius 8 m, pitch 2 m, reverse x3 (as built: 3.6.1).
 - **Boats:** the water layer is a 2-D navmesh built from the WaterMesh surface where `water height - bottom >=
   draft` (bottom = terrain height field or collision under the surface), eroded by the boat's radius, cut by any
   collision crossing the waterline band (BF1943 seanav's rule: `sea - draft - 0.3 .. sea + 2 m`). Multi-level water
   (BFBC2 levels have one sea level plus small ponds / rivers: doc 04) is separate water bodies.
 - **Speed profiles:** each corridor point gets a speed limit from curvature (v^2 / R <= lateral grip) and slope.
+
+### 3.6.1 As built (round CW6): ground vehicle planning
+
+`causeway_runtime::vehicle` (`classes.rs`, `prims.rs`, `curves.rs`, `occ.rs`, `hybrid.rs`, `horizon.rs`,
+`speed.rs`, `fmath.rs`); tests in `causeway-build/tests/vehicles.rs` over the vehicle scenes of
+`causeway_build::vcorpus` (street, gate, pen, narrow_bridge, long_road); goldens in `goldens/vehicles.txt`; timings
+with `cwvbench`.
+
+- **Lattice (rsnvhybrid, ported as is):** kinds car (turn radius 4.5 m, pitch 0.8 m, 16 headings, body reach
+  0.6 m, reverse x2 = 512/256, switch 48/16 m), tracked (radius 0, pivot turn 24, reach 1.2 m, reverse 384/256,
+  switch 32) and boat (radius 8 m, pitch 2 m, reach 2.2 m, reverse 768/256, switch 160). Primitives: straight and
+  one-heading arcs forward and back, pivots for tracked; swept cells (centre line, then `reach` ahead and behind).
+  Costs integer 1/16 m; f = g + floor(16 x pitch x cells x 320 / 256); open list by (f, push order); goal within
+  2 cells and 1 heading; 6000 expansions cap; ground continuity DY 1.2 m (start 1.5 m); cells more than 10 m from
+  the corridor polyline are out. The rsnav heading h points along (sin a, cos a), a = 2 pi h / H; the public
+  `Pose.yaw` is counter-clockwise from +X (yaw = pi / 2 - a).
+- **The vehicle world is the class's eroded navmesh:** a lattice cell is drivable when its centre lies on a window
+  polygon the cost model allows, or within a *containment margin* of one (the erosion's rounding slack: 0.3 m for
+  light, 0.5 m for heavy vehicles, at most pitch / 2). Without the margin, strips of the eroded mesh narrower than a
+  cell (gaps the vehicle just fits) fall between cell centres. Ground per cell from the polygon's detail surface,
+  every stacked layer kept (bridge over road), the one nearest the reference height chosen.
+- **Added to rsnvhybrid:** (1) analytic shots every 8 expansions within 40 m of the goal: Reeds-Shepp (the paper's formula
+  families with their time-flip and reflection symmetries), Dubins for forward-only vehicles, rotate-straight-rotate
+  for pivoting kinds; the curve is sampled every pitch / 4 against the window and taken if clear. (2) Dolgov's
+  obstacle-aware holonomic heuristic: a resumable 8-connected Dijkstra over the window's cells from the goal,
+  max(lattice estimate, field); start cells it does not reach fall back to the plain estimate. (3) A squeeze retry:
+  if a window fails with the body reach, it is planned again with reach 0 (the clearance disc of the eroded mesh
+  only) and marked `squeezed` (a host drives it slowly).
+- **Receding horizon:** the CW3 planner (HPA* auto) gives the corridor; a window is the corridor's polygons up to
+  80 m along the straight path (plus 20 m slack) with 2 rings of neighbours; the sub-goal is the straight path's
+  point at 80 m with the segment's yaw, reached within 3 cells / 4 headings. `VehiclePlan::needs_replan` says
+  replan when less than 25 m is left. Time-sliced: `VehiclePlanner::step(world, budget)`; any budget split gives the
+  same plan (tested with budgets 1, 5 and 37). Deterministic: the trigonometry (`fmath`) uses only + - x / and
+  sqrt, so x86_64 and i686 give identical plans (goldens).
+- **Speed profile:** v_max (v_reverse when backing), lateral limit v^2 |k| <= lateral, slope factor 1 up to the
+  slope grip minimum falling to `slope_min_factor` at the grip maximum, stops at cusps and pivots, then forward
+  (accel) and backward (decel) passes; each point gets its speed and time (pivots at `pivot_rate` rad/s).
+- **Class table (DICE data where it exists):** from the prepared levels' `Objects/Vehicles/Land/*` data:
+  SlopeGripMin / Max (wheeled 20 / 35 deg, quad 20 / 45, tracked 30 / 45) are DICE's and used as the slope band.
+  Wheel spans (HMMWV 3.67 m, quad 1.69 m, M1A2 7.30 m, T-90 6.76 m, M3A3 5.73 m, BMD-3 5.11 m) set the body reach
+  per preset (jeep 0.8 m, quad 0, tank 1.6 m, APC 0.8 m beyond the class clearance radius). DICE has no turning
+  radius or top speed field: `SteeringSensitivity` is a per-speed table of unresolved unit and the gearbox lists
+  shift speeds only, so the 4.5 m turn radius (rsnvhybrid's) and every speed / acceleration / lateral value are [E].
+  Presets: jeep 15 / 6 m/s, accel 4, decel 7, lateral 5; quad 18 / 5, 5, 8, 6; tank 10 / 4, 2, 5, 3, pivot
+  0.6 rad/s; APC 12 / 5, 2.5, 5, 3.5, pivot 0.7; `car` and `boat` keep rsnvhybrid's kinds unchanged.
+- **Measured (MP_005, 50 random routes, seed 1, release, one thread):** jeep (class 1) reached 47 / 50; first
+  window median 3.3 ms, p95 18.1 ms; any window median 3.2 ms, p95 15.3 ms; whole route median 50 ms, p95 170 ms
+  (median 14 windows over 757 m). Tank (class 2): 47 / 50; first window median 2.8 ms, p95 4.1 ms; window p95
+  11.4 ms; route median 29 ms, p95 116 ms. The misses are goal pockets reached only through sub-cell strips and one
+  window cap. Synthetic long_road: 20 / 20, window p95 1.8 ms.
+- **Findings:** the vehicle layers round span tops up to the 0.2 m cell height, so a 0.2 m step reads as 0.4 m
+  (above the 0.35 m climb): a bridge deck must be flush or ramped (the narrow_bridge scene is). The reach-stadium
+  test is conservative against the real body rectangle at chokes (hence the squeeze retry).
 
 ## 3.7 Air (refined: 2.5-D flight field first, SVO only if needed)
 

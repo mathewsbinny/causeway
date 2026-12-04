@@ -15,8 +15,8 @@ the `HPA0` abstract graph and a time-sliced planner). Dynamic rebuilds (CW5) and
 | Crate | What | Dependencies |
 |---|---|---|
 | `causeway-format` | the on-disk containers, zero-copy views, the `CWLZ1` codec, JSON / OBJ debug export | none |
-| `causeway-build` | the baker (`cwtool`), the synthetic corpus, the goldens | `causeway-runtime` (for `HPA0`), `rayon` behind `parallel` |
-| `causeway-runtime` | load a `.cwnav` in place, tile revisions, hot-swap; nearest, A*, funnel, raycast, cost overlays, HPA*, time-sliced planner | none |
+| `causeway-build` | the baker (`cwtool`), the synthetic corpus and vehicle scenes, the goldens, `cwvbench` | `causeway-runtime` (for `HPA0`), `rayon` behind `parallel` |
+| `causeway-runtime` | load a `.cwnav` in place, tile revisions, hot-swap; nearest, A*, funnel, raycast, cost overlays, HPA*, time-sliced planner; ground vehicle planning (CW6: lattice hybrid A*, shots, receding horizon, speed profiles) | none |
 | `causeway-steer` | steering (CW10; stubs) | none |
 | `causeway-nemesis` | the bridge to nemesis (CW12; stubs) | the two above |
 

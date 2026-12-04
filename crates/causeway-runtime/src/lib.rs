@@ -9,6 +9,8 @@
 //!   with link waypoints; raycasts along the surface; per-class cost overlays ([`cost`]); version stamps on plans.
 //! - **Hierarchy** (CW3, [`hpa`]): HPA* over tile portals from the baked `HPA0` graph, recomputed per tile when a
 //!   tile is swapped or a link changes state, and a time-sliced [`hpa::Planner`] (plan in steps under a budget).
+//! - **Ground vehicles** (CW6, [`vehicle`]): a lattice hybrid A* (the user's BF1943 `rsnvhybrid`, ported) with
+//!   Reeds-Shepp / Dubins / pivot shots inside the corridor, a receding horizon, speed profiles.
 //!
 //! Start and goal points slightly off the mesh are snapped onto the nearest polygon within the request's extent
 //! (4 m in plan, 2 m in height by default), preferring a start / goal pair on the same island, so a bot standing
@@ -23,6 +25,7 @@ pub mod geom;
 pub mod hpa;
 pub mod mesh;
 pub mod query;
+pub mod vehicle;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
