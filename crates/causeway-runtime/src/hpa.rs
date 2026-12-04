@@ -63,10 +63,10 @@ impl Ent {
     fn key(&self) -> EKey {
         (self.a.1, self.a.0, self.kind, self.owner.1, self.owner.0, self.ord)
     }
-    fn side(&self, s: u32) -> (i32, i32, u32) {
+    pub(crate) fn side(&self, s: u32) -> (i32, i32, u32) {
         if s == 0 { self.a } else { self.b }
     }
-    fn pos(&self, s: u32) -> P3 {
+    pub(crate) fn pos(&self, s: u32) -> P3 {
         let p = if s == 0 { self.pos_a } else { self.pos_b };
         [p[0] as f64 / 1000.0, p[1] as f64 / 1000.0, p[2] as f64 / 1000.0]
     }
@@ -89,11 +89,11 @@ pub struct AbstractGraph {
     /// Directed intra-tile edges (from vertex, to vertex, cost), sorted.
     pub edges: Vec<(u32, u32, u32)>,
     adj_first: Vec<u32>,
-    tile_verts: BTreeMap<(i32, i32), Vec<u32>>,
+    pub(crate) tile_verts: BTreeMap<(i32, i32), Vec<u32>>,
 }
 
 /// Polygon id of a vertex side, if its tile and polygon exist.
-fn side_gid(m: &ClassMesh<'_>, s: (i32, i32, u32)) -> Option<u32> {
+pub(crate) fn side_gid(m: &ClassMesh<'_>, s: (i32, i32, u32)) -> Option<u32> {
     let &si = m.by_tile.get(&(s.0, s.1))?;
     let sl = &m.slots[si as usize];
     (s.2 < sl.poly_count).then_some(sl.poly_base + s.2)
@@ -432,7 +432,7 @@ impl AbstractGraph {
         self.edges.len()
     }
 
-    fn adj(&self, v: u32) -> &[(u32, u32, u32)] {
+    pub(crate) fn adj(&self, v: u32) -> &[(u32, u32, u32)] {
         match (self.adj_first.get(v as usize), self.adj_first.get(v as usize + 1)) {
             (Some(&a), Some(&b)) => &self.edges[a as usize..b as usize],
             _ => &[],
@@ -440,7 +440,7 @@ impl AbstractGraph {
     }
 
     /// The crossing from vertex v to its partner, if allowed now: its cost.
-    fn crossing(&self, w: &World<'_>, v: u32) -> Option<u64> {
+    pub(crate) fn crossing(&self, w: &World<'_>, v: u32) -> Option<u64> {
         let e = &self.ents[(v / 2) as usize];
         let (bit, c) = if v.is_multiple_of(2) { (CROSS_AB, e.cost_ab) } else { (CROSS_BA, e.cost_ba) };
         if e.flags & bit == 0 {
@@ -1023,10 +1023,27 @@ impl<C: CostModel> Planner<C> {
     }
 
     fn finish(&mut self, w: &World<'_>, partial: bool) -> Path {
-        let m = &w.meshes[self.class];
-        let ci = self.class as u16;
-        let pulled = query::straight(m, &self.corr, self.start.1, self.goal.1);
-        let mut points = vec![Waypoint { pos: to32(self.start.1), kind: WaypointKind::Start }];
+        path_from(w, self.class, &self.corr, self.start, self.goal, self.total, self.hier, partial)
+    }
+}
+
+/// A [`Path`] from a polygon corridor: the funnel's waypoints (link ends marked), the corridor, its tiles' stamp.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn path_from(
+    w: &World<'_>,
+    class: usize,
+    corr: &[Step],
+    start: (u32, P3),
+    goal: (u32, P3),
+    cost: u64,
+    hier: bool,
+    partial: bool,
+) -> Path {
+    {
+        let m = &w.meshes[class];
+        let ci = class as u16;
+        let pulled = query::straight(m, corr, start.1, goal.1);
+        let mut points = vec![Waypoint { pos: to32(start.1), kind: WaypointKind::Start }];
         let link_kind = |c: &crate::mesh::Conn| {
             m.link_of(c)
                 .map(|le| (LinkKind::from_u8(le.rec.kind).unwrap_or(LinkKind::JumpUp), le.rec.reference))
@@ -1052,25 +1069,25 @@ impl<C: CostModel> Planner<C> {
         {
             last.kind = WaypointKind::End;
         }
-        let corridor: Vec<PolyRef> = self.corr.iter().map(|s| PolyRef { class: ci, id: s.gid }).collect();
-        let mut keys: Vec<_> = self.corr.iter().map(|s| m.slots[m.slot_of(s.gid) as usize].key).collect();
+        let corridor: Vec<PolyRef> = corr.iter().map(|s| PolyRef { class: ci, id: s.gid }).collect();
+        let mut keys: Vec<_> = corr.iter().map(|s| m.slots[m.slot_of(s.gid) as usize].key).collect();
         keys.sort();
         keys.dedup();
         let stamp = w.stamp(&keys);
         Path {
             points,
             corridor,
-            cost: self.total,
+            cost,
             stamp,
-            start: NavPoint { pos: to32(self.start.1), poly: PolyRef { class: ci, id: self.start.0 } },
-            goal: NavPoint { pos: to32(self.goal.1), poly: PolyRef { class: ci, id: self.goal.0 } },
-            hierarchical: self.hier,
+            start: NavPoint { pos: to32(start.1), poly: PolyRef { class: ci, id: start.0 } },
+            goal: NavPoint { pos: to32(goal.1), poly: PolyRef { class: ci, id: goal.0 } },
+            hierarchical: hier,
             partial,
         }
     }
 }
 
-fn tile_key(m: &ClassMesh<'_>, gid: u32) -> (i32, i32) {
+pub(crate) fn tile_key(m: &ClassMesh<'_>, gid: u32) -> (i32, i32) {
     let k = m.slots[m.slot_of(gid) as usize].key;
     (k.tx, k.ty)
 }

@@ -135,7 +135,7 @@ and state exist, reserved fields zero.
 | `AIRF` | 6.3.7 | air layer: flight fields, landing spots, lanes, drop zones (written when the scene has air classes; after `HPA0`, before `WATR`) | CW8 (file 1.3) |
 | `WATR` | 6.3.8 | the water layer's settings per boat class, the water bodies, the water transition links (written when the scene has water or boat classes; after `AIRF`, before `META`) | CW7 (file 1.4) |
 | `META` | 6.4.3 | provenance, no clocks | CW1 |
-| `XLNK`, `TACT` | reserved ids | multimodal transitions, tactical layer | CW9-CW11 |
+| `XLNK`, `TACT` | reserved ids | multimodal transitions (CW9 needed none: it builds its transition points per request from `WATR`, `AIRF` and the live meshes, doc 03 3.8.1), tactical layer | CW11 |
 
 ### 6.3.1 Navmesh tile payload (`TILE` record, payload version 1)
 

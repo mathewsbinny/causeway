@@ -200,6 +200,27 @@ impl VehiclePlanner {
         Ok(Self { ci, spec, opts, start, v_start, goal, costs, phase: Phase::Corridor(Box::new(planner)), work: 0 })
     }
 
+    /// Like [`Self::new`], but on a corridor the caller already has (round CW9: the multimodal planner's leg,
+    /// searched over the tiles its route chose, so a danger-aware route choice survives the refinement). The corridor
+    /// must be a path of class `class` from (near) `start` to (near) `goal`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_corridor(
+        w: &World<'_>,
+        class: AgentClassId,
+        spec: VehicleSpec,
+        start: Pose,
+        v_start: f64,
+        goal: Pose,
+        corridor: Path,
+        opts: VehiclePlanOptions,
+    ) -> Result<Self, QueryError> {
+        let ci = w.class_index(class)?;
+        let costs = AreaCosts::for_class(&w.meshes[ci].class);
+        let mut p = Self { ci, spec, opts, start, v_start, goal, costs, phase: Phase::Done, work: 0 };
+        p.phase = p.open_window(w, corridor);
+        Ok(p)
+    }
+
     fn open_window(&self, w: &World<'_>, path: Path) -> Phase {
         let pts: Vec<[f64; 3]> =
             path.points.iter().map(|q| [q.pos[0] as f64, q.pos[1] as f64, q.pos[2] as f64]).collect();

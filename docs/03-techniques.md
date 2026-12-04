@@ -566,6 +566,100 @@ with an aeroplane spawner, spawns and objectives for two teams; `air_open`: no s
   without that vehicle), then starts the vehicle leg with its controller; dismount emits `Dismount` at the stop
   point and the infantry leg starts from the seat's exit point (snapped to the infantry mesh).
 
+### 3.8.1 As built (round CW9): the multimodal planner
+
+`causeway_runtime::multimodal` (new module; the air, water, vehicle and HPA modules are used, not changed, apart from
+a few `pub(crate)` accessors in `hpa`, a shared `path_from` and `VehiclePlanner::with_corridor`).
+
+- **Inputs** (engine-agnostic): `PlanRequest { agent, start, goal, now_ms, vehicles, options }`. `Agent` has an id,
+  a team, its foot class, `may_drive`, `may_pilot` and a mode mask. `Vehicle` is the host's view: id, class,
+  `VehicleKind` (`Ground(VehicleSpec)`, `Boat(VehicleSpec)`, `Heli(HeliSpec)`, `Plane(PlaneSpec)`), team (0 =
+  anyone), pose, velocity, alive, and seats (`SeatInfo`: index, role driver / gunner / passenger, entry and exit in
+  the vehicle frame, entry radius, occupant, parachute). `MmEnv` holds the air classes' fields and layers
+  (`AirSet::load`, once per world) and the danger model.
+- **Start in any mode** (`Start`): on foot; in a vehicle seat (driving on or riding); swimming (multi-source: the
+  nearest foot point within `swim_reach` and every beach / dock land point in reach, each at its swim time);
+  falling (CW8's `parachute_at`, else the ground below, or a splash and a swim); in a destroyed vehicle (bail out
+  by its domain: aircraft -> parachute or fall, boat -> swim, ground -> step out where it stands). The plan then
+  starts with that `Swim` / `Parachute` / dismount leg.
+- **Graph.** The state is (node, mode). Modes: 0 on foot, `1 + 2i` driving vehicle `i`, `2 + 2i` riding in it.
+  Nodes are the abstract vertices (CW3 `HPA0`) of the foot class and of every ground / boat class a usable vehicle
+  has, plus **transition points** placed per request: the start(s) and the goal; per vehicle a **board point** (the
+  chosen seat's entry at the vehicle's predicted pose: constant velocity for the agent's walking time, capped at
+  `predict_max_s`; a boat off the foot mesh falls back to the nearest `WATR` board link within 15 m) and the
+  vehicle's own point; **stop points** on each ground layer (nearest to the goal within `dismount_reach`, rings of
+  8 at 12 m and 30 m around it, and beside other vehicles' board points), each paired with the foot point beside
+  it; the boat layers' `WATR` beach and dock links, **re-snapped onto the live layers** (a destroyed pier's dock
+  drops out); for aircraft, **flights** straight from the aircraft's point to foot points: helicopter landing spots
+  with foot ground within `pickup_reach`, parachute drop zones and a jump over the goal (when the seat has a
+  parachute), an aeroplane's take-off lane (starting within 60 m; none needed in the air) then landing lanes or
+  jumps. Ladders, jump-ups, drops, doors and breach links are off-mesh links inside the foot layer (their costs are
+  in the abstract graph; a refined foot leg lists them as actions).
+- **Attachments**, lazily: a point's first expansion runs one Dijkstra inside its tile (to the tile's abstract
+  vertices and the other targets there; a layer without `HPA0` searches its whole mesh); a target point's reverse
+  costs are computed when a vertex of its tile is first expanded. The search's work counts these polygon
+  expansions.
+- **Costs** (integer ms; `cost = time x time_weight + danger`): edges take the abstract cost (mm-equivalents under
+  the class's `AreaCosts`) over the mode's speed (the foot class's speed; vehicles cruise at `cruise_permille` of
+  `v_max`); a vehicle pays a **speed dip at every corner**: the largest fillet `r` that fits the two halves caps the
+  speed at `min(r(v)-limited speed, sqrt(lateral x r))` (CW-RE2's turning radius by speed), costing
+  `(V - v_c)^2 / 2V x (1/accel + 1/decel)`; starting and stopping add `V / 2a` and `V / 2d`; mount 2 s, dismount
+  1.5 s, helicopter take-off 8 s and landing 10 s, waiting for a driver [E]. **Danger** (`Danger::cost_per_mille(mode,
+  p)`) is sampled every `danger_step_m` along an edge (cached per edge) and integrated over the edge's time, weighted
+  per mode (`danger_weight`); `use_danger = false` charges none. Helicopter flights are costed at 10 m over the floor
+  with danger on, at `cruise_m` without.
+- **Search**: A* (priority `(f, g, key)`, FNV maps, no hash-order dependence), heuristic the straight distance at the
+  fastest usable speed; `MmPlanner::step(world, budget)` is time-sliced (a budget split gives the same plan; a world
+  epoch change between steps restarts it); `max_work` (4 M) caps a request. Reservations are read once, at `new`.
+- **Seats**: a seat is usable when free (or the agent's own) and not held by another agent's live reservation; the
+  vehicle's team is 0 or the agent's; `may_drive` / `may_pilot`. **Riding needs a driver**: the driver's seat
+  occupied by someone else, or reserved by another agent with an ETA; the passenger waits `max(0, eta - arrival)`
+  (at most `max_wait_s`, 45 s).
+- **Output** (`MmPlan`, the contract for CW12's leg executor): `legs` in order, each a `Leg { mode, class, vehicle,
+  seat, role, start, end, route (abstract points), tiles (crossed), enter, exit (Action), t_start, eta (s after
+  now), danger (weighted s, the entering transition included), end_yaw, geometry, actions }`; consecutive legs share
+  the transition (`legs[i].exit == legs[i + 1].enter`). `Action`s: `Board { vehicle, seat, role, wait_s }`,
+  `Dismount`, `Beach { link }` / `Dock { link }` (`WATR` link index), `TakeOff { lane }`, `Land { spot | lane }`,
+  `Parachute { vehicle, drop }`, `Swim`, and inside foot legs `Ladder` / `JumpUp` / `Drop` / `Breach` / `Door` with the
+  waypoint index. Flights carry their take-off as `actions[0]`. Plus `claims` (seats to reserve: ETA and a deadline
+  of ETA + max(10 s, half the travel time)), `meets` (where each boarded vehicle is expected), the tiles' version
+  stamp, `eta`, `cost`, `danger`, `work`.
+- **Refinement** (`Refine::First` by default; `LegRefiner` for the rest, time-sliced like the search): foot legs as a
+  CW3 corridor searched **inside the tiles the route chose** (so a sheltered flank stays a flank; anywhere if that
+  fails), vehicles and boats as the CW6 / CW7 first window on that corridor (`with_corridor`), helicopters as a CW8
+  flight (threatened with the danger as its `Exposure` when danger is on, else transit), aeroplanes as CW8 take-off,
+  then a landing or a Dubins-airplane flight to the jump; swims and falls as two points. A failed refinement returns
+  the route as points (replan from there).
+- **Reservations** (`Reservations`): every seat exclusive, one seat per agent, deadlines, arbitration by (request
+  time, agent id) whatever the filing order (`reserve_batch`), occupancy reports (`occupied`), `vehicle_gone`, losses
+  reported through `take_lost`. `MmPlan::reserve` files a plan's claims.
+- **Replanning** (`MmPlan::check(world, vehicles, reservations, agent, now, moved_m)` -> `Replan`): `TilesChanged`
+  (the stamp), `VehicleGone` (missing or destroyed), `SeatTaken`, `ReservationLost`, `VehicleMoved` (farther than
+  `moved_m` from where the plan expects it now). The host then plans again from wherever the agent is, in any mode.
+- **Danger plugs** (`danger.rs`): `trait Danger`; `ExposureDanger` wraps CW8's `Exposure` for the air modes,
+  `ModeExposure` hands a `Danger` to `HeliPlanner::with_exposure`; `ZoneDanger` (boxes / circles per mode, masked by a
+  flight field's tops) is the test and benchmark model. CW11's exposure overlay and nemesis's influence data (through
+  CW12) implement `Danger`.
+- **Tests** (`tests/multimodal.rs`, scene `mm_coast` in `mcorpus`, plus `air_valley` and `destructible_bridge`):
+  walk -> jeep -> drive -> dismount -> walk; danger on picks jeep -> boat round the exposed stretch -> beach (walk ->
+  boat -> beach without the jeep), danger off the road; helicopter pickup (seated pilot, passenger) and drop; no
+  pilot, no ride; aeroplane take-off and jump, refined; bail-outs (shot-down helicopter, falling, sunk boat,
+  swimming, destroyed jeep, still driving); reservations and every `Replan`; a destroyed bridge deck ->
+  `TilesChanged`; budgets 1 / 7 / 64 / 1000 give the plan of one call; goldens `goldens/multimodal.txt` (x86_64 =
+  i686).
+- **Benchmarks** (`cwmbench`, release, 50 random queries 100 m+ apart on the foot class's largest island, every
+  spawner vehicle of the scene, `Refine::First`; this machine, 2026-12-04):
+
+  | level | vehicles | plan median / p95 / max | work median | modes used (plans) |
+  |---|---|---|---|---|
+  | MP_004 | 9 boats, 8 ground, 6 helicopters | 7.6 / 11.2 / 14.0 ms (an earlier run: 12.2 / 17.6 / 20.5) | 3,256 | foot 21, helicopter 28, boat + helicopter 1 |
+  | MP_005 | 14 ground, 3 helicopters | 8.4 / 21.0 / 25.1 ms (earlier: 8.7 / 21.7 / 30.5) | 6,035 | foot 16, ground 10, helicopter 21, ground + helicopter 3 |
+
+  With six random danger circles and 2,000-unit slices: MP_004 12.6 / 28.9 ms, MP_005 10.2 / 29.4 ms. The per-request set-up
+  (`MmPlanner::new`: snapping the transition points, parachute and pickup candidates, the `WATR` re-snaps) takes a
+  median 3.8 ms on MP_004 and 2.5 ms on MP_005, about half and a third of a plan; a host that plans often can cache
+  it per world epoch (a CW12 item).
+
 ## 3.9 Steering (kept, refined)
 
 - **Infantry:** ORCA (reciprocal velocity obstacles) against nearby agents, with the navmesh boundary edges near the
