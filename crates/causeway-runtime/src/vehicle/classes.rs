@@ -187,7 +187,7 @@ impl VehicleSpec {
     };
     /// rsnvhybrid's car unchanged (reach 0.6 m), with the jeep's dynamics.
     pub const CAR: Self = Self { name: "car", kind: KindSpec::CAR, ..Self::JEEP };
-    /// rsnvhybrid's boat (for CW7's water layer); dynamics [E].
+    /// rsnvhybrid's boat unchanged (reach 2.2 m); dynamics [E]. BFBC2's patrol boat is [`Self::RHIB`].
     pub const BOAT: Self = Self {
         name: "boat",
         kind: KindSpec::BOAT,
@@ -202,8 +202,29 @@ impl VehicleSpec {
         pivot_rate: 0.0,
     };
 
+    /// BFBC2's patrol boat (RHIB, `Objects/Vehicles/Sea/Pbl`; the `boat` class, round CW7) on rsnvhybrid's boat
+    /// lattice. DICE's data (prepared levels, `Pbl.xml`): the ten `VehicleExitPointComponentData` points lie at
+    /// +-4.4..4.5 m along the hull and +-2.5 m across, so the hull reaches about 4.5 m from its centre: reach 2.0 m
+    /// beyond the suite's 2.5 m class radius [O]; `GearboxConfigData.ForwardGearSpeeds` 20 / 60 / 90 and
+    /// `ReverseGearSpeeds` 20 (km/h [H], as BF1943's gear tables): 25 m/s forward, 5.5 m/s reverse; a water-jet
+    /// engine (`JetEngineConfigData.IsWaterJetEngine`, `IsTurnable`) with no turning radius field, so rsnvhybrid's 8 m
+    /// stays [E]; acceleration, braking and lateral limits [E].
+    pub const RHIB: Self = Self {
+        name: "rhib",
+        kind: KindSpec { reach: 2.0, ..KindSpec::BOAT },
+        v_max: 25.0,
+        v_reverse: 5.5,
+        accel: 3.0,
+        decel: 4.0,
+        lateral: 4.0,
+        slope_full_deg: 90.0,
+        slope_zero_deg: 90.0,
+        slope_min_factor: 1.0,
+        pivot_rate: 0.0,
+    };
+
     /// Every preset.
-    pub const ALL: [Self; 6] = [Self::JEEP, Self::QUAD, Self::TANK, Self::APC, Self::CAR, Self::BOAT];
+    pub const ALL: [Self; 7] = [Self::JEEP, Self::QUAD, Self::TANK, Self::APC, Self::CAR, Self::BOAT, Self::RHIB];
 
     /// A preset by name.
     pub fn by_name(name: &str) -> Option<Self> {

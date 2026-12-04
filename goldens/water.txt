@@ -1,0 +1,7 @@
+# causeway water goldens: <scene> links=<beach,dock,seat counts> windows=<boat plan windows> points=<trajectory points> hash=<hash128 of the .cwnav, the plans and nothing else>
+# Fixed boat plans per water scene (window by window) and the WATR transition counts; recorded on x86_64, checked on i686.
+# One-way ratchet: any change fails the tests until re-recorded with CAUSEWAY_BLESS_REASON="<why>".
+# change: CW7: first record of the boat plans and water transition counts
+beach links=beach:4,dock:0,seat:0 windows=1 points=128 hash=3c8dae51fc0c6ba3643e21201af70114
+pier links=beach:0,dock:8,seat:2 windows=2 points=183 hash=3854a8792eda26a5d45514fa7c1e69ed
+river links=beach:6,dock:0,seat:0 windows=1 points=115 hash=678cdda37fe50eade050261620b2edc2

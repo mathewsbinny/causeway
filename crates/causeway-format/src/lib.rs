@@ -30,6 +30,7 @@ pub mod scene;
 pub mod sect;
 pub mod spancodec;
 pub mod tiles;
+pub mod watr;
 
 pub use common::{AgentClass, DestructionGraph, Domain};
 pub use container::{ChunkId, Container, ContainerWriter, FormatError};

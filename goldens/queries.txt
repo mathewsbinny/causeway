@@ -3,10 +3,11 @@
 # One-way ratchet: any change fails the tests until re-recorded with CAUSEWAY_BLESS_REASON="<why>".
 # change: CW3: first query goldens (A* / HPA* paths, nearest, raycasts per corpus scene; default costs; 4 m / 8 m snap)
 # change: CW5: tile cache keeps only tiles with destructible spans (fine) plus coarse cache records for the vehicle classes' tiles over them, cache payload version 2 (predicted delta streams; CWLZ1 on top), PTIL part->cache index and BRCH breach candidates (file minor 1.2), report adds raster_tiles / raster_spans, BAKER_VERSION tag cache-2; navmesh tiles, links and HPA0 unchanged; new corpus scene destructible_bridge
-bridge queries=75 ok=35 hpa_entrances=9 hpa_edges=42 hash=c98050bce0c02bfac5989d8095e73ca7
-destructible_bridge queries=75 ok=35 hpa_entrances=9 hpa_edges=42 hash=702c94a4efc0084833cf0550e603f2a9
+# change: CW7: vehicle layers' climb and slope tests on the fine (rasterisation) heights, so a 0.2 m kerb no longer reads 0.4 m; boat water layers baked (layer 3) with WATR; coarse cache records in fine heights; water blockers rasterised; report adds beach/dock/seats; baker tag navmesh-2 cache-3 water-1; infantry layers unchanged
+bridge queries=75 ok=35 hpa_entrances=9 hpa_edges=42 hash=b6461587d808822800f61dfc006e3fa3
+destructible_bridge queries=75 ok=35 hpa_entrances=9 hpa_edges=42 hash=63ccd3b937f5ad1fd233d4a460fdcda1
 destructible_wall queries=75 ok=75 hpa_entrances=6 hpa_edges=26 hash=259f0c93bfc72f48d8bef8e6df653ad2
 house queries=75 ok=73 hpa_entrances=6 hpa_edges=26 hash=3f8f18c20836995dfc31b83b88c2d102
 ladder queries=75 ok=27 hpa_entrances=0 hpa_edges=0 hash=03af1e31d272b43ec9f45bac4b752690
 shore queries=75 ok=49 hpa_entrances=4 hpa_edges=18 hash=5bb2fa6f15c3cc74d42e8cd292d38bdf
-stairs queries=75 ok=75 hpa_entrances=6 hpa_edges=26 hash=0812829e7be284e99fa0a1bbabc3e65a
+stairs queries=75 ok=75 hpa_entrances=6 hpa_edges=26 hash=7f3344102877676cf757155838d049a2

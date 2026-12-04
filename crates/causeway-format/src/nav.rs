@@ -1,8 +1,8 @@
 //! `.cwnav`: the baked navigation world (docs/06-format.md, section 3).
 //!
 //! Chunks (canonical order): `CLAS`, `PART`, `TILE`, `TCAC`, `PTIL` and `BRCH` (since 1.2, round CW5), `HPA0`
-//! (since 1.1, round CW3), `META`. Readers skip
-//! chunks they do not know (the later rounds' `WATR`, `AIRF`, `XLNK`, `TACT`); a different file major version is
+//! (since 1.1, round CW3), `WATR` (since 1.3, round CW7), `META`. Readers skip
+//! chunks they do not know (the later rounds' `AIRF`, `XLNK`, `TACT`); a different file major version is
 //! refused.
 //!
 //! `TILE` records hold one navmesh tile per (layer, tx, ty), stored raw so they are read in place from the mapped
@@ -22,14 +22,15 @@ use crate::le::{Record, Records, push_all};
 use crate::ptil::{PTIL, PartTiles, PartTilesView};
 use crate::sect;
 use crate::tiles::{OwnedTileRecord, TileKey, TileSet, write_tile_set};
+use crate::watr::{WATR, WaterData, WaterView};
 
 /// File magic.
 pub const MAGIC: [u8; 4] = *b"CWNV";
 /// Format major version this crate reads and writes.
 pub const MAJOR: u16 = 1;
 /// Format minor version this crate writes (1: the `HPA0` abstract graph, round CW3; 2: `PTIL` and cache payload
-/// version 2, round CW5).
-pub const MINOR: u16 = 2;
+/// version 2, round CW5; 3: the `WATR` chunk and coarse cache records in fine heights (`height_div`), round CW7).
+pub const MINOR: u16 = 3;
 /// `TILE`: navmesh tiles.
 pub const TILE: ChunkId = ChunkId(*b"TILE");
 /// `TCAC`: the tile cache.
@@ -58,6 +59,9 @@ pub const AREA_WALK_ONLY: u8 = 2;
 pub const AREA_SHALLOW: u8 = 3;
 /// Area id (tile-cache spans only): a water surface marker. Not solid; the pipeline measures water depth from it.
 pub const AREA_WATER_SURFACE: u8 = 0x7F;
+/// Area id (tile-cache spans only, since round CW7): a water-blocker solid (a boom, a net: `PieceKind::WaterBlocker`).
+/// Solid for boat classes only; ground classes ignore it.
+pub const AREA_WATER_BLOCKER: u8 = 0x7E;
 
 /// Polygon flag: the clearance fits the class standing (full height).
 pub const POLY_STAND: u16 = 1;
@@ -433,8 +437,10 @@ crate::record! {
     pub struct CacheTileHeader(32) {
         /// Rasterisation group (classes that share one voxelisation).
         layer: u16,
-        /// Reserved, zero.
-        reserved0: u16,
+        /// Height subdivisions (since file 1.3, round CW7): 0 for a record in its own class's cell heights; `k >= 2`
+        /// for a coarse record whose heights are in the rasterising class's cell heights, `k` per cell height of the
+        /// record's class (the climb test then sees the fine heights).
+        height_div: u16,
         /// Tile column.
         tx: i32,
         /// Tile row.
@@ -556,7 +562,7 @@ impl<'a> CacheTileView<'a> {
             return Err(bad("cache header truncated"));
         }
         let h = CacheTileHeader::read(d);
-        if h.reserved0 != 0 || h.reserved1 != 0 {
+        if h.height_div == 1 || h.reserved1 != 0 {
             return Err(bad("cache header reserved field"));
         }
         let ncol = h.width as u32 * h.height as u32 + 1;
@@ -633,6 +639,8 @@ pub struct NavData {
     pub breach: Vec<BreachRecord>,
     /// The abstract graph (`HPA0`, written when not empty).
     pub hpa: HpaData,
+    /// The water layer's description and transitions (`WATR`, written when not empty).
+    pub water: WaterData,
     /// Provenance.
     pub meta: Vec<(String, String)>,
 }
@@ -653,6 +661,9 @@ impl NavData {
         }
         if !self.hpa.is_empty() {
             w.add(HPA0, 1, 0, self.hpa.encode());
+        }
+        if !self.water.is_empty() {
+            w.add(WATR, 1, 0, self.water.encode());
         }
         w.add(META, 1, 0, encode_meta(&self.meta));
         w.finish()
@@ -678,6 +689,8 @@ pub struct NavView<'a> {
     pub part_tiles: Option<PartTilesView<'a>>,
     /// Breach candidates (empty if the file has none).
     pub breach: Records<'a, BreachRecord>,
+    /// The water layer's description and transitions, if the file has them.
+    pub water: Option<WaterView<'a>>,
 }
 
 impl<'a> NavView<'a> {
@@ -731,7 +744,15 @@ impl<'a> NavView<'a> {
             }
             None => Records::empty(),
         };
-        let v = Self { container, classes, parts, tiles, cache, hpa, part_tiles, breach };
+        let water = match container.chunk(WATR) {
+            Some(c) => {
+                c.require_major(1)?;
+                let ids: Vec<u16> = classes.iter().map(|c| c.id).collect();
+                Some(WaterView::parse(c, &ids)?)
+            }
+            None => None,
+        };
+        let v = Self { container, classes, parts, tiles, cache, hpa, part_tiles, breach, water };
         for r in v.tiles.iter() {
             if r.payload_version != NAV_TILE_VERSION || r.codec != crate::tiles::CODEC_NONE {
                 return Err(malformed(TILE, "tile payload version or codec"));
@@ -782,6 +803,7 @@ impl<'a> NavView<'a> {
             part_tiles: self.part_tiles.map(|p| p.to_owned_index()).unwrap_or_default(),
             breach: self.breach.to_vec(),
             hpa: self.hpa.map(|h| h.to_owned_data()).unwrap_or_default(),
+            water: self.water.map(|w| w.to_owned_data()).unwrap_or_default(),
             meta: self.meta(),
         }
     }

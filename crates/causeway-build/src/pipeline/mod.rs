@@ -131,12 +131,17 @@ pub enum Source<'a> {
 }
 
 /// The span field of tile (tx, ty) of a class under the given part states (`None` if there is no data).
+/// A boat class's field is its water layer ([`field::water`], round CW7).
 pub fn field_of(p: &ClassParams, src: Source<'_>, tx: i32, ty: i32, states: PartStates<'_>) -> Option<SpanField> {
-    match src {
+    let f = match src {
         Source::Own(tiles) => tiles.get(&(tx, ty)).map(|t| field::from_cache(p, t, states)),
         Source::Coarse(fg, tiles) => Some(field::downsample(p, fg, tiles, tx, ty, states)),
         Source::CoarseCache(tiles) => tiles.get(&(tx, ty)).map(|t| field::from_coarse_cache(p, t, states)),
-    }
+    }?;
+    Some(match &p.water {
+        Some(w) => field::water(w, f),
+        None => f,
+    })
 }
 
 /// Build (or rebuild) tile (tx, ty) of a class from cache tiles under the given part states: the one entry point

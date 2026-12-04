@@ -18,6 +18,7 @@ use causeway_format::ptil::PartTiles;
 use causeway_format::scene::{self, Heightfield, Piece, PieceKind, Scene, SceneView, Seed};
 use causeway_format::spancodec;
 use causeway_format::tiles::{OwnedTileRecord, TileKey};
+use causeway_format::watr::{WATR, WaterClass, WaterData, WaterLevel, WaterLink, XL_BOARD, XL_DOCK};
 
 fn class(id: u16, name: &str) -> AgentClass {
     AgentClass {
@@ -154,6 +155,7 @@ fn sample_nav() -> NavData {
             ..Default::default()
         }],
         hpa: sample_hpa(),
+        water: WaterData::default(),
         meta: vec![("baker".into(), "test".into()), ("note".into(), "a=b is fine in values".into())],
     }
 }
@@ -462,6 +464,58 @@ fn hpa_chunk_round_trips_and_is_optional() {
     let v = NavView::open(&b).unwrap();
     assert!(v.hpa.is_none());
     assert!(v.container.chunk(causeway_format::hpa::HPA0).is_none());
+}
+
+#[test]
+fn water_chunk_round_trips_and_is_optional() {
+    // Without water the chunk is not written at all.
+    let b0 = sample_nav().to_bytes();
+    let v = NavView::open(&b0).unwrap();
+    assert!(v.water.is_none());
+    assert!(v.container.chunk(WATR).is_none());
+    let water = WaterData {
+        classes: vec![WaterClass {
+            class: 1,
+            layer: 1,
+            draft_mm: 500,
+            above_mm: 2000,
+            shallow_mm: 1000,
+            radius_mm: 2500,
+            link_first: 0,
+            link_count: 1,
+            polys: 7,
+        }],
+        bodies: vec![WaterLevel {
+            body: 0,
+            surface_mm: 1500,
+            min_mm: [-1000, -2000],
+            max_mm: [9000, 8000],
+            ..Default::default()
+        }],
+        links: vec![WaterLink {
+            kind: XL_DOCK,
+            flags: XL_BOARD,
+            seat: 0xFF,
+            boat_class: 1,
+            foot_class: 0,
+            site: 4,
+            body: 0,
+            water: [1000, 2000, 1500],
+            yaw_mrad: 1571,
+            land: [1000, 500, 1900],
+            radius_mm: 4000,
+            ..Default::default()
+        }],
+    };
+    let d = NavData { water: water.clone(), ..sample_nav() };
+    let b = d.to_bytes();
+    let v = NavView::open(&b).unwrap();
+    let w = v.water.unwrap();
+    assert_eq!(w.to_owned_data(), water);
+    assert_eq!(w.class(1).unwrap().draft_mm, 500);
+    assert_eq!(w.links_of(1).len(), 1);
+    assert!(w.class(0).is_none());
+    assert_eq!(v.to_owned_data().to_bytes(), b);
 }
 
 #[test]

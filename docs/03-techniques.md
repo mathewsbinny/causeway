@@ -307,8 +307,90 @@ with `cwvbench`.
   11.4 ms; route median 29 ms, p95 116 ms. The misses are goal pockets reached only through sub-cell strips and one
   window cap. Synthetic long_road: 20 / 20, window p95 1.8 ms.
 - **Findings:** the vehicle layers round span tops up to the 0.2 m cell height, so a 0.2 m step reads as 0.4 m
-  (above the 0.35 m climb): a bridge deck must be flush or ramped (the narrow_bridge scene is). The reach-stadium
-  test is conservative against the real body rectangle at chokes (hence the squeeze retry).
+  (above the 0.35 m climb): a bridge deck must be flush or ramped (the narrow_bridge scene is). Fixed in CW7 (3.6.2).
+  The reach-stadium test is conservative against the real body rectangle at chokes (hence the squeeze retry).
+
+### 3.6.2 As built (round CW7): the step fix, the water layer, boats, water transitions
+
+**Step rounding (CW6's finding), root cause and fix.** A coarse class reads the infantry cache: each fine span
+(0.1 m cell heights, tops already rounded up once by the rasteriser) was re-quantised outward to the class's 0.2 m
+cell height, and the climb was rounded down to whole coarse cells (0.35 m -> 1 cell = 0.2 m). A kerb whose fine top
+came out at 0.3 m (0.2 m plus rasterisation noise) became 0.4 m = 2 cells > 1: two roundings in the same direction plus
+a floored limit. Now the field keeps each span's fine bottom and top beside the coarse ones (`FieldSpan::bot_f` /
+`top_f`), the compact heightfield keeps the floor's fine height (`CSpan::yf`), and every climb test (column merge,
+low-hanging obstacles, ledges, the spread test, neighbour connections) and the coarse classes' gradient slope check
+compare fine heights against `climb_f = step / fine cell height` (0.35 m -> 3 fine cells). The step a vehicle sees is
+the true step within one fine cell height (0.1 m). Coarse cache records (CW5) keep the fine heights too
+(`height_div`, docs/06 6.3.2), so a run-time rebuild sees the same. For a class that rasterises itself (infantry)
+`top_f == smax` and `climb_f == climb`: its tiles are byte-identical to before (corpus goldens: every infantry layer
+unchanged). Test: `vcorpus::kerbs` (a 0.2 m kerb and a 0.5 m step): the light vehicle (0.35 m) drives onto the kerb
+and not the step, the heavy vehicle (0.6 m) onto both.
+
+**The water layer is a navmesh.** A boat class (domain boat) joins the ground rasterisation group like a vehicle
+class (its cells a multiple of infantry's: corpus 0.6 / 0.2 m, BFBC2's adapter 1.0 / 0.2 m), so it reads the
+infantry tile cache, and its span field becomes the water field (`pipeline::field::water`): a column is navigable
+when it holds a water surface `W` (the highest marker) and **no solid crosses the waterline band `(W - draft, W +
+above)`**: terrain or a floor shallower than the draft, piles, hulls, a pier deck or a bridge lower than the band
+(BF1943 seanav's rule, `sea - draft - 0.3 .. sea + 2 m`; here the band starts at the draft itself, so "depth >=
+draft" and "nothing in the band" are one test, and `above` is the class height, 2 m by default). A solid above the
+band (a bridge with clearance) does not matter. All of it in fine heights. A navigable column gets one floor at the
+surface: area 1, or area 3 (shallow) where the water is less than twice the draft deep (the class costs it 1.5x).
+Then the ordinary pipeline: no ledge / spread / slope tests for water, levels within one cell height connect, erosion
+by the class radius is the **shore buffer**, regions, contours, polygons, detail, BV tree; `TILE` records in the
+boat class's layer. Boat tiles are only built over fine tiles that hold water. **Water blockers** (`PieceKind::
+WaterBlocker`: booms, nets) are rasterised since CW7 as their own area (`0x7E`, never merged with other spans): solid
+for boats, ignored by ground classes. **Destruction**: a boat tile whose window touches a destructible span gets a
+coarse cache record like a vehicle tile, so a pier or a bridge deck that falls rebuilds the water layer at run time
+(test: the corpus `destructible_bridge` deck splits the river for boats until it falls into the bed, then the river is
+one island; CW5's gate `bridge_part_rebuild_equals_a_fresh_bake` now covers the boat layer too). Because the layer is
+a navmesh, `HPA0`, corridors, nearest / raycast, the CW6 vehicle planner and CW5's rebuilds work on it unchanged.
+
+**`WATR`** (docs/06 6.3.7) adds what the tiles do not hold: per boat class the draft, band, shallow limit, shore
+buffer and polygon count; per water body its surface and bounds; and the **transition links** to the foot class:
+
+| Kind | Where (bake, `causeway_build::water`) | Water point | Land point |
+|---|---|---|---|
+| beach | the water layer's open edges sampled every 2 m; the bow `radius + 2 m` ahead, facing out of the layer [O: DICE's RHIB exit points 4.5 m from the hull centre] | the edge sample (on the layer), yaw = outward normal | the infantry point nearest the bow within 3 m whose floor is 0.5 m under to 1 m over the water [E]; nearest-the-shore first, one per 25 m (seanav's `ZONE_SPACING`); not inside a dock's footprint |
+| dock | each scene dock site's footprint edges sampled every 2 m at deck height | the boat point nearest within `radius + 4 m`, yaw along the edge (moored alongside) | the infantry point on the deck within 2 m; one per 10 m of each dock |
+| spawner seat | each boat spawner of the class, per seat | the spawn pose snapped onto the layer within `radius + 6 m` (else kept, flag "off layer"), yaw = the spawner's forward (site yaw + pi / 2) | the infantry point within 2 m of the seat's exit point, else within the entry radius of its entry point |
+
+Every link carries board / alight flags (both, for now), "on the foot class's largest island", the water body, the
+site and seat, and a radius (bow reach, dock gap, entry radius). BFBC2 levels: the adapter maps `jetty` / `pier` /
+`dock` / `quay` / `wharf` blueprints and Arica Harbor's `harbour_*` quay pieces (not its fences) to dock sites
+(suite branch `cw7`, scene tag `scene-2`).
+
+**Boats plan with the CW6 hybrid unchanged** on the boat class's layer: `VehicleSpec::RHIB` (rsnvhybrid's boat
+kind: 8 m turning radius [E], 2 m pitch, reverse x3, switch 10 m; reach 2.0 m [O: exit points at +-4.5 m along the hull,
+less the 2.5 m class radius]; 25 m/s forward and 5.5 m/s reverse [O: `GearboxConfigData.ForwardGearSpeeds` 20 / 60 /
+90 and `ReverseGearSpeeds` 20, km/h [H] as in BF1943's tables]; acceleration 3, braking 4, lateral 4 m/s^2 [E]; the
+water jet has no turning-radius field: `JetEngineConfigData.IsWaterJetEngine` / `IsTurnable`) and
+`VehiclePlanOptions::boat()` (160 m horizon + 40 m slack, replan at 50 m, a 24 m corridor band, shots within 80 m).
+The water is flat, so the DY rule holds as is. Speed profiles as in 3.6.1 (curvature and acceleration limits, stops
+at cusps; no slope term on water). `causeway_runtime::water` gives the links (`links`), the class record and the
+layer's open edges (`open_edges`: the shore line, for steering).
+
+Tests (`causeway-build/tests/water.rs`, scenes in `causeway_build::wcorpus`: `pier` (a quay, a pier on piles, a dock
+site, a boat spawner), `river` (a high bridge boats pass under, a low one that blocks), `beach`): the layer follows
+the draft, the band and the shore buffer; a boom stops boats only (corpus `shore`); a boat goes round the pier's end
+and keeps its radius clear; passes under the high bridge, not the low one; beach points (4 on a 100 m bay, 25 m
+apart, facing the shore, land 0.5 m under to 1 m over the water); dock points on the deck; spawner seats with the
+DICE entry radius; a falling bridge opens the river; determinism and `goldens/water.txt` (x86_64 = i686).
+
+**Measured (round CW7, 4 threads, release, adapter `scene-2`).** Shipping MP_006 (Arica Harbor) has **no boats**:
+its PWC assets are marked deleted in the level's manifest and none of its 46 vehicle spawners is a boat, so it
+measures the layer and the beach / dock links, and MP_004 (Isla Inocentes: RHIB and PWC spawners) the seat links.
+
+| | MP_006 | MP_004 |
+|---|---|---|
+| full bake / without the boat class | 41.8-55.4 s / 41.8-52.0 s (run-to-run noise larger than the layer) | 24.75 s / 24.28 s |
+| file size added by the boat class | +2.57 MB (43.65 MB) | +2.72 MB (27.16 MB) |
+| boat layer | 329 tiles, 1279 polys, 139 KB tiles + 28 cache records (2.17 MB) | 184 tiles, 1385 polys, 141 KB + 31 records (2.44 MB) |
+| `WATR` | 4768 bytes, 2 bodies, 97 links (58 beach, 39 dock) | 6976 bytes, 2 bodies, 143 links (111 beach, 8 dock, 24 seats, 5 off the layer) |
+| boat plan, 50 routes (`cwvbench --class 3`): first window median / p95 | 2.59 / 3.84 ms | 2.33 / 3.78 ms |
+| route total median / p95 (all 50 reached) | 14.8 / 31.1 ms (straight-line median 612 m) | 14.6 / 32.7 ms (median 641 m) |
+
+Single-threaded bakes are byte-identical to the 4-thread ones on both levels. Most of the boat layer's bytes are its
+coarse cache records (destructible quay and pier pieces over the water).
 
 ## 3.7 Air (refined: 2.5-D flight field first, SVO only if needed)
 

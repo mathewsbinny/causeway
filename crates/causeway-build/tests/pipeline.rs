@@ -9,6 +9,7 @@ use causeway_build::inspect::NavGraph;
 use causeway_build::pipeline::field::PartStates;
 use causeway_build::pipeline::params::ClassParams;
 use causeway_build::pipeline::{Source, tile_from_cache};
+use causeway_build::vcorpus;
 use causeway_build::{BakeOptions, bake};
 use causeway_format::NavView;
 use causeway_format::nav::{
@@ -48,6 +49,24 @@ fn stairs_are_walkable() {
     let mut lv = graph(&v, LIGHT, true);
     if let (Some(a), Some(b)) = (lv.locate([5.0, 13.0, 0.0], 0.6), lv.locate([15.0, 13.0, 2.0], 0.6)) {
         assert!(!lv.connected(a, b), "a light vehicle climbs 0.2 m stairs");
+    }
+}
+
+#[test]
+fn vehicles_climb_a_kerb_within_their_step() {
+    // Round CW7: the vehicle layers (0.6 m / 0.2 m cells) compare the fine (0.1 m) span tops, so a 0.2 m kerb reads
+    // 0.2-0.3 m, not 0.4 m.
+    let sb = vcorpus::kerbs().to_bytes();
+    let (nav, r) = bake(&sb, BakeOptions::default()).unwrap();
+    assert_eq!(r.bad_triangulations, 0);
+    let v = NavView::open(&nav).unwrap();
+    for (class, climbs_high) in [(LIGHT, false), (2, true)] {
+        let mut g = graph(&v, class, false);
+        let road = at(&g, [5.0, 20.0, 0.0]);
+        let low = at(&g, [17.0, 20.0, 0.2]);
+        let high = at(&g, [43.0, 20.0, 0.5]);
+        assert!(g.connected(road, low), "class {class} does not climb the 0.2 m kerb");
+        assert_eq!(g.connected(road, high), climbs_high, "class {class} and the 0.5 m step");
     }
 }
 
@@ -227,18 +246,20 @@ fn destructible_wall_blocks_until_rebuilt_without_it() {
 fn vehicle_classes_share_the_infantry_rasterisation() {
     let nav = baked("bridge");
     let v = NavView::open(&nav).unwrap();
-    // One rasterisation (infantry's), tiles for three ground classes; nothing destructible, nothing cached.
+    // One rasterisation (infantry's), tiles for three ground classes and the boat's water layer (round CW7);
+    // nothing destructible, nothing cached.
     assert_eq!(v.cache.len(), 0);
     let r = bake(&corpus::scene("bridge").unwrap().to_bytes(), BakeOptions::default()).unwrap().1;
     assert!(r.raster_tiles > 0 && r.cache_tiles == 0, "{}", r.line());
-    // With a destructible span the vehicle classes get coarse cache records of their own layers.
+    // With a destructible span the vehicle classes get coarse cache records of their own layers (the boat too: the
+    // bridge's parts cross its water).
     let db = baked("destructible_bridge");
     let dv = NavView::open(&db).unwrap();
     let layers: std::collections::BTreeSet<u16> = dv.cache.iter().map(|r| r.key.layer).collect();
-    assert_eq!(layers.into_iter().collect::<Vec<_>>(), vec![INFANTRY, LIGHT, 2]);
+    assert_eq!(layers.into_iter().collect::<Vec<_>>(), vec![INFANTRY, LIGHT, 2, 3]);
     let classes: std::collections::BTreeSet<u16> =
         v.tiles.iter().map(|r| NavTileView::parse(r.stored).unwrap().header.class).collect();
-    assert_eq!(classes.into_iter().collect::<Vec<_>>(), vec![0, 1, 2]);
+    assert_eq!(classes.into_iter().collect::<Vec<_>>(), vec![0, 1, 2, 3]);
     // The heavy vehicle (2.5 m radius) still crosses the 4 m deck between the railings? No: 3.7 m < 5 m.
     let mut hv = graph(&v, 2, true);
     if let (Some(a), Some(b)) = (hv.locate([3.0, 15.0, 0.0], 0.8), hv.locate([37.0, 15.0, 0.0], 0.8)) {
