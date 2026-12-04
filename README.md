@@ -7,7 +7,7 @@ transitions (boarding, dismounting, beaching, take-off, landing, parachuting, la
 It is engine-agnostic. Its first user is Project OPFOR's offline Battlefield: Bad Company 2 host, where it replaces the
 legacy NavKit / k-navbuild path data for the Nemesis bots.
 
-**Status** (2026-12-03): foundation (CW1: the workspace, the `.cwscene` / `.cwnav` formats, the tile-cache
+**Status** (2026-12-04): foundation (CW1: the workspace, the `.cwscene` / `.cwnav` formats, the tile-cache
 rasterisation, a synthetic corpus and the golden ratchet), the ground navmesh pipeline (CW2), and the run-time
 queries with HPA* (CW3: nearest polygon, A* with off-mesh links, the funnel, raycasts, cost overlays, version stamps,
 the `HPA0` abstract graph and a time-sliced planner) and the dynamic layer (CW5: a part-tagged tile cache of the
@@ -16,7 +16,11 @@ tactical layer (CW11: cover points, observer clusters with part-aware visibility
 spawn -> objective lanes and chokes in the `TACT` chunk; exact run-time lines of sight; a danger cost overlay), ground
 vehicles (CW6), boats (CW7), air (CW8), the multimodal planner (CW9), steering (CW10), and (2026-12-04) the nemesis
 bridge (CW12: nemesis's `NavWorld` over causeway, its leg executor, anti-mobbing and perch use, seven headless bot
-scenarios with verified replays). Next: the battlefield-opfor host on causeway (CW13).
+scenarios with verified replays), the battlefield-opfor host's offline part (CW13: nemesis by git revision, budgeted
+rebuilds in the bridge), and the validation gates (CW14, docs/05-plan.md 5.9: the suite's bot gate on 20 BFBC2 levels,
+2,379 of 2,396 routes, 1 better / 20 equal / 1 worse than NavKit; bake time, size, memory, query and rebuild figures;
+determinism across threads and i686; destruction rebuilds equal to fresh bakes on three levels). Next: retiring
+NavKit from the MP path (CW15).
 
 | Crate | What | Dependencies |
 |---|---|---|

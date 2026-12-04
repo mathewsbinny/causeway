@@ -21,7 +21,7 @@ registered in the suite's `tasks/registry.toml` (branch `cw0`) with these codes.
 | CW11 | Tactical layer: cover points, visibility clusters, exposure; role-scored vantage points (sniper, MG overwatch, AT ambush) and baked spawn -> objective lanes (doc 03, 3.10.1); destruction-aware (built: doc 03, 3.10.2) | causeway | CW5 | 32 | done |
 | CW12 | nemesis integration: `NavWorld` trait in nemesis-nav (a nemesis round, needs the user), bridge crate, leg executor, nav events in replays, nemesis-sim scenarios; anti-mobbing (objective slots, lane assignment, crowding overlay, seeded jitter) and perch use (reservation, relocation, seeding nemesis's perch learning) (doc 03, 3.10.1; built: doc 03, 3.10.3, doc 02 2.4) | causeway (+ nemesis) | CW9, CW10 | 30 | done |
 | CW13 | battlefield-opfor host on causeway: load `.cwnav`, event feed (parts, vehicles, seats), replace HPD / traversal-v3 / flat grid; user-approved live run on 3 levels | bfo, causeway | CW12, CW-RE1 | 30 | later |
-| CW14 | Validation gates: botmeasure on causeway for 73 levels vs NavKit's baseline and DICE, multimodal scenario gates, bake time / size budgets, determinism ratchet; tactical gates (lane spread, sniper holds a perch) once CW11 / CW12 land | suite, causeway | CW4, CW9 | 22 | later |
+| CW14 | Validation gates: botmeasure on causeway for 73 levels vs NavKit's baseline and DICE, multimodal scenario gates, bake time / size budgets, determinism ratchet; tactical gates (lane spread, sniper holds a perch) once CW11 / CW12 land (built on the 20 levels prepared in NavKit's format: 5.9) | suite, causeway | CW4, CW9 | 22 | done |
 | CW15 | Retire NavKit / k-navbuild from OPFOR's MP path; freeze the DICE-parity rounds | suite, bfo | CW13, CW14 | 8 | later |
 | | **Total (CW1-CW15 + CW-RE1)** | | | **410** | |
 
@@ -140,3 +140,58 @@ Recorded in the suite's `tasks/registry.toml` (`decisions` of CW0, CW1, CW12, CW
 5. **Still open for the live run** (battlefield-opfor `docs/plans/causeway-live-run.md`): doc 07's INF items, the
    vehicle input model (5.4), wreck detection (a wreck stays plannable until its entity goes), and the plan cache (5.7
    item 3).
+
+## 5.9 CW14: the gates as built (2026-12-04)
+
+| Gate | Where it runs | CW14 figures | Ratchet |
+|---|---|---|---|
+| Goldens (synthetic) | `cargo test` (`scripts\ci.ps1`, x86_64 and i686): corpus, queries, multimodal, water, vehicles, air, steering, hybrid, tactical, nemesis | re-recorded once, with the reason on each file's `# change:` line (below) | any change must say why |
+| Bot gate (BFBC2) | suite: `bc2-causeway measure tests/botmeasure/causeway_plan.json --root <OPFOR> --bakes <folder> --baseline tests/botmeasure/causeway_baseline.json` | 22 rows (20 levels + Valparaiso Rush and Atacama Conquest from stock-MP configs): routes 2,379 / 2,396 (first CW14 run 1,171); against NavKit's work builds, same points: 1 better (mp_006cq 195 against 186), 20 equal, 1 worse (mp_012gr 176 / 178) | BOTM-GATE-3, one way |
+| Against DICE | the same plan's `dice` meshes | Valparaiso Rush 80 / 80 routes (DICE 80), median length -14.1 %; Atacama Conquest 48 / 48 (DICE 48), -3.1 % | reported |
+| Tactical, test maps | `causeway-nemesis` `tests/scenarios.rs` on `t_tactics` | `squads_lanes`: 3 squads over 3 lanes, mean route overlap 0.161 (0.550 without lanes); `sniper_perch`: perches held 1,247 and 1,460 ticks, the hit sniper relocating | `goldens/nemesis.txt` hashes |
+| Tactical, BFBC2 | `measure`'s tactical summary (`--tactical-baseline tests/botmeasure/causeway_tactical.json`) | 84 objectives: 83 with >= 2 lanes from a spawn group (mp_006's objective seed 4 has one spawn group and one lane), 84 with a sniper perch within 150 m | counts may not fall |
+| Multimodal scenarios | `causeway-nemesis` `tests/scenarios.rs`, `causeway-build` `tests/multimodal.rs` | walk-drive-dismount, boat beach landing, helicopter pickup, breach a wall, parachute onto an objective: hashes in the goldens, replays verified, equal on x86_64 and i686 | goldens |
+| Determinism | `cwtool bake` / `tbench` | MP_002: 4 threads, 1 thread and i686 byte-identical (SHA-256 561a74fb...); MP_005's tactical bake identical over two runs | the `*_is_deterministic_*` golden tests |
+| Destruction | `cwtool dynbench <scene> --nav <cwnav>` | MP_005, MP_002, MP_006: a wall, a house collapse, a bridge part rebuild to worlds equal to a fresh bake (MP_002's chosen collapse touches no tile) | identical or fail |
+| Bake time | `bc2-causeway bake`, 4 threads | MP_005 36.8 s (ceiling 45), MP_002 19.0 s (45), MP_006 51.2 s (75); 20 levels 14.7-53.0 s, all under their ceilings (doc 04) | estimate x 1.5 |
+| `.cwnav` size | the same bakes | 35-77 MB (MP_005 53.3 MB, MP_002 46.3 MB, MP_006 77.1 MB) | proposed: +10 % |
+| Memory | `cwtool dynbench` | MP_005 world heap 21.2 MB on i686 (21.7 MB x86_64; 23.4 MB after 40 destruction toggles, 19.9 MB compacted); bake peaks 0.7-2.4 GB | reported |
+| Queries | `cwtool qbench <cwnav>` (200 pairs, MP_005) | x86_64: nearest 2.4 us, A* 0.96 ms (p95 3.2), HPA* 0.85 ms (p95 2.3), raycast 1.8 us; i686: 3.5 us, 1.24 ms (4.4), 1.04 ms (3.1), 2.3 us | reported |
+| Rebuilds | `cwtool dynbench` | per tile median 4.2-7.8 ms, p95 8.2-9.6 ms, max 10.2 ms (i686 13.6 ms); an event 3-14 tiles (doc 04) | reported |
+
+**Fixes found by the gates** (each is a root cause of a level worse than NavKit in the first run, 18 of 22):
+
+1. **Doors** (adapter, `bc2-causeway` scene-3): `DisablePathfinding = PdtWhenAlive` objects (every door and gate)
+   are absent for pathfinding while alive, as DICE's flag says and as NavKit's level objects already drop them;
+   the adapter kept their intact pieces solid, closing the houses that hold M-COMs (Valparaiso 19 -> 127 of 222).
+2. **Step quantisation** (baker): the climb was rounded down to whole cell heights, so DICE's 0.28 m step read as
+   0.2 m and a 0.28 m barrack threshold closed the barrack (Valparaiso 127 -> 218 of 222). Rounded up now (doc 03).
+3. **Detail heights** (baker): edges were never sampled, samples on a triangle side were skipped and nothing was
+   flipped, so a square polygon's fan diagonal stayed straight across slopes (`t_tactics`' mound: the ~2 m steps CW12
+   saw, 3.0 m from the ground at worst; now 0.38 m). It also made tile portals disagree by 0.6-2.7 m and fail the
+   climb check (1.5 % of portal length on MP_005 / MP_008 / MP_009GR). Fixed in the baker (doc 03, 3.2) and the
+   runtime now also compares the detail heights at a portal before rejecting it.
+4. **The join** (`measure`, not the mesh): a point joins as the runtime snaps it (within 15 m / 4 m, preferring a
+   pair on one island), as NavKit's nearest-node join does, not to the nearest polygon alone (an M-COM in a storeroom
+   behind closed destructible doors on MP_008). With fix 3: MP_008 64 -> 104 of 104.
+
+**Golden changes** (all from fixes 2 and 3; reason recorded in each file): corpus (detail triangles and file
+sizes; vehicle areas on `shore` +3.6 m^2 and `stairs` -1.1 m^2 from the climb round-up; infantry polygons, areas and
+islands unchanged), queries (hashes; found counts unchanged), multimodal (`air_valley` hash), water (`beach`: 3
+beach links, was 4), nemesis (hashes; helicopter and parachute scenarios one tick longer, the second sniper holds 28
+ticks longer and relocates to perch 2).
+
+**Open** (for the user):
+
+- **53 of the 73 levels are not measured:** only 20 MP levels are prepared in NavKit's format in Project OPFOR's
+  `work\levels`; the rest exist as editor-format levels (`_data\work\prepared-levels\bfo\editor`) that `bc2-causeway`
+  does not read yet (BFO-DATA1, unmerged). Either prepare them with `bfbc2 navkit prepare` or teach the adapter the
+  editor format.
+- **mp_012gr, 2 routes:** spawn CF2BC21E stands on the 16.7 m floor of a destructible multi-storey building whose
+  floors (12.7-20.7 m) form a 372 m^2 island without a walkable way down to the ground (8.9 m); NavKit reaches it.
+  Not resolved: whether the stair is too steep, blocked by a closed part, or missing from the collision.
+- **Diagonal edges:** an edge whose cell offsets are coprime takes no detail samples (0.38 m on the mound's foot);
+  lifting it needs sub-cell detail vertices (a format change).
+- **main_nodes_pct** in the causeway baseline is the polygon share of the largest island (by area); causeway keeps
+  roofs, interiors and props as their own islands and its polygons are not NavKit's nodes, so the share is not
+  comparable with NavKit's (MP_009GR 32.8 % against 64.0 %, while every route is found on both).

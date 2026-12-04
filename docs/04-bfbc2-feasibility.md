@@ -103,6 +103,25 @@ tile's spans is about 0.2-0.6 MB). **Decision: infantry at 0.2 m everywhere** (d
 tiles is not needed; 0.2 m with a 0.4 m radius erodes 2 cells, so a 1.0 m opening keeps 1 cell). All 73 levels
 NavKit builds would bake in roughly 30-50 minutes on this PC.
 
+**Measured (round CW14, 2026-12-04; `bc2-causeway bake`, 4 threads, one level at a time, CPU load under 40 %):**
+every class, water, air, the destruction cache and the tactical layer, scene build included.
+
+| | MP_005 | MP_002 | MP_006 |
+|---|---|---|---|
+| estimate (above) | 15-30 s | 15-30 s | 25-50 s |
+| ceiling (estimate x 1.5, doc 05 5.2) | 45 s | 45 s | 75 s |
+| measured wall time | 36.8 s | 19.0 s | 51.2 s |
+| peak working set | 1.77 GB | 1.14 GB | 2.37 GB |
+| `.cwnav` | 53.3 MB | 46.3 MB | 77.1 MB |
+
+The 20 MP levels prepared in NavKit's format: 14.7-53.0 s (mean 28.1 s, 561 s in all), peaks 0.7-2.4 GB, files
+35-77 MB; every level under its ceiling (the upper estimate interpolated by infantry tile count between MP_005 and
+MP_006, x 1.5). The tactical layer is the largest part (MP_005, `cwtool tbench` on a loaded machine: 42-51 % of the bake, its
+visibility sweeps 34-43 %); `cwtool tbench` also found two runs' bytes identical. CW11's MP_005
+figure of 59-64 s was machine load: with nothing heavy running it baked in 35.9 s before CW14's fixes and 36.8 s
+after (43.4 s before the detail inserter was made incremental). At 28 s a level, the 73 levels would take about
+35 minutes.
+
 ### Run-time rebuild cost
 
 A tile rebuild after a part changes state skips the rasterisation (the tile cache holds the spans), so it costs the
@@ -110,6 +129,14 @@ later stages only: from the per-tile figures, about 1-2 ms typical, 5-10 ms at t
 the densest tiles (harbour cranes, multi-storey blocks). An explosion touches 1-2 tiles; the host gives the rebuild
 queue a budget (e.g. 2 ms per 30 Hz tick on a worker thread), so a wall's new opening is routable 1-15 ticks after
 it falls.
+
+**Measured (CW14, `cwtool dynbench`, every class's tiles; a wall, the largest collapsing object, the part carrying
+the most walkable area):** per tile build median 7.8 / p95 9.6 / max 10.2 ms on MP_005 (x86_64; i686 10.3 / 13.0 /
+13.6 ms), MP_002 4.2 / 8.2 / 8.7 ms, MP_006 7.1 / 9.6 / 9.9 ms; swaps under 12 ms. An event queues 3-14 tiles over
+the classes (not 1-2): one `rebuild()` call for a whole event is 21-124 ms, so the host's per-tick tile budget
+(battlefield-opfor: 2 tiles per tick, CW13) makes it routable in 2-7 ticks. The typical tile is above the 1-2 ms
+estimated, the p95 and the maximum inside it; no tile reached the dense 30-60 ms. Every rebuilt world equals a
+fresh bake of the same part states (polygons, links, breach links, abstract graph) on all three levels.
 
 ## 4.5 What this says about air navigation
 

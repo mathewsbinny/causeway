@@ -87,7 +87,18 @@ first stages (4 threads), so a coarser infantry grid buys nothing worth the lost
 - **Regions:** watershed only; the layer partition's guarantee (no region holds two floors of one column) is the
   merge rule, so stacked floors stay apart. The distance field is blurred (Recast's box blur). Recast's "single
   shared edge" merge test is not used; holes are spliced into outlines instead.
-- **Detail:** interior samples only (edges are not sampled, so neighbours agree without coordination).
+- **Detail** (round CW14; `pipeline/detail.rs`): edges first, then inside, with Lawson flips after every
+  insertion. An edge is sampled at the lattice points on it (every 3 cells or more), in a fixed direction, and
+  simplified Douglas-Peucker style to one cell height, so the two polygons of a shared edge and the two sides of a tile
+  portal add the same points. Interior samples (every 6 cells) are inserted worst first, including those lying on a
+  triangle side (which split both triangles beside it); budget 249 per polygon (the u8 index). Before CW14 edges were
+  not sampled, samples on a side were skipped and nothing was flipped: a square polygon's fan diagonal, which runs
+  through the sample lattice, stayed a straight line across `t_tactics`' 6 m mound, 3.0 m under the ground (the ~2 m
+  steps CW12 saw between polygons); now 0.38 m at worst (`tests/detail_heights.rs`). What is left: an edge whose cell
+  offsets are coprime has no lattice point on it and takes no samples (detail vertices are whole cells; a format
+  change would lift it).
+- **Climb** is rounded **up** to whole cell heights (CW14): DICE's 0.28 m infantry step read as 0.2 m at 0.1 m cells,
+  so a 0.28 m door threshold closed a barrack holding an M-COM on Valparaiso.
 - **Links:** authored ladders / jumps / drops / doors (foot only); breach links per non-ruin part as in 3.4, with
   the part at least max(1 m, 2 r) wide. Auto-generated jump / drop links from ledges are not built yet.
 - **Not yet:** min-region keep-if-linked (the 8 m^2 rule drops small linked areas), Recast's border-vertex
@@ -345,7 +356,8 @@ came out at 0.3 m (0.2 m plus rasterisation noise) became 0.4 m = 2 cells > 1: t
 a floored limit. Now the field keeps each span's fine bottom and top beside the coarse ones (`FieldSpan::bot_f` /
 `top_f`), the compact heightfield keeps the floor's fine height (`CSpan::yf`), and every climb test (column merge,
 low-hanging obstacles, ledges, the spread test, neighbour connections) and the coarse classes' gradient slope check
-compare fine heights against `climb_f = step / fine cell height` (0.35 m -> 3 fine cells). The step a vehicle sees is
+compare fine heights against `climb_f = step / fine cell height` (0.35 m -> 3 fine cells; rounded up since CW14,
+0.35 m -> 4). The step a vehicle sees is
 the true step within one fine cell height (0.1 m). Coarse cache records (CW5) keep the fine heights too
 (`height_div`, docs/06 6.3.2), so a run-time rebuild sees the same. For a class that rasterises itself (infantry)
 `top_f == smax` and `climb_f == climb`: its tiles are byte-identical to before (corpus goldens: every infantry layer
