@@ -13,8 +13,10 @@ queries with HPA* (CW3: nearest polygon, A* with off-mesh links, the funnel, ray
 the `HPA0` abstract graph and a time-sliced planner) and the dynamic layer (CW5: a part-tagged tile cache of the
 tiles that can change, part-state / collapse / blocker events, budgeted rebuilds equal to a fresh bake) and the
 tactical layer (CW11: cover points, observer clusters with part-aware visibility and exposure, role-scored perches,
-spawn -> objective lanes and chokes in the `TACT` chunk; exact run-time lines of sight; a danger cost overlay).
-Vehicles / boats / air are next.
+spawn -> objective lanes and chokes in the `TACT` chunk; exact run-time lines of sight; a danger cost overlay), ground
+vehicles (CW6), boats (CW7), air (CW8), the multimodal planner (CW9), steering (CW10), and (2026-12-04) the nemesis
+bridge (CW12: nemesis's `NavWorld` over causeway, its leg executor, anti-mobbing and perch use, seven headless bot
+scenarios with verified replays). Next: the battlefield-opfor host on causeway (CW13).
 
 | Crate | What | Dependencies |
 |---|---|---|
@@ -22,9 +24,10 @@ Vehicles / boats / air are next.
 | `causeway-build` | the baker (`cwtool`, `cwtool tbench`), the synthetic corpus, vehicle, water, steering, air, multimodal and tactical scenes, the water layer and its links (CW7), the air bake (CW8), the tactical bake (CW11), the goldens, `cwvbench`, `cwsbench`, `cwabench`, `cwmbench` | `causeway-runtime` (for `HPA0`), `rayon` behind `parallel` |
 | `causeway-runtime` | load a `.cwnav` in place, tile revisions, hot-swap; nearest, A*, funnel, raycast, cost overlays, HPA*, time-sliced planner; ground vehicle planning (CW6: lattice hybrid A*, shots, receding horizon, speed profiles); boats on the water layer and its `WATR` transition links (CW7); air (CW8: flight field, helicopter A* on altitude bands, Dubins-airplane, lanes, parachute links); the multimodal planner (CW9: one search over walking, driving, boats, aircraft, parachutes and swimming with time and a pluggable danger term, seat reservations, lazy legs, replanning from any mode); the tactical layer's queries (CW11: `tact`) | none |
 | `causeway-steer` | steering: infantry follower, ORCA crowd with navmesh walls, ground and aircraft trackers, `SteerOutput` (CW10) | `causeway-format`, `causeway-runtime` |
-| `causeway-nemesis` | the bridge to nemesis (CW12; stubs) | the two above |
+| `causeway-nemesis` | the bridge to nemesis (CW12): `CausewayNav` implements nemesis's `NavWorld` (multimodal plans with nemesis's threat costs as the danger term, seat reservations, vehicle registry, nav events with rebuilds, cover / sight / exposure / perches / lanes, avoidance); `Bridge` the single-domain `NavBackend`; headless bot scenarios (`tests/scenarios.rs`, goldens in `goldens/nemesis.txt`) | `causeway-format`, `causeway-runtime`, `causeway-steer`, nemesis's `nemesis-proto` and `nemesis-nav` (a sibling checkout, `../nemesis`, by relative path); tests add `causeway-build`, `nemesis-core`, `-ai`, `-sim` |
 
-Checks: `powershell -File scripts\ci.ps1` (fmt, clippy `-D warnings`, tests on x86_64 and i686).
+Checks: `powershell -File scripts\ci.ps1` (fmt, clippy `-D warnings`, tests on x86_64 and i686). Since CW12 the
+workspace needs nemesis checked out next to it (`../nemesis`).
 
 | Document | What |
 |---|---|

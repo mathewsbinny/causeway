@@ -19,7 +19,7 @@ registered in the suite's `tasks/registry.toml` (branch `cw0`) with these codes.
 | CW9 | Multimodal planner: transition nodes, (node, mode, vehicle) search on the abstract graphs, seat reservations, time-aware costs with a pluggable danger term, lazy legs, replanning (built: doc 03, 3.8.1) | causeway | CW5-CW8 | 36 | done |
 | CW10 | Steering: ORCA with navmesh edges, pure pursuit / Stanley, aircraft trajectory tracking (built: doc 03, 3.9.1) | causeway | CW3 | 20 | later |
 | CW11 | Tactical layer: cover points, visibility clusters, exposure; role-scored vantage points (sniper, MG overwatch, AT ambush) and baked spawn -> objective lanes (doc 03, 3.10.1); destruction-aware (built: doc 03, 3.10.2) | causeway | CW5 | 32 | done |
-| CW12 | nemesis integration: `NavWorld` trait in nemesis-nav (a nemesis round, needs the user), bridge crate, leg executor, nav events in replays, nemesis-sim scenarios; anti-mobbing (objective slots, lane assignment, crowding overlay, seeded jitter) and perch use (reservation, relocation, seeding nemesis's perch learning) (doc 03, 3.10.1) | causeway (+ nemesis) | CW9, CW10 | 30 | later |
+| CW12 | nemesis integration: `NavWorld` trait in nemesis-nav (a nemesis round, needs the user), bridge crate, leg executor, nav events in replays, nemesis-sim scenarios; anti-mobbing (objective slots, lane assignment, crowding overlay, seeded jitter) and perch use (reservation, relocation, seeding nemesis's perch learning) (doc 03, 3.10.1; built: doc 03, 3.10.3, doc 02 2.4) | causeway (+ nemesis) | CW9, CW10 | 30 | done |
 | CW13 | battlefield-opfor host on causeway: load `.cwnav`, event feed (parts, vehicles, seats), replace HPD / traversal-v3 / flat grid; user-approved live run on 3 levels | bfo, causeway | CW12, CW-RE1 | 30 | later |
 | CW14 | Validation gates: botmeasure on causeway for 73 levels vs NavKit's baseline and DICE, multimodal scenario gates, bake time / size budgets, determinism ratchet; tactical gates (lane spread, sniper holds a perch) once CW11 / CW12 land | suite, causeway | CW4, CW9 | 22 | later |
 | CW15 | Retire NavKit / k-navbuild from OPFOR's MP path; freeze the DICE-parity rounds | suite, bfo | CW13, CW14 | 8 | later |
@@ -46,9 +46,13 @@ least building the fallback grid at the level's ground height, would give the cu
   part) and check the rebuilt tiles against a fresh bake of the same state (identical polygons), plus rebuild time
   under budget.
 - **Multimodal scenarios** (nemesis-sim, headless): walk-to-jeep-drive-dismount; boat beach landing; helicopter
-  pickup; breach a wall; parachute onto an objective. Deterministic replays, hashes recorded.
+  pickup; breach a wall; parachute onto an objective. Deterministic replays, hashes recorded. As built (CW12):
+  `causeway-nemesis`'s `tests/scenarios.rs` on synthetic scenes, replays verified through the binary format,
+  hashes and measurements in `goldens/nemesis.txt`, equal on x86_64 and i686 (doc 03, 3.10.3).
 - **Tactical scenarios** (after CW11 / CW12): squads sent to one objective spread over at least 2 distinct lanes
-  (route overlap measured); a sniper bot reaches, reserves and holds a vantage point on test maps.
+  (route overlap measured); a sniper bot reaches, reserves and holds a vantage point on test maps. As built (CW12)
+  on `t_tactics`: 3 squads over 3 lanes, mean route overlap 0.161 (0.550 without lanes); two snipers on two perches,
+  the hit one relocating. On BFBC2 levels with CW14.
 - **Budgets:** bake time per level (doc 04's estimate x 1.5 as the ceiling), `.cwnav` size, run-time memory on i686,
   per-query and per-rebuild times.
 
@@ -108,3 +112,14 @@ All seven are answered in 5.6.
 | 7 | Early fix | Approved: the bfo bot-pathing fix (use the decoded HPD graph or a ground-height grid) runs as its own small round, outside causeway's plan. |
 
 Recorded in the suite's `tasks/registry.toml` (`decisions` of CW0, CW1, CW12, CW15, A3, A2-rest, NKG-rest, NKM0-NKMn).
+
+## 5.7 Open after CW12 (for the user)
+
+1. **Owned world.** `CausewayNav` borrows `'static` `.cwnav` bytes because nemesis holds its world as
+   `Box<dyn NavWorld>`. A host keeps one buffer per level (CW13); an owning `World` (or a `World` over an `Arc<[u8]>`)
+   would remove the constraint. Recommendation: keep `'static` for CW13, revisit if levels are reloaded often.
+2. **nemesis protocol 0.2.** `WorldEvent::Nav` bumps nemesis's protocol to 0.2 (replays of 0.1 still decode).
+   battlefield-opfor pins nemesis by git revision, so nothing changes there until it moves to the new revision
+   (CW13); its FFI checks its own ABI version, which CW12 did not change.
+3. **Per-request planner set-up cache** (3.8.1: about half of a plan's time on BFBC2 levels): not done in CW12;
+   cache it per world epoch in the bridge when CW13 measures plans per tick in game.

@@ -1,17 +1,834 @@
-//! The bridge between causeway and the nemesis bot framework (round CW12; API stubs since CW1).
+//! The bridge between causeway and the nemesis bot framework (round CW12, docs/02-integration.md 2.4).
 //!
 //! Dependencies run one way (docs/02-integration.md 2.1): this crate knows both causeway and nemesis; nemesis never
-//! depends on causeway. Until nemesis-nav grows the `NavWorld` trait (a nemesis round approved by the user,
-//! docs/05-plan.md 5.6), the bridge offers the shape of today's `nemesis_nav::NavBackend` (points in, points out)
-//! so battlefield-opfor can switch from its flat grid as soon as the queries exist (CW3). The nemesis crates join
-//! as dependencies in CW12.
+//! depends on causeway. [`CausewayNav`] implements nemesis-nav's `NavWorld` over a causeway [`World`]:
+//!
+//! - **Plans** are CW9 multimodal plans ([`MmPlanner`]) turned into nemesis `NavLeg`s. The bridge keeps each plan
+//!   (its legs refine later with [`LegRefiner`], from the agent's position when it is off the planned start) and
+//!   reserves the seats it boards ([`Reservations`]).
+//! - **Costs**: nemesis's `CostOverlay` (threats, death zones, crowding, lanes, jitter) is CW9's [`Danger`] term,
+//!   per mode and point, per mille of the time spent there; single-domain paths price it per polygon.
+//! - **Vehicles**: the host registers each vehicle entity's causeway description once ([`VehicleTemplate`]:
+//!   class, kind, team, seats). Poses come from nemesis's per-tick `observe`, occupancy and destruction from nav
+//!   events (`SeatOccupancy`, `VehicleGone`), so replays reproduce them.
+//! - **Destruction**: part, collapse, door and blocker events go to [`World::apply`]. With a [`TileBuilder`] the
+//!   queued tiles are rebuilt at once (the whole queue, in the world's order) and the tactical layer refreshed;
+//!   the bridge's version moves so executors replan.
+//! - **Tactics**: CW11's [`Tactical`] answers cover, lines of sight, exposure, perches (roles sniper / MG / AT,
+//!   weighted by the objectives near the front) and lanes.
+//!
+//! The world borrows `'static` bytes (a host loads the `.cwnav` once per level and keeps it; tests leak it):
+//! nemesis's manager holds its navigation world as a `Box<dyn NavWorld>`.
+//!
+//! [`Bridge`] (since CW1) keeps the single-domain `NavBackend` shape for hosts that only need points.
 
-use causeway_runtime::{AgentClassId, Vec3, World};
+use std::collections::BTreeMap;
 
-/// causeway's world seen through nemesis's single-domain navigation interface.
+use causeway_format::nav::LinkKind;
+use causeway_format::tact::{COVER_FULL, COVER_HALF, ROLE_AT, ROLE_MG, ROLE_SNIPER};
+use causeway_runtime::multimodal::refine::actions_of;
+use causeway_runtime::multimodal::{
+    Action, Agent, AirSet, Danger, Geometry, Leg, LegRefiner, MmEnv, MmError, MmOptions, MmPlan, MmPlanner, Mode,
+    PlanRequest, Replan, Reservations, SeatInfo, SeatRole as CwSeatRole, Start, Vehicle, VehicleKind,
+};
+use causeway_runtime::tact::{CROUCH, CoverQuery, Tactical, VantageQuery};
+use causeway_runtime::{
+    AgentClassId, AreaCosts, CostModel, NavEvent as CwEvent, PlanOptions, PolyRef, RebuildBudget, Shape, TileBuilder,
+    WaypointKind, World,
+};
+use nemesis_nav::{
+    CostOverlay, LegMode, LegTransition, LegWaypoint, NavCaps, NavChange, NavCover, NavCoverQuery, NavEvent, NavLane,
+    NavLeg, NavPath, NavPerch, NavPlan, NavPlanRequest, NavStart, NavVehicleState, NavWorld, PerchQuery, PerchRole,
+    PlanError, PlanId, ReplanReason, SeatRole, WaypointAction,
+};
+use nemesis_proto::{EntityId, LocomotionDomain, Tick, Vec3 as NVec3};
+
+pub use causeway_runtime::Vec3;
+
+fn v3(p: NVec3) -> [f32; 3] {
+    [p.x, p.y, p.z]
+}
+
+fn v64(p: NVec3) -> [f64; 3] {
+    [p.x as f64, p.y as f64, p.z as f64]
+}
+
+fn n3(p: [f32; 3]) -> NVec3 {
+    NVec3::new(p[0], p[1], p[2])
+}
+
+fn n64(p: [f64; 3]) -> NVec3 {
+    NVec3::new(p[0] as f32, p[1] as f32, p[2] as f32)
+}
+
+/// A nemesis leg mode as causeway's [`Mode`] (the same order and bits).
+pub fn mode_of(m: LegMode) -> Mode {
+    Mode::ALL[m as usize]
+}
+
+/// A causeway [`Mode`] as a nemesis leg mode.
+pub fn leg_mode(m: Mode) -> LegMode {
+    LegMode::ALL[m.index()]
+}
+
+fn seat_role(r: CwSeatRole) -> SeatRole {
+    match r {
+        CwSeatRole::Driver => SeatRole::Driver,
+        CwSeatRole::Gunner => SeatRole::Gunner,
+        CwSeatRole::Passenger => SeatRole::Passenger,
+    }
+}
+
+/// nemesis's cost overlay as CW9's danger term.
+struct OverlayDanger<'o>(&'o dyn CostOverlay);
+
+impl Danger for OverlayDanger<'_> {
+    fn cost_per_mille(&self, mode: Mode, p: [f64; 3]) -> u32 {
+        self.0.cost_per_mille(leg_mode(mode), n64(p))
+    }
+}
+
+/// A vehicle's causeway description, registered once per vehicle entity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VehicleTemplate {
+    /// The navmesh / water / air class it moves on.
+    pub class: AgentClassId,
+    /// Kind and dynamics.
+    pub kind: VehicleKind,
+    /// Team allowed to use it (0: anyone; compared with the requesting faction's id).
+    pub team: u8,
+    /// Seats (entry and exit points in the vehicle's frame; occupants are tracked from `SeatOccupancy` events).
+    pub seats: Vec<SeatInfo>,
+}
+
+#[derive(Clone, Debug)]
+struct VehicleEntry {
+    entity: EntityId,
+    template: VehicleTemplate,
+    state: Option<NavVehicleState>,
+    gone: bool,
+}
+
+#[derive(Clone, Debug)]
+struct HeldPlan {
+    plan: MmPlan,
+    agent: u32,
+}
+
+/// Bridge settings.
+#[derive(Clone, Debug)]
+pub struct BridgeOptions {
+    /// The foot class agents walk on.
+    pub foot: AgentClassId,
+    /// The class answering single-domain queries for wheeled, tracked and amphibious domains (none: the foot class).
+    pub ground: Option<AgentClassId>,
+    /// The class for the naval domain (none: the foot class).
+    pub boat: Option<AgentClassId>,
+    /// Host ticks per second (reservations and ETAs run in milliseconds).
+    pub tick_hz: u32,
+    /// Multimodal planner options (CW9).
+    pub mm: MmOptions,
+    /// A vehicle to board may drift this far from where the plan expects it before a replan, metres.
+    pub moved_m: f64,
+    /// Answer lane queries (off: nemesis spreads squads by crowding and jitter alone; for comparisons).
+    pub lanes: bool,
+}
+
+impl Default for BridgeOptions {
+    fn default() -> Self {
+        Self {
+            foot: AgentClassId(0),
+            ground: None,
+            boat: None,
+            tick_hz: 30,
+            mm: MmOptions::default(),
+            moved_m: 12.0,
+            lanes: true,
+        }
+    }
+}
+
+/// causeway as a nemesis `NavWorld` (see the crate documentation).
+pub struct CausewayNav {
+    world: World<'static>,
+    air: AirSet<'static>,
+    tact: Option<Tactical<'static>>,
+    opts: BridgeOptions,
+    vehicles: BTreeMap<u32, VehicleEntry>,
+    reservations: Reservations,
+    plans: BTreeMap<u32, HeldPlan>,
+    next_plan: u32,
+    now_ms: u64,
+    version: u64,
+    builder: Option<Box<dyn TileBuilder>>,
+    /// (objective seed, lane end) and (spawn seed, lane start) of the tactical layer's lanes.
+    objectives: Vec<(u32, [f32; 3])>,
+    spawns: Vec<(u32, [f32; 3])>,
+    events_applied: u64,
+    tiles_rebuilt: u64,
+    plans_made: u64,
+}
+
+impl std::fmt::Debug for CausewayNav {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CausewayNav")
+            .field("vehicles", &self.vehicles.len())
+            .field("plans", &self.plans.len())
+            .field("version", &self.version)
+            .field("tactical", &self.tact.is_some())
+            .field("rebuilds", &self.builder.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Counters of a bridge's work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BridgeCounters {
+    /// Multimodal plans made.
+    pub plans: u64,
+    /// Navigation events applied.
+    pub events: u64,
+    /// Tiles rebuilt after events.
+    pub tiles_rebuilt: u64,
+    /// The bridge's version (moves with every world change).
+    pub version: u64,
+}
+
+impl CausewayNav {
+    /// A bridge over a loaded `.cwnav` (the bytes stay borrowed for the bridge's life).
+    pub fn new(bytes: &'static [u8], opts: BridgeOptions) -> Result<Self, causeway_format::FormatError> {
+        let world = World::load(bytes)?;
+        let air = AirSet::load(&world);
+        let tact = Tactical::load(&world);
+        let mut objectives: Vec<(u32, [f32; 3])> = Vec::new();
+        let mut spawns: Vec<(u32, [f32; 3])> = Vec::new();
+        if let Some(t) = tact.as_ref() {
+            for i in 0..t.lane_count() as u32 {
+                if let Some(l) = t.lane(i)
+                    && let (Some(first), Some(last)) = (l.points.first(), l.points.last())
+                {
+                    if !objectives.iter().any(|(o, _)| *o == l.lane.objective) {
+                        objectives.push((l.lane.objective, last.0));
+                    }
+                    if !spawns.iter().any(|(s, _)| *s == l.lane.spawn) {
+                        spawns.push((l.lane.spawn, first.0));
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            world,
+            air,
+            tact,
+            opts,
+            vehicles: BTreeMap::new(),
+            reservations: Reservations::new(),
+            plans: BTreeMap::new(),
+            next_plan: 1,
+            now_ms: 0,
+            version: 0,
+            builder: None,
+            objectives,
+            spawns,
+            events_applied: 0,
+            tiles_rebuilt: 0,
+            plans_made: 0,
+        })
+    }
+
+    /// Rebuilds destroyed tiles at once with this builder (the baker's `Rebuilder`, or a host worker's).
+    pub fn with_rebuilder(mut self, builder: Box<dyn TileBuilder>) -> Self {
+        self.builder = Some(builder);
+        self
+    }
+
+    /// Registers (or replaces) a vehicle entity's causeway description.
+    pub fn register_vehicle(&mut self, entity: EntityId, template: VehicleTemplate) {
+        self.vehicles.insert(entity.index(), VehicleEntry { entity, template, state: None, gone: false });
+    }
+
+    /// The causeway world.
+    pub fn world(&self) -> &World<'static> {
+        &self.world
+    }
+
+    /// The tactical layer, if the file has one.
+    pub fn tactical(&self) -> Option<&Tactical<'static>> {
+        self.tact.as_ref()
+    }
+
+    /// The seat reservations.
+    pub fn reservations(&self) -> &Reservations {
+        &self.reservations
+    }
+
+    /// Work counters.
+    pub fn counters(&self) -> BridgeCounters {
+        BridgeCounters {
+            plans: self.plans_made,
+            events: self.events_applied,
+            tiles_rebuilt: self.tiles_rebuilt,
+            version: self.version,
+        }
+    }
+
+    fn ms(&self, t: Tick) -> u64 {
+        t.0.saturating_mul(1000) / u64::from(self.opts.tick_hz.max(1))
+    }
+
+    fn entity_of(&self, id: u32) -> EntityId {
+        self.vehicles.get(&id).map_or(EntityId::new(id, 0), |v| v.entity)
+    }
+
+    fn class_for(&self, domain: LocomotionDomain) -> AgentClassId {
+        match domain {
+            LocomotionDomain::Wheeled | LocomotionDomain::Tracked | LocomotionDomain::Amphibious => {
+                self.opts.ground.unwrap_or(self.opts.foot)
+            }
+            LocomotionDomain::Naval => self.opts.boat.unwrap_or(self.opts.foot),
+            _ => self.opts.foot,
+        }
+    }
+
+    /// The vehicles as causeway sees them now (registered and observed at least once).
+    fn live_vehicles(&self) -> Vec<Vehicle> {
+        let mut out = Vec::new();
+        for (&id, e) in &self.vehicles {
+            let Some(s) = e.state else { continue };
+            let t = &e.template;
+            out.push(Vehicle {
+                id,
+                class: t.class,
+                kind: t.kind,
+                team: t.team,
+                pos: v64(s.position),
+                yaw: s.yaw_rad as f64,
+                vel: v64(s.velocity),
+                alive: s.alive && !e.gone,
+                seats: t.seats.clone(),
+            });
+        }
+        out
+    }
+
+    fn leg_to_nav(&self, l: &Leg) -> NavLeg {
+        let mut points: Vec<LegWaypoint> = Vec::new();
+        let refined = !matches!(l.geometry, Geometry::Lazy);
+        match &l.geometry {
+            Geometry::Foot(path) => {
+                for w in &path.points {
+                    let action = match w.kind {
+                        WaypointKind::LinkStart { kind, reference } => match kind {
+                            LinkKind::Ladder => WaypointAction::Ladder,
+                            LinkKind::JumpUp => WaypointAction::JumpUp,
+                            LinkKind::Drop | LinkKind::Parachute => WaypointAction::Drop,
+                            LinkKind::Breach => WaypointAction::Breach { part: reference },
+                            LinkKind::Door => WaypointAction::Door { id: reference },
+                        },
+                        _ => WaypointAction::None,
+                    };
+                    points.push(LegWaypoint { pos: n3(w.pos), action });
+                }
+            }
+            Geometry::Vehicle(v) => points.extend(v.points.iter().map(|p| LegWaypoint::at(n64(p.pos)))),
+            Geometry::Heli(h) => {
+                if h.waypoints.is_empty() {
+                    points.extend(h.points.iter().map(|p| LegWaypoint::at(n64(p.pos))));
+                } else {
+                    points.extend(h.waypoints.iter().map(|&p| LegWaypoint::at(n64(p))));
+                }
+            }
+            Geometry::Plane(p) => points.extend(p.points.iter().map(|q| LegWaypoint::at(n64(q.pos)))),
+            Geometry::Points(v) => points.extend(v.iter().map(|&p| LegWaypoint::at(n64(p)))),
+            Geometry::Lazy => points.extend(l.route.iter().map(|&p| LegWaypoint::at(n64(p)))),
+        }
+        if points.is_empty() {
+            points.push(LegWaypoint::at(n64(l.start)));
+        }
+        if points.len() == 1 {
+            points.push(LegWaypoint::at(n64(l.end)));
+        }
+        NavLeg {
+            mode: leg_mode(l.mode),
+            vehicle: l.vehicle.map(|v| self.entity_of(v)),
+            seat: l.seat,
+            role: l.role.map(seat_role),
+            start: n64(l.start),
+            end: n64(l.end),
+            points,
+            refined,
+            enter: self.transition(l.enter),
+            exit: self.transition(l.exit),
+            t_start_s: l.t_start as f32,
+            eta_s: l.eta as f32,
+            danger: l.danger as f32,
+            end_yaw: l.end_yaw.map(|y| y as f32),
+        }
+    }
+
+    fn transition(&self, a: Action) -> LegTransition {
+        match a {
+            Action::Board { vehicle, seat, role, wait_s } => LegTransition::Board {
+                vehicle: self.entity_of(vehicle),
+                seat,
+                role: seat_role(role),
+                wait_s: wait_s as f32,
+            },
+            Action::Dismount { vehicle, seat } => LegTransition::Dismount { vehicle: self.entity_of(vehicle), seat },
+            Action::Beach { vehicle, .. } => LegTransition::Beach { vehicle: self.entity_of(vehicle) },
+            Action::Dock { vehicle, .. } => LegTransition::Dock { vehicle: self.entity_of(vehicle) },
+            Action::TakeOff { vehicle, .. } => LegTransition::TakeOff { vehicle: self.entity_of(vehicle) },
+            Action::Land { vehicle, .. } => LegTransition::Land { vehicle: self.entity_of(vehicle) },
+            Action::Parachute { vehicle, .. } => {
+                LegTransition::Parachute { vehicle: vehicle.map(|v| self.entity_of(v)) }
+            }
+            Action::Swim => LegTransition::Swim,
+            Action::None
+            | Action::Ladder(_)
+            | Action::JumpUp(_)
+            | Action::Drop(_)
+            | Action::Breach(_)
+            | Action::Door(_) => LegTransition::None,
+        }
+    }
+
+    fn rebuild_all(&mut self) {
+        let Some(b) = self.builder.as_deref() else { return };
+        let rep = self.world.rebuild(RebuildBudget { tiles: u32::MAX, time: None, compact: false }, b);
+        self.tiles_rebuilt += rep.rebuilt.len() as u64;
+        if let Some(t) = self.tact.as_mut()
+            && !rep.rebuilt.is_empty()
+        {
+            t.refresh(&self.world, &rep.rebuilt);
+        }
+    }
+
+    fn nearest_objective(&self, p: [f32; 3], within: f32) -> Option<u32> {
+        let d2 = |q: [f32; 3]| (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2);
+        self.objectives
+            .iter()
+            .filter(|(_, q)| d2(*q) <= within * within)
+            .min_by(|a, b| d2(a.1).total_cmp(&d2(b.1)).then(a.0.cmp(&b.0)))
+            .map(|o| o.0)
+    }
+
+    fn release_agent_plans(&mut self, agent: u32) {
+        let held: Vec<u32> = self.plans.iter().filter(|(_, h)| h.agent == agent).map(|(&k, _)| k).collect();
+        for k in held {
+            if let Some(h) = self.plans.remove(&k) {
+                for c in &h.plan.claims {
+                    self.reservations.release(c.vehicle, c.seat, agent);
+                }
+            }
+        }
+    }
+}
+
+impl NavWorld for CausewayNav {
+    fn is_traversable(&self, point: NVec3, domain: LocomotionDomain) -> bool {
+        self.world.nearest(self.class_for(domain), v3(point), 1.0).is_ok()
+    }
+
+    fn find_path(
+        &self,
+        start: NVec3,
+        goal: NVec3,
+        domain: LocomotionDomain,
+        cost: &dyn CostOverlay,
+    ) -> Option<NavPath> {
+        let class = self.class_for(domain);
+        let base = AreaCosts::for_class(&self.world.class(class)?);
+        let overlay = PointCost { world: &self.world, base, overlay: cost, mode: leg_mode_of_domain(domain) };
+        let p = self.world.find_path_with(class, v3(start), v3(goal), &PlanOptions::default(), overlay).ok()?;
+        Some(NavPath { waypoints: p.points.iter().map(|w| n3(w.pos)).collect() })
+    }
+
+    fn capabilities(&self) -> NavCaps {
+        let t = self.tact.is_some();
+        NavCaps {
+            multimodal: true,
+            seats: true,
+            cover: t,
+            visibility: t,
+            exposure: t,
+            perches: t,
+            lanes: t && self.opts.lanes,
+            events: true,
+        }
+    }
+
+    fn nearest(&self, point: NVec3, domain: LocomotionDomain, max_dist: f32) -> Option<NVec3> {
+        self.world.nearest(self.class_for(domain), v3(point), max_dist).ok().map(|n| n3(n.pos))
+    }
+
+    fn raycast(&self, from: NVec3, to: NVec3, domain: LocomotionDomain) -> Option<NVec3> {
+        let class = self.class_for(domain);
+        let start = self.world.nearest(class, v3(from), 1.0).ok()?;
+        let cost = AreaCosts::for_class(&self.world.class(class)?);
+        let h = self.world.raycast(start, v3(to), &cost).ok()?;
+        h.hit.then(|| n3(h.pos))
+    }
+
+    fn plan(&mut self, req: &NavPlanRequest, cost: &dyn CostOverlay) -> Result<NavPlan, PlanError> {
+        self.now_ms = self.ms(req.now);
+        let agent_id = req.entity.index();
+        let mut vehicles = self.live_vehicles();
+        if let Some(allowed) = &req.vehicles {
+            vehicles.retain(|v| allowed.iter().any(|e| e.index() == v.id));
+        }
+        let start = match req.start {
+            NavStart::Foot(p) => Start::Foot(v64(p)),
+            NavStart::InVehicle { vehicle, seat, pos } => {
+                Start::InVehicle { vehicle: vehicle.index(), seat, pos: v64(pos) }
+            }
+            NavStart::Swimming(p) => Start::Swimming(v64(p)),
+            NavStart::Falling { pos, parachute } => Start::Falling { pos: v64(pos), parachute },
+        };
+        let agent = Agent {
+            id: agent_id,
+            team: req.faction.0.min(255) as u8,
+            foot: self.opts.foot,
+            may_drive: req.profile.may_drive,
+            may_pilot: req.profile.may_pilot,
+            modes: req.profile.modes.0 & 0x7F,
+        };
+        let creq = PlanRequest {
+            agent,
+            start,
+            goal: v64(req.goal),
+            now_ms: self.now_ms,
+            vehicles,
+            options: self.opts.mm.clone(),
+        };
+        // A new plan replaces the agent's earlier ones (and their seat claims).
+        self.release_agent_plans(agent_id);
+        let danger = OverlayDanger(cost);
+        let env = MmEnv::new(&self.air, &danger);
+        let plan = MmPlanner::new(&self.world, &env, &self.reservations, creq)
+            .and_then(|mut p| p.run(&self.world))
+            .map_err(|e| match e {
+                MmError::UnknownClass | MmError::OffMesh => PlanError::OffMesh,
+                MmError::NoPath => PlanError::NoPath,
+                MmError::WorkLimit => PlanError::WorkLimit,
+            })?;
+        // A refused claim leaves the plan usable: `check_plan` reports the lost seat and the executor replans.
+        let _ = plan.reserve(&mut self.reservations, agent_id, self.now_ms);
+        let id = self.next_plan;
+        self.next_plan = self.next_plan.wrapping_add(1).max(1);
+        self.plans_made += 1;
+        let legs = plan.legs.iter().map(|l| self.leg_to_nav(l)).collect();
+        let out = NavPlan {
+            id: PlanId(id),
+            legs,
+            eta_s: plan.eta as f32,
+            cost: plan.cost as f32 / 1000.0,
+            danger: plan.danger as f32,
+            made_at: req.now,
+        };
+        self.plans.insert(id, HeldPlan { plan, agent: agent_id });
+        Ok(out)
+    }
+
+    fn refine_leg(&mut self, plan: PlanId, leg: usize, from: Option<NVec3>) -> Option<NavLeg> {
+        let held = self.plans.get(&plan.0)?;
+        let mut l = held.plan.legs.get(leg)?.clone();
+        if let Some(f) = from {
+            let f = v64(f);
+            let d = ((f[0] - l.start[0]).powi(2) + (f[1] - l.start[1]).powi(2)).sqrt();
+            // Vehicle and foot legs refine from where the agent is now; falls and swims keep their planned line.
+            if d > 3.0 && !matches!(l.mode, Mode::Parachute | Mode::Swim) {
+                l.start = f;
+                if let Some(r) = l.route.first_mut() {
+                    *r = f;
+                }
+            }
+        }
+        let vehicles = self.live_vehicles();
+        let danger = NoDangerHere;
+        let env = MmEnv::new(&self.air, &danger);
+        let g = LegRefiner::new(&self.world, &env, &l, &self.opts.mm, &vehicles).run(&self.world);
+        if let Geometry::Foot(p) = &g {
+            l.actions = actions_of(p);
+        }
+        l.geometry = g;
+        let out = self.leg_to_nav(&l);
+        if let Some(h) = self.plans.get_mut(&plan.0)
+            && let Some(slot) = h.plan.legs.get_mut(leg)
+        {
+            *slot = l;
+        }
+        Some(out)
+    }
+
+    fn check_plan(&self, plan: PlanId, entity: EntityId, now: Tick) -> Result<(), ReplanReason> {
+        let Some(h) = self.plans.get(&plan.0) else { return Err(ReplanReason::UnknownPlan) };
+        let vehicles = self.live_vehicles();
+        h.plan
+            .check(&self.world, &vehicles, &self.reservations, entity.index(), self.ms(now), self.opts.moved_m)
+            .map_err(|r| match r {
+                Replan::TilesChanged => ReplanReason::WorldChanged,
+                Replan::VehicleGone(v) => ReplanReason::VehicleGone(self.entity_of(v)),
+                Replan::SeatTaken { vehicle, seat } => {
+                    ReplanReason::SeatTaken { vehicle: self.entity_of(vehicle), seat }
+                }
+                Replan::ReservationLost { vehicle, seat } => {
+                    ReplanReason::ReservationLost { vehicle: self.entity_of(vehicle), seat }
+                }
+                Replan::VehicleMoved(v, m) => {
+                    ReplanReason::VehicleMoved { vehicle: self.entity_of(v), metres: m as f32 }
+                }
+            })
+    }
+
+    fn release_plan(&mut self, plan: PlanId, entity: EntityId) {
+        if let Some(h) = self.plans.remove(&plan.0) {
+            for c in &h.plan.claims {
+                self.reservations.release(c.vehicle, c.seat, entity.index());
+            }
+        }
+    }
+
+    fn reserve_seat(&mut self, vehicle: EntityId, seat: u8, entity: EntityId, now: Tick, until: Tick) -> bool {
+        let (now_ms, until_ms) = (self.ms(now), self.ms(until));
+        self.reservations.reserve(vehicle.index(), seat, entity.index(), now_ms, until_ms, now_ms).is_ok()
+    }
+
+    fn release_seat(&mut self, vehicle: EntityId, seat: u8, entity: EntityId) {
+        self.reservations.release(vehicle.index(), seat, entity.index());
+    }
+
+    fn observe(&mut self, now: Tick, vehicles: &[NavVehicleState]) {
+        self.now_ms = self.ms(now);
+        for s in vehicles {
+            if let Some(e) = self.vehicles.get_mut(&s.entity.index()) {
+                e.state = Some(*s);
+            }
+        }
+        let _ = self.reservations.expire(self.now_ms);
+    }
+
+    fn apply_event(&mut self, event: &NavEvent) -> NavChange {
+        self.events_applied += 1;
+        let cw = match *event {
+            NavEvent::PartState { object, part, state } => CwEvent::PartState { object, part, state },
+            NavEvent::ObjectCollapsed { object } => CwEvent::ObjectCollapsed { object },
+            NavEvent::LinkState { link, open } => CwEvent::LinkState { link, open },
+            NavEvent::BlockerCylinder { id, center, radius, height } => {
+                CwEvent::BlockerAdd { id, shape: Shape::Cylinder { base: v3(center), radius, height } }
+            }
+            NavEvent::BlockerRemove { id } => CwEvent::BlockerRemove { id },
+            NavEvent::SeatOccupancy { vehicle, seat, occupant } => {
+                let occ = occupant.map(|o| o.index());
+                if let Some(e) = self.vehicles.get_mut(&vehicle.index())
+                    && let Some(s) = e.template.seats.iter_mut().find(|s| s.index == seat)
+                {
+                    s.occupant = occ;
+                }
+                let _ = self.reservations.occupied(vehicle.index(), seat, occ);
+                // A seat the agent got into is no longer a claim of its plan (nor the vehicle a meeting to check):
+                // the plan holds after the agent leaves it again and the vehicle drives off.
+                if let Some(o) = occ {
+                    for h in self.plans.values_mut().filter(|h| h.agent == o) {
+                        h.plan.claims.retain(|c| !(c.vehicle == vehicle.index() && c.seat == seat));
+                        h.plan.meets.retain(|m| m.vehicle != vehicle.index());
+                    }
+                }
+                return NavChange { world_changed: false, vehicles_changed: true };
+            }
+            NavEvent::VehicleGone { vehicle } => {
+                if let Some(e) = self.vehicles.get_mut(&vehicle.index()) {
+                    e.gone = true;
+                }
+                let _ = self.reservations.vehicle_gone(vehicle.index());
+                return NavChange { world_changed: false, vehicles_changed: true };
+            }
+            NavEvent::Custom(_) => return NavChange::default(),
+        };
+        let inv = self.world.apply(&cw);
+        let changed = !inv.tiles.is_empty() || !inv.links.is_empty() || !inv.uncached.is_empty();
+        if changed {
+            self.rebuild_all();
+            self.version += 1;
+        }
+        NavChange { world_changed: changed, vehicles_changed: false }
+    }
+
+    fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn cover(&self, q: &NavCoverQuery, out: &mut Vec<NavCover>) {
+        let Some(t) = self.tact.as_ref() else { return };
+        let cq = CoverQuery {
+            center: v3(q.center),
+            radius: q.radius,
+            dz: 2.0,
+            threat: q.threat.map(v3),
+            min_kind: if q.full_only { COVER_FULL } else { COVER_HALF },
+            verify: q.threat.is_some(),
+        };
+        let mut v = Vec::new();
+        t.cover(&self.world, &cq, &mut v);
+        out.extend(v.into_iter().map(|c| NavCover {
+            pos: n3(c.pos),
+            dir: NVec3::new(c.dir[0], c.dir[1], 0.0),
+            height: c.height,
+            full: c.kind == COVER_FULL,
+            destructible: c.part != u16::MAX,
+            exposure: c.exposure,
+        }));
+    }
+
+    fn visible(&self, from: NVec3, to: NVec3) -> Option<bool> {
+        self.tact.as_ref().map(|t| t.visible(&self.world, v3(from), v3(to)))
+    }
+
+    fn exposure(&self, p: NVec3) -> Option<f32> {
+        let t = self.tact.as_ref()?;
+        let e = t.exposure_at(v3(p), CROUCH)?;
+        let max = t.exposure_max()[CROUCH].max(1);
+        Some(e as f32 / max as f32)
+    }
+
+    fn perches(&self, q: &PerchQuery, out: &mut Vec<NavPerch>) {
+        let Some(t) = self.tact.as_ref() else { return };
+        let mut objectives: Vec<(u32, u32)> = Vec::new();
+        for &(p, w) in &q.front {
+            if let Some(o) = self.nearest_objective(v3(p), 40.0)
+                && !objectives.iter().any(|x| x.0 == o)
+            {
+                objectives.push((o, w));
+            }
+        }
+        let vq = VantageQuery {
+            center: q.center.map(v3),
+            radius: q.radius,
+            role: match q.role {
+                PerchRole::Sniper => ROLE_SNIPER,
+                PerchRole::MachineGun => ROLE_MG,
+                PerchRole::AntiTank => ROLE_AT,
+            },
+            team: q.faction.0.min(255) as u8,
+            objectives,
+        };
+        let mut v = Vec::new();
+        t.vantage_points(&self.world, &vq, &mut v);
+        out.extend(v.into_iter().map(|p| NavPerch {
+            id: p.index,
+            pos: n3(p.pos),
+            score: p.score,
+            height: p.height,
+            exposure: p.exposure,
+        }));
+    }
+
+    fn perch_valid(&self, id: u32) -> bool {
+        self.tact.as_ref().is_none_or(|t| t.perch_valid(&self.world, id))
+    }
+
+    fn lanes(&self, from: NVec3, to: NVec3, mode: LegMode, out: &mut Vec<NavLane>) {
+        let Some(t) = self.tact.as_ref().filter(|_| self.opts.lanes) else { return };
+        let class = match mode {
+            LegMode::Ground => self.opts.ground.unwrap_or(self.opts.foot),
+            LegMode::Boat => self.opts.boat.unwrap_or(self.opts.foot),
+            _ => self.opts.foot,
+        };
+        let Some(objective) = self.nearest_objective(v3(to), 60.0) else { return };
+        let f = v3(from);
+        let d2 = |q: [f32; 3]| (q[0] - f[0]).powi(2) + (q[1] - f[1]).powi(2);
+        let Some(spawn) = self.spawns.iter().min_by(|a, b| d2(a.1).total_cmp(&d2(b.1)).then(a.0.cmp(&b.0))) else {
+            return;
+        };
+        for i in t.lanes_for(class, spawn.0, objective) {
+            let Some(l) = t.lane(i) else { continue };
+            out.push(NavLane {
+                id: i,
+                rank: l.lane.rank,
+                points: l.points.iter().map(|p| n3(p.0)).collect(),
+                length: l.lane.length_dm as f32 / 10.0,
+                overlap_pm: l.lane.overlap_pm,
+                open: t.lane_open(&self.world, i),
+            });
+        }
+    }
+
+    fn avoid(
+        &self,
+        me: (NVec3, NVec3, f32),
+        neighbours: &[(NVec3, NVec3, f32)],
+        pref_vel: NVec3,
+        max_speed: f32,
+    ) -> Option<NVec3> {
+        let k = |p: &(NVec3, NVec3, f32)| causeway_steer::AgentKinematics {
+            pos: v3(p.0),
+            vel: v3(p.1),
+            radius: p.2,
+            max_speed,
+        };
+        let nb: Vec<_> = neighbours.iter().map(k).collect();
+        Some(n3(causeway_steer::avoid(&k(&me), &nb, v3(pref_vel))))
+    }
+}
+
+fn leg_mode_of_domain(d: LocomotionDomain) -> LegMode {
+    match d {
+        LocomotionDomain::Wheeled | LocomotionDomain::Tracked | LocomotionDomain::Amphibious => LegMode::Ground,
+        LocomotionDomain::Naval => LegMode::Boat,
+        LocomotionDomain::RotaryAir => LegMode::Heli,
+        LocomotionDomain::FixedWingAir => LegMode::Plane,
+        LocomotionDomain::Foot | LocomotionDomain::Stationary => LegMode::Foot,
+    }
+}
+
+/// Refinement keeps the route the planner chose under the agent's overlay; no extra danger there.
+struct NoDangerHere;
+
+impl Danger for NoDangerHere {
+    fn cost_per_mille(&self, _mode: Mode, _p: [f64; 3]) -> u32 {
+        0
+    }
+}
+
+/// A single-domain search priced with nemesis's overlay at polygon centres (factor raised by the overlay's per
+/// mille, never lowered, so the A* heuristic stays admissible).
+struct PointCost<'a, 'w> {
+    world: &'a World<'w>,
+    base: AreaCosts,
+    overlay: &'a dyn CostOverlay,
+    mode: LegMode,
+}
+
+impl CostModel for PointCost<'_, '_> {
+    fn poly(&self, area: u8, flags: u16, part: u16) -> Option<u32> {
+        self.base.poly(area, flags, part)
+    }
+
+    fn link(&self, kind: LinkKind, reference: u32, len_mm: u64) -> Option<u64> {
+        self.base.link(kind, reference, len_mm)
+    }
+
+    fn min_factor(&self) -> u32 {
+        self.base.min_factor()
+    }
+
+    fn poly_at(&self, poly: PolyRef, area: u8, flags: u16, part: u16) -> Option<u32> {
+        let f = self.base.poly(area, flags, part)?;
+        let extra = self.world.poly_center(poly).map_or(0, |c| self.overlay.cost_per_mille(self.mode, n3(c)));
+        let add = (u64::from(f) * u64::from(extra) / 1000).min(u64::from(u32::MAX / 2)) as u32;
+        Some(f.saturating_add(add))
+    }
+}
+
+/// causeway's world seen through nemesis's single-domain `NavBackend` (one agent class).
 pub struct Bridge<'w, 'a> {
     world: &'w World<'a>,
     class: AgentClassId,
+}
+
+impl std::fmt::Debug for Bridge<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bridge").field("class", &self.class).finish_non_exhaustive()
+    }
 }
 
 impl<'w, 'a> Bridge<'w, 'a> {
@@ -39,5 +856,15 @@ impl<'w, 'a> Bridge<'w, 'a> {
         pref_vel: Vec3,
     ) -> Vec3 {
         causeway_steer::avoid(me, neighbours, pref_vel)
+    }
+}
+
+impl nemesis_nav::NavBackend for Bridge<'_, '_> {
+    fn is_traversable(&self, point: NVec3, _domain: LocomotionDomain) -> bool {
+        Bridge::is_traversable(self, v3(point))
+    }
+
+    fn find_path(&self, start: NVec3, goal: NVec3, _domain: LocomotionDomain) -> Option<NavPath> {
+        Bridge::find_path(self, v3(start), v3(goal)).map(|w| NavPath { waypoints: w.into_iter().map(n3).collect() })
     }
 }

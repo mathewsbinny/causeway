@@ -95,6 +95,38 @@ the rebuilt tiles to `Tactical::refresh` so cover follows destruction (doc 03, 3
 The trait is nemesis's to design and own; causeway's bridge follows it. Until it exists, the bridge implements the
 old `NavBackend` (single-domain, points only) so battlefield-opfor can switch from the flat grid to causeway at once.
 
+**As built (CW12).** nemesis owns the trait (`nemesis_nav::NavWorld`, nemesis's INTEGRATION.md 2.4); the sketch above
+became, in nemesis's words:
+
+| Proposal | As built in nemesis |
+|---|---|
+| `plan(&self, ..) -> PlanResult` | `plan(&mut self, &NavPlanRequest, &dyn CostOverlay) -> Result<NavPlan, PlanError>` (mutable: the world keeps the plan and reserves its seats); `refine_leg(plan, leg, from)` fills lazy legs; `check_plan(plan, entity, now) -> Result<(), ReplanReason>` replaces `still_valid` |
+| `Leg { domain, class, vehicle, points, end_link }` | `NavLeg { mode: LegMode, vehicle, seat, role, start, end, points: Vec<LegWaypoint>, refined, enter, exit: LegTransition, t_start_s, eta_s, danger, end_yaw }`; link kinds split into waypoint actions (ladder, jump up, drop, breach, door) and leg transitions (board, dismount, beach, dock, take off, land, parachute, swim) |
+| `nearest`, `raycast`, `avoid`, `cover`, `visible`, `reserve` | the same, by nemesis domain instead of class, plus `release_seat`, `exposure`, `perches`, `perch_valid`, `lanes`, `observe` (vehicle poses per tick), `apply_event` (`NavEvent`, recorded in replays as `WorldEvent::Nav`, nemesis protocol 0.2), `version`, `capabilities` |
+
+Only `is_traversable` and `find_path` are required; the rest default to "unsupported", and nemesis wraps any old
+`NavBackend` as a single-leg world. `TacticalAgentManager::set_nav_world` takes a `Box<dyn NavWorld>`; without one
+the manager behaves exactly as before. causeway-nemesis's `CausewayNav` answers all of it:
+
+- **Plans**: CW9's `MmPlanner` with nemesis's `CostOverlay` as the `Danger` term (per mode and point, per mille of the
+  time spent there; nemesis prices threats from each bot's beliefs, a helicopter 1000 per threat by default, set by
+  the caller's `NavTuning`). Legs keep CW9's refinement: the first one refined, the rest by `refine_leg` from the
+  agent's position (vehicle windows again near their end). Seat claims are reserved on planning; a seat the agent
+  got into stops being a claim (the vehicle drives off without the plan failing).
+- **Vehicles**: the host registers each vehicle entity's causeway description once (`VehicleTemplate`: class, kind,
+  team, seats); poses come from nemesis's `observe`, occupancy and destruction from `SeatOccupancy` / `VehicleGone`
+  events (so a replay rebuilds them).
+- **Destruction**: part, collapse, door and blocker events go to `World::apply`; with a `TileBuilder` the whole
+  queue is rebuilt at once and `Tactical::refresh` follows; the version moves and executors replan.
+- **Tactics**: `Tactical` behind `cover`, `visible`, `exposure` (crouch exposure over the level's maximum),
+  `perches` (`vantage_points`; the front's points name the objectives near them), `perch_valid` and `lanes`
+  (`lanes_for` the spawn nearest the agent and the objective nearest the goal; `BridgeOptions::lanes` turns them off).
+- **Lifetimes**: the world borrows `'static` bytes (the manager holds its world as `'static`): a host loads the
+  `.cwnav` once per level and keeps it. An owned `World` would remove that (open for the user, docs/05 5.7).
+
+The nemesis side (executor, anti-mobbing, perch use) is described in nemesis's own docs; doc 03 3.8 and 3.10.1 note
+what it means for causeway.
+
 ## 2.5 What causeway emits: data formats
 
 Two files, both versioned, little-endian, engine-agnostic, **Z-up metres** (the nemesis frame, so the run-time

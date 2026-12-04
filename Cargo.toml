@@ -18,6 +18,14 @@ publish = false
 causeway-format = { path = "crates/causeway-format" }
 causeway-runtime = { path = "crates/causeway-runtime" }
 causeway-steer = { path = "crates/causeway-steer" }
+causeway-build = { path = "crates/causeway-build" }
+# The nemesis bot framework (round CW12): a sibling checkout, by relative path. Dependencies run one way: causeway-nemesis
+# uses nemesis, nemesis never uses causeway (docs/02-integration.md 2.1). nemesis has no external dependencies.
+nemesis-proto = { path = "../nemesis/crates/nemesis-proto" }
+nemesis-core = { path = "../nemesis/crates/nemesis-core" }
+nemesis-nav = { path = "../nemesis/crates/nemesis-nav" }
+nemesis-ai = { path = "../nemesis/crates/nemesis-ai" }
+nemesis-sim = { path = "../nemesis/crates/nemesis-sim" }
 # The only external dependency allowed in the workspace (docs/05-plan.md 5.6, decision 6): causeway-build only,
 # behind its `parallel` feature, producing the same bytes as the single-threaded path.
 rayon = "=1.12.0"

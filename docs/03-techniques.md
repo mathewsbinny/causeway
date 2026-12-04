@@ -830,6 +830,7 @@ routes there, holds, and relocates after a few kills or when spotted. The baked 
 learning, which then adjusts each map's scores from results.
 
 **Gates (CW14).** Squads sent to one objective use at least 2 distinct lanes; a sniper bot reaches and holds a perch.
+Both run headless since CW12 (3.10.3).
 
 ### 3.10.2 As built (round CW11): the tactical layer
 
@@ -891,6 +892,53 @@ Repeated bakes are byte-identical, threaded equals single-threaded, and the i686
 tactical time; the visibility field is half (MP_005) to three quarters (MP_002) of `TACT`. Development steps that bought the budget (MP_005 tactical layer): sub-cell shared rays 200 s ->
 0.6 m column rays 55 s -> ground horizon, early ray stop, 256 rays, 1.5 m exact stretch for points 28 s -> 150 m
 exposure range 15 s.
+
+### 3.10.3 As built (round CW12): nemesis bots on causeway
+
+Code: `causeway_nemesis::CausewayNav` (nemesis's `NavWorld` over a `World`, CW9's planner, CW11's `Tactical`, CW10's
+`avoid`; doc 02, 2.4 as built) and, in nemesis, `nemesis_ai::legs` (the leg executor), `spread` (anti-mobbing) and
+`perch` (perch use), wired into `TacticalAgentManager`. Headless scenarios: `crates/causeway-nemesis/tests/
+scenarios.rs` over a kinematic host (`tests/arena`: seats, vehicles, falls, scheduled events), goldens in
+`goldens/nemesis.txt`; bridge answers in `tests/bridge.rs`.
+
+- **Leg executor (3.8's contract, executed).** Walks `NavLeg`s: waypoint actions (ladder: hold forward with the
+  vertical part; jump up: `JUMP`; door: `INTERACT`), board (`SeatCommand::Mount` until the host reports
+  `IN_VEHICLE`; a passenger waits up to the plan's `wait_s` for a driver), drive (the leg's planned average speed over
+  the leg, vehicle windows refined again near their end), ride (dismount when the vehicle stops near the leg's end, or
+  jump over it for a parachute exit), dismount / beach / dock / land (brake, then `Dismount`), parachute (glide to the
+  leg's end with `DEPLOY_CHUTE`). Replans when the goal moves, the world's version moves (a rebuild), `check_plan`
+  fails (every 15 ticks), a seat action times out, or progress stops; a new plan starts in whatever mode the bot is
+  in (on foot, seated, falling).
+- **Anti-mobbing.** Objective approach slots dealt per squad and objective (direct, flank left, flank right,
+  overwatch, in deal order); each slot takes a lane by its side of the spawn -> objective axis (overwatch stops at 70 %
+  of it); `TacticalOverlay` prices distance from the lane (beyond 6 m), a decaying crowding map stamped with every new
+  foot route (half-life 900 ticks), threats from beliefs, learned death zones and a seeded per-bot jitter (up to
+  120 per mille on 8 m cells). With a NavWorld, local separation only gives way to allies of lower index (two allies
+  pushing each other off a door for ever was the first failure).
+- **Perch use.** A bot with a perch role (`set_perch_role`) asks for perches near the objective, takes the best by
+  score + 40 per learned point - 1 per metre, reserves it (one bot per perch), routes there, holds it (crouched,
+  facing the objective) and relocates when hit while holding (compromised; the perch is avoided 1,800 ticks),
+  occupied, destroyed (`perch_valid`), after 3 hits dealt from it, or after an optional time. The world's perches
+  seed the faction's learned perches once (score / 200).
+- **Danger.** CW9's `Danger` is nemesis's overlay: threats cost 600 (foot, swim), 800 (parachute), 400 (ground, boat),
+  1000 (helicopter), 500 (aeroplane) per mille at the threat, falling off linearly over 40 / 40 / 80 / 60 / 60 / 150 /
+  200 m, per threat, scaled by the belief's confidence and threat score; every value is the caller's (`NavTuning`).
+
+Measurements (x86_64 and i686 give the same hashes; each run's replay, sent through the binary format, reproduces
+every tick's state hash against a fresh manager and bridge):
+
+| Scenario | Scene | Result |
+|---|---|---|
+| walk to a jeep, drive, dismount | `mm_coast` | foot + ground + foot, seated at tick 62, arrived at 976 (32.5 s; walking the 200 m at 4.5 m/s: 44 s), one plan, no replans |
+| boat beach landing | `mm_coast` | foot + boat + foot, ashore at (224.5, 36.8) at tick 777, arrived at 926 |
+| helicopter pickup (a scripted pilot flies the passenger's leg) | `air_valley` | foot + heli + parachute + foot, boarded at 159, jumped at 596 over (379.6, 305.8, 22.0), arrived at 882 |
+| breach a wall | `destructible_wall` | the wall's segment 1 falls at tick 10: one world replan, through the rubble at x 13.07, arrived at 89; intact: round the end at x 8.61, 111 |
+| parachute onto an objective (the bot flies the plane) | `air_valley` | foot + plane + parachute + foot, jumped at (442.9, 335.0, 88.9), landed 0.7 m from the objective |
+| squads spread over lanes | `t_tactics` | 3 squads of 2 through 3 doors on 3 lanes, route overlap between squads 0.034 / 0.241 / 0.207 (mean 0.161); without lane answers 2 doors, mean overlap 0.550 |
+| a sniper reaches, reserves and holds a perch | `t_tactics` | sniper A holds the tower (perch 0, z 10.3, up the ladder) from tick 254, sniper B the mound (perch 5) from 717; A hit at 1500: relocated (compromised) to perch 4 at 2148 |
+
+The host in the tests is kinematic on purpose (vehicles translate without turning, soldiers snap to the foot mesh);
+CW13 replaces it with the game. The helicopter pilot is scripted (NEM-VEH1 decides who flies, a later round).
 
 ## 3.11 Determinism and the 32-bit host
 

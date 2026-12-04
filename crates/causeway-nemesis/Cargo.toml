@@ -6,11 +6,20 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# nemesis itself joins as a dependency in round CW12 (the NavWorld trait lives in nemesis-nav); nemesis never
-# depends on causeway (docs/02-integration.md 2.1).
+# nemesis joins by relative path (round CW12; the NavWorld trait lives in nemesis-nav); nemesis never depends on causeway
+# (docs/02-integration.md 2.1).
 [dependencies]
+causeway-format.workspace = true
 causeway-runtime.workspace = true
 causeway-steer.workspace = true
+nemesis-proto.workspace = true
+nemesis-nav.workspace = true
+
+[dev-dependencies]
+causeway-build.workspace = true
+nemesis-core.workspace = true
+nemesis-ai.workspace = true
+nemesis-sim.workspace = true
 
 [lints]
 workspace = true

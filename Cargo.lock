@@ -20,8 +20,15 @@ version = "0.1.0"
 name = "causeway-nemesis"
 version = "0.1.0"
 dependencies = [
+ "causeway-build",
+ "causeway-format",
  "causeway-runtime",
  "causeway-steer",
+ "nemesis-ai",
+ "nemesis-core",
+ "nemesis-nav",
+ "nemesis-proto",
+ "nemesis-sim",
 ]
 
 [[package]]
@@ -69,6 +76,42 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "nemesis-ai"
+version = "0.1.0"
+dependencies = [
+ "nemesis-core",
+ "nemesis-nav",
+ "nemesis-proto",
+]
+
+[[package]]
+name = "nemesis-core"
+version = "0.1.0"
+dependencies = [
+ "nemesis-proto",
+]
+
+[[package]]
+name = "nemesis-nav"
+version = "0.1.0"
+dependencies = [
+ "nemesis-core",
+ "nemesis-proto",
+]
+
+[[package]]
+name = "nemesis-proto"
+version = "0.1.0"
+
+[[package]]
+name = "nemesis-sim"
+version = "0.1.0"
+dependencies = [
+ "nemesis-core",
+ "nemesis-proto",
+]
 
 [[package]]
 name = "rayon"
