@@ -156,6 +156,7 @@ fn sample_nav() -> NavData {
         }],
         hpa: sample_hpa(),
         water: WaterData::default(),
+        air: Default::default(),
         meta: vec![("baker".into(), "test".into()), ("note".into(), "a=b is fine in values".into())],
     }
 }
@@ -523,11 +524,11 @@ fn unknown_chunks_are_skipped_and_kept() {
     let a = sample_nav().to_bytes();
     let c = Container::parse(&a, nav::MAGIC, nav::MAJOR).unwrap();
     let mut w = ContainerWriter::from_container(&c);
-    w.add(ChunkId(*b"AIRF"), 3, 7, vec![1, 2, 3, 4, 5]);
+    w.add(ChunkId(*b"TACT"), 3, 7, vec![1, 2, 3, 4, 5]);
     let b = w.finish();
     let v = NavView::open(&b).unwrap();
     assert_eq!(v.tiles.len(), 3);
-    assert_eq!(v.container.chunk(ChunkId(*b"AIRF")).unwrap().data, &[1, 2, 3, 4, 5]);
+    assert_eq!(v.container.chunk(ChunkId(*b"TACT")).unwrap().data, &[1, 2, 3, 4, 5]);
     // A verbatim copy keeps it; the typed copy drops it.
     assert_eq!(ContainerWriter::from_container(&v.container).finish(), b);
     assert_eq!(v.to_owned_data().to_bytes(), a);

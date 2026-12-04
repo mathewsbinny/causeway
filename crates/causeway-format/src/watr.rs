@@ -1,4 +1,4 @@
-//! `WATR`: the water layer's description and its transitions (docs/06-format.md 6.3.7, round CW7).
+//! `WATR`: the water layer's description and its transitions (docs/06-format.md 6.3.8, round CW7).
 //!
 //! The water layer itself is a navmesh: each boat class bakes polygons at the water surface into its own `TILE`
 //! layer (navigable where the water is at least the draft deep and no solid crosses the waterline band, eroded by

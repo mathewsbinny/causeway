@@ -11,6 +11,11 @@
 //!   tile is swapped or a link changes state, and a time-sliced [`hpa::Planner`] (plan in steps under a budget).
 //! - **Ground vehicles** (CW6, [`vehicle`]): a lattice hybrid A* (the user's BF1943 `rsnvhybrid`, ported) with
 //!   Reeds-Shepp / Dubins / pivot shots inside the corridor, a receding horizon, speed profiles.
+//! - **Air** (CW8, [`air`]): the baked 2.5-D flight field, helicopter A* over altitude bands, Dubins-airplane
+//!   fixed-wing trajectories with lanes and loiters, parachute links and pickup points onto the ground mesh.
+//!
+//! - **Steering support** (CW10, [`walls`]): boundary segments near a point (ORCA's static obstacles), polygon
+//!   attributes (posture), breach / door state.
 //!
 //! - **Dynamic layer** (CW5, [`dynamic`]): part states, object collapses and blockers queue the tiles whose cache
 //!   records they touch; [`World::rebuild`] rebuilds them under a budget with the bake's pipeline (a
@@ -24,6 +29,7 @@
 //! and keeps it alive for as long as the world. No dependencies, no `unsafe`; results are identical on x86_64 and
 //! i686.
 
+pub mod air;
 pub mod cost;
 pub mod dynamic;
 pub mod geom;
@@ -31,6 +37,7 @@ pub mod hpa;
 pub mod mesh;
 pub mod query;
 pub mod vehicle;
+pub mod walls;
 pub mod water;
 
 use std::cell::RefCell;
@@ -45,6 +52,7 @@ pub use cost::{AreaCosts, CostModel};
 pub use dynamic::{RebuildBudget, RebuildJob, RebuildReport, Shape, TileBuilder};
 pub use hpa::{AbstractGraph, PlanOptions, Planner};
 pub use query::RayHit;
+pub use walls::{PolyAttrs, WallSegment};
 
 use geom::P3;
 use mesh::{ClassMesh, LinkEnds, NONE, Src, Store};

@@ -7,7 +7,7 @@
 //! 3.1). Every class then builds its navmesh tiles with [`crate::pipeline::tile_from_cache`] and gets its links
 //! ([`crate::links`]). Boat classes join a group the same way and bake their water layer
 //! ([`crate::pipeline::field::water`], round CW7); [`crate::water`] then writes `WATR` (the water settings, bodies
-//! and transition links) from the finished world. Aircraft are a later round (CW8).
+//! and transition links) from the finished world. Air classes get the air layer (`AIRF`, [`crate::air`], round CW8).
 //!
 //! Deterministic: tiles are processed in (ty, tx) order and written sorted by (layer, ty, tx), all inputs are read
 //! in file order, no hash maps feed the output, and `META` holds no clocks. The parallel path (feature `parallel`)
@@ -158,7 +158,7 @@ pub fn ground_groups(classes: &[AgentClass]) -> Vec<(AgentClass, Vec<AgentClass>
     groups
 }
 
-fn tile_jobs(g: &Grid, tris: &[Tri]) -> Vec<((i32, i32), Vec<u32>)> {
+pub(crate) fn tile_jobs(g: &Grid, tris: &[Tri]) -> Vec<((i32, i32), Vec<u32>)> {
     if tris.is_empty() {
         return Vec::new();
     }
@@ -208,7 +208,7 @@ fn tile_jobs(g: &Grid, tris: &[Tri]) -> Vec<((i32, i32), Vec<u32>)> {
 }
 
 /// Map `f` over `items` on `threads` workers (rayon with the `parallel` feature), results in item order.
-fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
+pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
     #[cfg(feature = "parallel")]
     if threads > 1 {
         use rayon::prelude::*;
@@ -463,6 +463,13 @@ pub fn bake_states(scene_bytes: &[u8], opts: BakeOptions, states: &[u8]) -> Resu
     report.dock_links = wr.dock;
     report.seat_links = wr.seats;
     meta.push(("report".to_string(), report.line()));
+    // The air layer (round CW8): only scenes with air classes get it, and only their source hash carries its tag.
+    let (air, air_report) = crate::air::bake_air(&s, opts.threads);
+    if !air.is_empty() {
+        nav.air = air;
+        nav.source_hash = crate::air::source_hash(scene_bytes);
+        meta.push(("air_report".to_string(), air_report.line()));
+    }
     nav.meta = meta;
     Ok((nav.to_bytes(), report))
 }
