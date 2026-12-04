@@ -15,5 +15,7 @@ pub mod inspect;
 pub mod links;
 pub mod pipeline;
 pub mod raster;
+pub mod rebuild;
 
-pub use bake::{BAKER_VERSION, BakeOptions, BakeReport, bake};
+pub use bake::{BAKER_VERSION, BakeOptions, BakeReport, bake, bake_states};
+pub use rebuild::Rebuilder;

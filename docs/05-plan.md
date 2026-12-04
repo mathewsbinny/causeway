@@ -12,7 +12,7 @@ registered in the suite's `tasks/registry.toml` (branch `cw0`) with these codes.
 | CW4 | `bc2-causeway` in the suite: BFBC2 level -> source scene (collision bodies, parts and states, terrain, water, ladders, exclusions, vehicle seats, spawns), `bfbc2 causeway bake`, the editor bakes in process; all 73 levels | suite, causeway | CW2 | 24 | next |
 | CW3 | Run-time queries (tile mesh, BV tree, A* + funnel, nearest, raycast, cost overlays, version stamps) and HPA* over tile portals | causeway | CW2 | 30 | later |
 | CW-RE1 | Static RE: where a destructible part changes state (host event site), whether craters deform collision | bfo, private | CW0 | 10 | later |
-| CW5 | Dynamic layer: part-tagged tile cache, PartState / collapse / blocker events, budgeted rebuilds, breach links, crater patches if CW-RE1 says so | causeway | CW3, CW4 | 30 | later |
+| CW5 | Dynamic layer: part-tagged tile cache, PartState / collapse / blocker events, budgeted rebuilds, breach links, crater patches if CW-RE1 says so (CW-RE1: craters are visual only, so none; doc 03, 3.4.1) | causeway | CW3, CW4 | 30 | done |
 | CW6 | Ground vehicles: lattice hybrid A* (Rust port of the user's `rsnvhybrid`) + Reeds-Shepp shots in a corridor, receding horizon, speed profiles | causeway | CW3 | 30 | later |
 | CW7 | Boats: water layer (depth >= draft, waterline-band collision), beach / dock transitions, the boat hybrid kind | causeway, suite | CW4, CW6 | 16 | later |
 | CW8 | Air: 2.5-D flight floor field, helicopter A* on altitude bands, Dubins-airplane fixed wing, take-off / landing lanes, landing spots, parachute links; SVO decided by measurement | causeway | CW3 | 36 | later |

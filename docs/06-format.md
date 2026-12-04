@@ -1,8 +1,9 @@
 # 6. On-disk formats, as built (round CW1)
 
 Round CW1, 2026-12-03. The code is `crates/causeway-format`; this page is the spec it implements. Both files are
-little-endian, Z-up, metres. Format version **1.0** for `.cwscene`, **1.1** for `.cwnav` (1.1, round CW3: the `HPA0`
-abstract graph, 6.3.4; a 1.0 reader skips it).
+little-endian, Z-up, metres. Format version **1.0** for `.cwscene`, **1.2** for `.cwnav` (1.1, round CW3: the `HPA0`
+abstract graph, 6.3.4; 1.2, round CW5: the `PTIL` and `BRCH` chunks, 6.3.5 / 6.3.6, and tile-cache payload
+version 2, 6.3.2; older readers skip the chunks).
 
 Design rules (the user's refinements of 2026-12-03):
 
@@ -123,7 +124,9 @@ and state exist, reserved fields zero.
 | `CLAS` | array of `AgentClass` | classes and settings (copied from the scene); required | CW1 |
 | `PART` | 6.4.2 | destruction graph (copied from the scene) | CW1 |
 | `TILE` | tile set (6.4), records raw | navmesh tiles, read in place | CW1 format, filled by CW2 |
-| `TCAC` | tile set (6.4), records `CWLZ1` | tile cache: rasterised spans with part tags | CW1 |
+| `TCAC` | tile set (6.4), records `CWLZ1` | tile cache: rasterised spans with part tags (since CW5 only tiles that can change) | CW1 |
+| `PTIL` | 6.3.5 | part -> tile-cache records (written with the cache; after `TCAC`) | CW5 (file 1.2) |
+| `BRCH` | 6.3.6 | breach candidates (written when there are any; after `PTIL`) | CW5 (file 1.2) |
 | `HPA0` | 6.3.4 | abstract graph for HPA* (written when there are navmesh tiles; before `META`) | CW3 |
 | `META` | 6.4.3 | provenance, no clocks | CW1 |
 | `WATR`, `AIRF`, `XLNK`, `TACT` | reserved ids | water layer, flight field, transitions, tactical layer | CW7-CW11 |
@@ -169,7 +172,7 @@ Semantics as baked by CW2's ground pipeline (`causeway_build::pipeline`):
   `reference` = the scene link id, `radius` = half the authored width. Breach links (`kind 4`, flags both ways +
   inactive, `reference` = part index) in the tile holding the part's centre.
 
-### 6.3.2 Tile-cache payload (`TCAC` record, payload version 1, compressed)
+### 6.3.2 Tile-cache payload (`TCAC` record, payload version 1 and 2, compressed)
 
 Header (32 B): `layer u16, reserved u16, tx i32, ty i32, width u16, height u16, border u16, reserved u16,
 origin_z i32, span_count u32, overflow_count u32`. The grid is the tile plus `border` cells on every side
@@ -189,10 +192,31 @@ The overflow list is kept in the format and is empty in CW2's bakes. Water surfa
 
 Area ids: 0 not walkable (too steep, no-nav, ladder geometry), 1 ground, 2 walk-only, `0x7F` water surface marker.
 
+**Since CW5 (file 1.2):**
+
+- *Which records exist.* Only tiles that can change: a rasterising class's tile whose grid holds a tagged span,
+  and, for a class that downsamples another's rasterisation (the vehicle classes, `k` fine cells per cell), a
+  **coarse record** for each of its tiles whose window touches such a fine tile. A coarse record is in the coarse
+  class's own grid (its tile plus border, its cell heights): each column holds the spans of the `k * k` fine cells
+  under it, every state, quantised outwards to coarse heights and not merged, exact duplicates dropped; `origin_z`
+  is the lowest bottom. The rebuild merges the active ones as the bake downsamples the fine tiles (same result).
+  Static tiles have no record.
+- *Payload version 2* (entry version 2; version 1 is still read): the 32-byte header (counts filled in), five u32
+  stream lengths, the overflow `SpanPart`s, then five LEB128 streams: (1) counts: spans per column minus the left
+  column's (else the one above, else 0), zigzag; (2) bottoms: `smin` minus a prediction, zigzag; (3) heights:
+  `smax - smin` minus the prediction's, zigzag; (4) tags: `2 * (part - predicted part) + flagged` (static part =
+  -1), zigzag; (5) flags, for flagged spans only: state and area, each XOR the prediction's. The prediction of span
+  `j` comes from span `j` of the left, above and above-left columns: planar (left + above - above-left) for bottom
+  and top when all three have one, else the left or above span; otherwise bottom = the previous span's top (0 for
+  the first), height 0, static, state 0, area 0; part, state and area come from the left (else above) span.
+  Integer arithmetic only; the decoder refuses streams not consumed exactly, non-canonical LEB128 and values that
+  do not fit. The whole payload is then `CWLZ1`-compressed as before.
+
 ### 6.3.3 Source hash
 
 `FNV-1a-128("causeway-bake\0" || len64 || baker version || len64 || scene file bytes)` with
-`BAKER_VERSION = "causeway-build <crate version> navmesh-1 hpa-1"` (CW1: `raster-1`; CW2: `navmesh-1`). The scene bytes hold the classes and bake settings,
+`BAKER_VERSION = "causeway-build <crate version> navmesh-1 hpa-1 cache-2"` (CW1: `raster-1`; CW2: `navmesh-1`; CW3:
+`hpa-1`; CW5: `cache-2`). The scene bytes hold the classes and bake settings,
 so the hash covers scene + settings + baker. The algorithm tag is bumped whenever the baker's output bytes change.
 
 ### 6.3.4 Abstract graph (`HPA0`, chunk version 1.0, since file 1.1)
@@ -222,6 +246,23 @@ owner_dy, owner_dx, ord).
 Validated at open: canonical layout, contiguous class ranges, edge vertices in range and sorted, known kinds and
 flags, reserved fields zero, owner offsets only on links; at load the run time checks every entrance against the
 tiles (tile present, polygon index in range) and that every edge joins two vertices of one tile.
+
+### 6.3.5 Part -> cache records (`PTIL`, since file 1.2)
+
+Which `TCAC` records hold each part's spans, so a part's state change finds every tile to rebuild (a wall's spans
+carry no polygon). Payload: a 16-byte header (`part_count`, `entry_count`, `cache_count`, reserved; u32 each), then
+two sections at 16-byte boundaries: `part_count + 1` u32 prefix indices (part `p`'s records are
+`entries[first[p]..first[p + 1]]`) and `entry_count` u32 `TCAC` directory indices, strictly ascending per part.
+Validated against the file's `PART` count and `TCAC` record count. A file with a cache but no `PTIL` has the index
+computed at load by decoding the cache.
+
+### 6.3.6 Breach candidates (`BRCH`, since file 1.2)
+
+Payload: a 16-byte header (`count`, three reserved u32), then `count` `BreachRecord`s (32 B) at a 16-byte
+boundary: `part u32, axis u8 (0 x, 1 y: the thin axis the link crosses), reserved [u8; 3], center [f32; 2],
+half_thick f32, long f32, zmin f32, reserved u32`, strictly ascending by part. One per destructible non-ruin part
+with the footprint of its intact pieces; the bake and the run-time rebuild place a tile's breach links from these
+and the tile's compact heightfields (current states against all breaches open), so they agree.
 
 ## 6.4 Shared layouts
 
@@ -272,7 +313,12 @@ table: deterministic on every platform.
 
 - `cwtool corpus <dir>`, `cwtool bake <in> <out> [--threads N]`, `cwtool json <file> [--full]`,
   `cwtool obj <file> [--spans]`, `cwtool check <file>`, `cwtool bench`, `cwtool qbench [<file.cwnav>] [--grid M]
-  [--pairs N] [--threads N] [--class ID] [--seed S]` (query timings; a synthetic grid of M metres when no file).
+  [--pairs N] [--threads N] [--class ID] [--seed S]` (query timings; a synthetic grid of M metres when no file),
+  `cwtool dynbench <in.cwscene> [--nav F] [--threads N] [--no-verify] [--churn N]` (CW5: wall / house collapse /
+  bridge part scenarios, per-tile build and swap times, heap, churn + compaction, and unless `--no-verify` a
+  fresh bake of each state compared tile by tile).
+- `tests/dynamic.rs` (CW5): run-time rebuilds against `bake_states` on the corpus (wall states, collapse, bridge,
+  repair, blockers, budgets, compaction, `PTIL` / `BRCH` against the scene).
 - `goldens/queries.txt` (CW3): per corpus scene a hash of fixed paths, nearest points and raycasts for the three
   ground classes; recorded on x86_64 and checked on i686 (`tests/queries.rs`).
 - `corpus/*.cwscene`: the synthetic corpus (stairs, two-storey house, bridge over a river, destructible wall with a

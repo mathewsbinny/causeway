@@ -10,6 +10,10 @@
 //! - **Hierarchy** (CW3, [`hpa`]): HPA* over tile portals from the baked `HPA0` graph, recomputed per tile when a
 //!   tile is swapped or a link changes state, and a time-sliced [`hpa::Planner`] (plan in steps under a budget).
 //!
+//! - **Dynamic layer** (CW5, [`dynamic`]): part states, object collapses and blockers queue the tiles whose cache
+//!   records they touch; [`World::rebuild`] rebuilds them under a budget with the bake's pipeline (a
+//!   [`TileBuilder`]) and swaps them in; [`World::compact`] reclaims retired slots.
+//!
 //! Start and goal points slightly off the mesh are snapped onto the nearest polygon within the request's extent
 //! (4 m in plan, 2 m in height by default), preferring a start / goal pair on the same island, so a bot standing
 //! 1-4 m off the mesh still gets a route (NAV-HPD-FIX's finding).
@@ -19,6 +23,7 @@
 //! i686.
 
 pub mod cost;
+pub mod dynamic;
 pub mod geom;
 pub mod hpa;
 pub mod mesh;
@@ -33,6 +38,7 @@ use causeway_format::nav::{LinkKind, NavTileView, NavView, OffMeshLink, check_na
 use causeway_format::{FormatError, OwnedTileRecord, TileKey};
 
 pub use cost::{AreaCosts, CostModel};
+pub use dynamic::{RebuildBudget, RebuildJob, RebuildReport, Shape, TileBuilder};
 pub use hpa::{AbstractGraph, PlanOptions, Planner};
 pub use query::RayHit;
 
@@ -64,11 +70,14 @@ pub struct NavPoint {
     pub poly: PolyRef,
 }
 
-/// The tile revisions a plan was made against: a plan stays valid while none of its tiles changed.
+/// The tile revisions a plan was made against: a plan stays valid while none of its tiles changed (and the world
+/// was not compacted since).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VersionStamp {
     /// (tile, revision) pairs, sorted by tile.
     pub tiles: Vec<(TileKey, u32)>,
+    /// The world's [`World::generation`] when the stamp was taken.
+    pub generation: u64,
 }
 
 /// Why a query gave no answer.
@@ -175,15 +184,30 @@ pub enum NavEvent {
         /// Open.
         open: bool,
     },
+    /// A dynamic blocker (a wreck, a banger, a parked vehicle) placed or moved (round CW5).
+    BlockerAdd {
+        /// Host id of the blocker.
+        id: u32,
+        /// Its shape.
+        shape: Shape,
+    },
+    /// A dynamic blocker removed.
+    BlockerRemove {
+        /// Host id of the blocker.
+        id: u32,
+    },
 }
 
 /// Tiles affected by an event.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Invalidation {
-    /// Tiles to rebuild (round CW5): tiles holding polygons on a changed part, sorted.
+    /// Tiles queued for a rebuild (round CW5): the tiles whose cache records hold a changed part's spans (walls
+    /// included, and the vehicle classes' tiles over them) or lie under a blocker, sorted.
     pub tiles: Vec<TileKey>,
     /// Tiles whose link states changed (their abstract-graph edges were recomputed), sorted.
     pub links: Vec<TileKey>,
+    /// Navmesh tiles under a blocker that have no cache record (never rebuilt; steering avoids the blocker), sorted.
+    pub uncached: Vec<TileKey>,
 }
 
 /// A navigation world over borrowed `.cwnav` bytes.
@@ -196,6 +220,7 @@ pub struct World<'a> {
     breached: BTreeSet<u32>,
     closed_doors: BTreeSet<u32>,
     epoch: u64,
+    dynamic: dynamic::Dynamic,
 }
 
 impl<'a> World<'a> {
@@ -230,7 +255,9 @@ impl<'a> World<'a> {
             }
         }
         let n = meshes.len();
+        let dynamic = dynamic::Dynamic::new(&view);
         let mut w = Self {
+            dynamic,
             view,
             owned: Vec::new(),
             meshes,
@@ -276,7 +303,11 @@ impl<'a> World<'a> {
             s.conn_first = first;
             s.conns = conns;
         }
-        self.refresh_islands(ci);
+        if self.dynamic.defer {
+            self.dynamic.islands_dirty.insert(ci);
+        } else {
+            self.refresh_islands(ci);
+        }
     }
 
     fn refresh_islands(&mut self, ci: usize) {
@@ -395,6 +426,10 @@ impl<'a> World<'a> {
     }
 
     fn refresh_hpa(&mut self, ci: usize, tiles: &[(i32, i32)]) {
+        if self.dynamic.defer {
+            self.dynamic.hpa_dirty.entry(ci).or_default().extend(tiles.iter().copied());
+            return;
+        }
         if let Some(mut g) = self.hpa[ci].take() {
             g.recompute(self, tiles);
             self.hpa[ci] = Some(g);
@@ -411,15 +446,16 @@ impl<'a> World<'a> {
         let mut tiles: Vec<(TileKey, u32)> = keys.iter().map(|&k| (k, self.tile_revision(k).unwrap_or(0))).collect();
         tiles.sort();
         tiles.dedup();
-        VersionStamp { tiles }
+        VersionStamp { tiles, generation: self.generation() }
     }
 
-    /// Whether none of a stamp's tiles changed since it was taken.
+    /// Whether none of a stamp's tiles changed since it was taken (and the world was not compacted).
     pub fn still_valid(&self, s: &VersionStamp) -> bool {
-        s.tiles.iter().all(|&(k, r)| self.tile_revision(k).unwrap_or(0) == r)
+        s.generation == self.generation() && s.tiles.iter().all(|&(k, r)| self.tile_revision(k).unwrap_or(0) == r)
     }
 
-    /// Whether a polygon reference is still current.
+    /// Whether a polygon reference is still current. A [`World::compact`] renumbers polygons: references from an
+    /// older [`World::generation`] must be dropped (this check cannot tell them apart).
     pub fn is_valid(&self, p: PolyRef) -> bool {
         self.meshes.get(p.class as usize).is_some_and(|m| m.is_live(p.id))
     }
@@ -558,57 +594,12 @@ impl<'a> World<'a> {
         out
     }
 
-    /// The part index of (object reference, part number), from `PART`.
-    pub fn part_index(&self, object: u32, part: u16) -> Option<u32> {
-        let g = &self.view.parts;
-        let o = g.objects.iter().find(|o| o.object_ref == object)?;
-        (o.part_first..o.part_first + o.part_count)
-            .find(|&i| g.parts.get(i as usize).is_some_and(|p| p.part_number == part))
-    }
-
-    /// Report a world change: breach links of a part changed to a later state become usable (back to state 0:
-    /// unusable again); a collapse breaches every part of the object; doors open and close. Returns the tiles
-    /// holding polygons on the changed parts (for CW5's rebuilds) and the tiles whose links changed.
+    /// Report a world change (docs/02-integration.md 2.6): a part's state (breach links of a part above state 0
+    /// become usable), an object's collapse (every part, the ruin included, at its last state), a door, a blocker.
+    /// The tiles whose cache records hold the changed parts or lie under the blocker are queued for
+    /// [`Self::rebuild`] and returned, with the tiles whose links changed.
     pub fn apply(&mut self, ev: &NavEvent) -> Invalidation {
-        let mut inv = Invalidation::default();
-        let parts: Vec<(u32, bool)> = match *ev {
-            NavEvent::PartState { object, part, state } => {
-                self.part_index(object, part).map(|p| vec![(p, state > 0)]).unwrap_or_default()
-            }
-            NavEvent::ObjectCollapsed { object } => {
-                let g = &self.view.parts;
-                g.objects
-                    .iter()
-                    .find(|o| o.object_ref == object)
-                    .map(|o| (o.part_first..o.part_first + o.part_count).map(|p| (p, true)).collect())
-                    .unwrap_or_default()
-            }
-            NavEvent::LinkState { link, open } => {
-                inv.links = self.set_door(link, open);
-                return inv;
-            }
-        };
-        let mut links = Vec::new();
-        for &(p, b) in &parts {
-            links.extend(self.set_breached(p, b));
-        }
-        links.sort();
-        links.dedup();
-        inv.links = links;
-        let st = self.store();
-        let mut tiles: Vec<TileKey> = Vec::new();
-        for m in &self.meshes {
-            for s in m.slots.iter().filter(|s| s.live) {
-                let t = st.view(s);
-                if t.polys.iter().any(|q| parts.iter().any(|&(p, _)| q.part as u32 == p)) {
-                    tiles.push(s.key);
-                }
-            }
-        }
-        tiles.sort();
-        tiles.dedup();
-        inv.tiles = tiles;
-        inv
+        self.apply_dynamic(ev)
     }
 }
 

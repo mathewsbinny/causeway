@@ -21,7 +21,8 @@ use causeway_format::scene::{
 };
 
 /// The corpus scene names, in order.
-pub const NAMES: [&str; 6] = ["stairs", "house", "bridge", "destructible_wall", "ladder", "shore"];
+pub const NAMES: [&str; 7] =
+    ["stairs", "house", "bridge", "destructible_wall", "ladder", "shore", "destructible_bridge"];
 
 /// The agent classes of docs/03-techniques.md 3.1 with their bake settings (estimates marked [E] there).
 pub fn default_classes() -> Vec<AgentClass> {
@@ -337,6 +338,40 @@ pub fn destructible_wall() -> Scene {
     b.scene
 }
 
+/// The bridge scene with a destructible middle span (round CW5): object 300, part 0 is the deck over the
+/// channel (state 0 the deck, state 1 a wreck lying in the river bed), the ramps, the abutment decks and the
+/// railings are static.
+pub fn destructible_bridge() -> Scene {
+    let mut b = SceneBuilder::new("destructible_bridge");
+    b.add_heightfield([0.0, 0.0], 41, 31, 1.0, |x, _| {
+        let d = (x - 20.0).abs();
+        if d < 6.0 {
+            -3.0 + d * 0.25
+        } else if d < 8.0 {
+            -1.5 + (d - 6.0) * 0.75
+        } else {
+            0.0
+        }
+    });
+    b.add_water(1, WaterKind::River, [12.0, 0.0], [28.0, 30.0], -1.0);
+    b.add_box([10.0, 13.0, 0.3], [14.0, 17.0, 0.5], PieceKind::Static);
+    b.add_box([26.0, 13.0, 0.3], [30.0, 17.0, 0.5], PieceKind::Static);
+    b.add_box([7.0, 13.0, 0.0], [10.0, 17.0, 0.3], PieceKind::Static);
+    b.add_box([30.0, 13.0, 0.0], [33.0, 17.0, 0.3], PieceKind::Static);
+    let parts = b.add_object(300, &[2], None, 0);
+    b.add_part_box([14.0, 13.0, 0.3], [26.0, 17.0, 0.5], parts[0], 0);
+    b.add_part_box([14.0, 13.15, 0.5], [26.0, 13.3, 1.5], parts[0], 0);
+    b.add_part_box([14.0, 16.7, 0.5], [26.0, 16.85, 1.5], parts[0], 0);
+    b.add_part_box([16.0, 13.5, -3.0], [24.0, 16.5, -2.4], parts[0], 1);
+    for (x0, x1) in [(10.0, 14.0), (26.0, 30.0)] {
+        b.add_box([x0, 13.0, 0.5], [x1, 13.15, 1.5], PieceKind::Static);
+        b.add_box([x0, 16.85, 0.5], [x1, 17.0, 1.5], PieceKind::Static);
+    }
+    b.seed(SeedKind::SoldierSpawn, 1, [3.0, 15.0, 0.0]);
+    b.seed(SeedKind::Objective, 0, [37.0, 15.0, 0.0]);
+    b.scene
+}
+
 /// A 6 m tower climbed by a ladder.
 pub fn ladder() -> Scene {
     let mut b = SceneBuilder::new("ladder");
@@ -454,6 +489,7 @@ pub fn scene(name: &str) -> Option<Scene> {
         "destructible_wall" => destructible_wall(),
         "ladder" => ladder(),
         "shore" => shore(),
+        "destructible_bridge" => destructible_bridge(),
         _ => return None,
     })
 }

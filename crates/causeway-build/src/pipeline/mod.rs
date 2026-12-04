@@ -49,7 +49,12 @@ pub struct TileBuild {
 
 /// Build one navmesh tile from a span field.
 pub fn build_tile(p: &ClassParams, f: &SpanField) -> TileBuild {
-    let ch = compact::build(p, f);
+    build_tile_from(p, f, compact::build(p, f))
+}
+
+/// Build one navmesh tile from a span field and its compact heightfield (which the caller may have edited:
+/// round CW5 carves dynamic blockers into it).
+pub fn build_tile_from(p: &ClassParams, f: &SpanField, ch: Compact) -> TileBuild {
     let reg = region::build(p, &ch);
     let contours = contour::build(&ch, &reg, MAX_ERROR_TENTHS, p.max_edge);
     let m = mesh::build(&contours, ch.border, p.tile);
@@ -121,6 +126,8 @@ pub enum Source<'a> {
     Own(&'a BTreeMap<(i32, i32), &'a CacheTile>),
     /// The class reads a finer class's cache tiles.
     Coarse(FineGrid, &'a BTreeMap<(i32, i32), &'a CacheTile>),
+    /// A coarser class reads its own coarse cache tiles ([`field::coarse_cache`], round CW5's run-time rebuilds).
+    CoarseCache(&'a BTreeMap<(i32, i32), &'a CacheTile>),
 }
 
 /// The span field of tile (tx, ty) of a class under the given part states (`None` if there is no data).
@@ -128,6 +135,7 @@ pub fn field_of(p: &ClassParams, src: Source<'_>, tx: i32, ty: i32, states: Part
     match src {
         Source::Own(tiles) => tiles.get(&(tx, ty)).map(|t| field::from_cache(p, t, states)),
         Source::Coarse(fg, tiles) => Some(field::downsample(p, fg, tiles, tx, ty, states)),
+        Source::CoarseCache(tiles) => tiles.get(&(tx, ty)).map(|t| field::from_coarse_cache(p, t, states)),
     }
 }
 

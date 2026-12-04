@@ -16,6 +16,7 @@
 //! Versioning: a file whose major version differs is refused ([`container::FormatError::MajorVersion`]); a newer
 //! minor version is read. Unknown chunks are skipped (and kept by [`container::ContainerWriter::from_container`]).
 
+pub mod brch;
 pub mod common;
 pub mod container;
 pub mod debug;
@@ -24,8 +25,10 @@ pub mod hpa;
 pub mod le;
 pub mod lz;
 pub mod nav;
+pub mod ptil;
 pub mod scene;
 pub mod sect;
+pub mod spancodec;
 pub mod tiles;
 
 pub use common::{AgentClass, DestructionGraph, Domain};

@@ -1,6 +1,7 @@
 //! Container-level tests of `.cwnav` and `.cwscene`: round trips, determinism, alignment, corruption, truncation,
 //! unknown chunks and versions.
 
+use causeway_format::brch::BreachRecord;
 use causeway_format::common::{
     AgentClass, DestObject, DestPart, DestState, DestructionGraph, Domain, NONE_U16, NONE_U32,
 };
@@ -13,8 +14,10 @@ use causeway_format::nav::{
     self, BvNode, CacheSpan, CacheTile, CacheTileHeader, DetailMesh, DetailTri, LINK_BIDIR, LinkKind, NavData, NavTile,
     NavTileHeader, NavView, OffMeshLink, Poly, SpanPart,
 };
+use causeway_format::ptil::PartTiles;
 use causeway_format::scene::{self, Heightfield, Piece, PieceKind, Scene, SceneView, Seed};
-use causeway_format::tiles::TileKey;
+use causeway_format::spancodec;
+use causeway_format::tiles::{OwnedTileRecord, TileKey};
 
 fn class(id: u16, name: &str) -> AgentClass {
     AgentClass {
@@ -139,6 +142,17 @@ fn sample_nav() -> NavData {
         parts: graph(),
         tiles: vec![nav_tile(1, 0).to_record(0), nav_tile(0, 0).to_record(3), nav_tile(-2, 5).to_record(0)],
         cache: vec![cache_tile(0, 0).to_record(0), cache_tile(1, 0).to_record(0)],
+        // Part 0 has spans in both cache records, part 1 in none.
+        part_tiles: PartTiles::from_lists(&[vec![0, 1], vec![]], 2),
+        breach: vec![BreachRecord {
+            part: 0,
+            axis: 1,
+            center: [3.0, 4.5],
+            half_thick: 0.2,
+            long: 3.0,
+            zmin: 0.0,
+            ..Default::default()
+        }],
         hpa: sample_hpa(),
         meta: vec![("baker".into(), "test".into()), ("note".into(), "a=b is fine in values".into())],
     }
@@ -332,6 +346,107 @@ fn checksums_valid_but_contents_malformed_are_refused() {
     let mut d = sample_nav();
     d.hpa.entrances[0].owner_dx = 1;
     assert!(matches!(NavView::open(&d.to_bytes()), Err(FormatError::Malformed { .. })));
+    // PTIL: an entry past the cache records, entries not ascending, a part count that does not match PART.
+    for pt in [
+        PartTiles::from_lists(&[vec![0, 2], vec![]], 2),
+        PartTiles::from_lists(&[vec![1, 0], vec![]], 2),
+        PartTiles::from_lists(&[vec![0]], 2),
+        PartTiles::from_lists(&[vec![0], vec![]], 3),
+    ] {
+        let d = NavData { part_tiles: pt, ..sample_nav() };
+        assert!(matches!(NavView::open(&d.to_bytes()), Err(FormatError::Malformed { .. })));
+    }
+    // BRCH: a part past PART's parts, an axis other than 0 / 1, unsorted parts.
+    let r = sample_nav().breach[0];
+    for b in [
+        vec![BreachRecord { part: 2, ..r }],
+        vec![BreachRecord { axis: 2, ..r }],
+        vec![BreachRecord { part: 1, ..r }, r],
+    ] {
+        let d = NavData { breach: b, ..sample_nav() };
+        assert!(matches!(NavView::open(&d.to_bytes()), Err(FormatError::Malformed { .. })));
+    }
+    let v = sample_nav().to_bytes();
+    assert_eq!(NavView::open(&v).unwrap().breach.to_vec(), sample_nav().breach);
+}
+
+#[test]
+fn part_tiles_round_trip_and_are_optional() {
+    let d = sample_nav();
+    let b = d.to_bytes();
+    let v = NavView::open(&b).unwrap();
+    let pt = v.part_tiles.unwrap();
+    assert_eq!(pt.of(0).collect::<Vec<_>>(), vec![0, 1]);
+    assert_eq!(pt.of(1).count(), 0);
+    assert_eq!(pt.of(7).count(), 0);
+    assert_eq!(pt.to_owned_index(), d.part_tiles);
+    let d = NavData { part_tiles: PartTiles::default(), ..sample_nav() };
+    let v = NavView::open(&{ d.to_bytes() }).unwrap().part_tiles.is_none();
+    assert!(v);
+}
+
+#[test]
+fn cache_payload_v2_round_trips_and_v1_is_still_read() {
+    let t = cache_tile(3, -2);
+    let enc = t.encode();
+    let mut want = t.clone();
+    want.header.span_count = t.spans.len() as u32;
+    want.header.overflow_count = t.overflow.len() as u32;
+    assert_eq!(spancodec::decode(&enc).unwrap(), want);
+    // Every truncation and every single-byte change is refused or decodes to different spans; never a panic.
+    for n in 0..enc.len() {
+        assert!(spancodec::decode(&enc[..n]).is_err(), "truncated to {n}");
+    }
+    for i in 0..enc.len() {
+        for x in [1u8, 0x80, 0xFF] {
+            let mut e = enc.clone();
+            e[i] ^= x;
+            if let Ok(d) = spancodec::decode(&e) {
+                assert_ne!(d, want, "byte {i} ^ {x:#x} decodes to the same tile");
+            }
+        }
+    }
+    // A version 1 record still opens and decodes to the same tile.
+    let v1 = OwnedTileRecord::encode(
+        TileKey { layer: 0, tx: 3, ty: -2 },
+        nav::CACHE_TILE_VERSION_1,
+        0,
+        &t.encode_v1(),
+        causeway_format::tiles::CODEC_LZ,
+    );
+    let d = NavData { cache: vec![v1], part_tiles: PartTiles::default(), ..sample_nav() };
+    let b = d.to_bytes();
+    let v = NavView::open(&b).unwrap();
+    assert_eq!(v.cache_tile(TileKey { layer: 0, tx: 3, ty: -2 }).unwrap().unwrap(), want);
+    // A random-looking tile (tall columns, parts, later states) round-trips too.
+    let mut r = cache_tile(0, 0);
+    let mut seed = 12345u32;
+    let mut next = move || {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        seed >> 8
+    };
+    r.columns = vec![0];
+    r.spans.clear();
+    for _ in 0..30 {
+        let mut top = 0u16;
+        for _ in 0..next() % 6 {
+            let smin = top + (next() % 50) as u16;
+            let smax = smin + (next() % 40) as u16;
+            let part = if next() % 3 == 0 { (next() % 9) as u16 } else { 0xFFFF };
+            let state = if part != 0xFFFF { (next() % 3) as u8 } else { 0 };
+            r.spans.push(CacheSpan {
+                smin,
+                smax,
+                part,
+                state,
+                area: (next() % 3) as u8 | if state > 0 { 0x80 } else { 0 },
+            });
+            top = smax;
+        }
+        r.columns.push(r.spans.len() as u32);
+    }
+    let back = spancodec::decode(&r.encode()).unwrap();
+    assert_eq!((back.columns, back.spans), (r.columns, r.spans));
 }
 
 #[test]
