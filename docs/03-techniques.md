@@ -501,6 +501,44 @@ with an aeroplane spawner, spawns and objectives for two teams; `air_open`: no s
   `attack_point` hovers at `AttackHeight` 55 m over a target; point times include the yaw change at the tail
   rotor's authority, which fades linearly to 30 % (`HorisontalMinEffectMod`) at 95 km/h (yaw rate 1 rad/s at full
   authority [E]).
+- **Hybrid flight (round CW8b, `causeway_runtime::air::hybrid`):** transit height where it is safe,
+  nap-of-the-earth only near threats, refined while flying. (1) `ThreatZones::new(field, threats, cruise, spec)`:
+  each `ThreatSite` (eye point, weapon range, cost per metre seen) gets a cached shadow map, the lowest height it
+  sees on an 8 m grid over its range (the `MaskedThreats` line-of-sight rule, one ray per node), behind the
+  planner's `Exposure` hook. (2) `HybridPlanner::new` plans the transit route at once (weight 1.5, 50 m): the first
+  plan. (3) The transit points a threat sees, widened by 150 m along the route each way and merged when less than
+  400 m apart, are the stretches; each is planned again threatened (5 m levels, weight 1.1, exposure as a cost)
+  from the transit point before it to the one after, so the helicopter descends before the zone edge and climbs
+  once clear; over the expansion cap it is tried once more at weight 1.5, then flown at transit height. (4) Inside
+  a stretch the preferred height is graded (`PreferredHeight` hook): the floor within a threat's range, rising
+  linearly to 50 m over 200 m beyond it, and the floor between two zones whose edges are less than 400 m apart
+  (no yo-yo). (5) `points()` is flyable at any time (unrefined stretches fly the transit route);
+  `step(layer, budget)` refines the stretches in route order, the same route for any budget split;
+  `urgent(progress_m)` says when the next unrefined stretch is less than 600 m ahead; `update_threats` re-plans
+  only the stretches whose range or nearby threats changed. Distances [E]. Tests (`tests/hybrid.rs`, goldens
+  `goldens/hybrid.txt`): a route past the ridge's pass in a launcher's sight descends before it, is in sight at
+  under a fifth of its points, and is back at transit height at both ends; a route far from threats is the
+  transit route; two beach launchers whose zones nearly touch give one stretch flown below 15 m between them;
+  budgets 1, 37 and 1000 give the same route; a moved threat re-plans only its stretch.
+  **Measured** (`cwabench --hybrid`, 50 random routes, 1-3 synthetic threats 80 m beside the transit route, eye
+  3 m over the solid top; the pure threatened plan with the same exposure for comparison):
+
+  | level, range, exposure | zones built | first plan median / p95 | refinement median / p95 | height inside ranges, hybrid / pure | outside | pure threatened median / p95 (failed) |
+  |---|---|---|---|---|---|---|
+  | MP_005, 400 m, 4000 | 27 ms | 0.42 / 1.7 ms | 646 ms / 11.4 s | 17.7 / 17.1 m | 52 m | 492 ms / 4.1 s (6) |
+  | MP_006, 400 m, 4000 | 43 ms | 1.3 / 39 ms | 824 ms / 10.5 s | 15.9 / 11.1 m | 50 m | 766 ms / 2.9 s (4) |
+  | MP_005, 400 m, 1000 | | 0.28 / 1.1 ms | 182 ms / 1.7 s | 17.7 / 16.8 m | 52 m | 165 ms / 1.6 s (0) |
+  | MP_006, 400 m, 1000 | | 0.75 / 20 ms | 402 ms / 1.7 s | 15.5 / 11.2 m | 50 m | 430 ms / 1.5 s (0) |
+  | MP_005, 200 m, 4000 | 5 ms | 0.47 / 2.2 ms | 130 ms / 826 ms | 23.5 / 19.4 m | 54 m | 142 ms / 694 ms (0) |
+  | MP_006, 200 m, 4000 | 3 ms | 0.83 / 18 ms | 96 ms / 663 ms | 11.5 / 8.4 m | 50 m | 166 ms / 888 ms (0) |
+
+  Heights are per-route means over the floor (medians over routes): inside a threat's range, and outside its range
+  plus the ramp. Compared with CW8's pure threatened flight (median 10 / 72 ms on MP_005 / MP_006, threats as
+  height only) the hybrid flies the first plan in about a millisecond and stays at transit height away from the
+  threats; the refinement costs about what a threatened plan with the same exposure costs, since on these levels
+  a 400 m threat beside an 800 m route covers most of it (one stretch per route). The exposure cost is the lever:
+  4000 (a seen metre costs five) leaves the heuristic weak and long stretches over the cap; 1000 keeps the masking
+  at a quarter of the time.
 - **Fixed wing:** a cruise surface on 64 m blocks (the floor's block maximum + 60 m, climb-limited to 0.12 m/m by
   exact max-propagation from the highest blocks, BF1943 airnav's envelope), A* over 8 + 8 knight moves, string
   pulling, then a **Dubins-airplane** chain: a 2-D Dubins curve with a constant flight-path angle, whole helical

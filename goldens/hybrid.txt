@@ -1,0 +1,7 @@
+# causeway hybrid helicopter goldens: <case> stretches=<n> first=<transit points> points=<final points> hash=<hash128 of the transit plan, the stretch ranges and the refined route>
+# Hybrid flight (round CW8b) on the air_valley scene with fixed threats; recorded on x86_64, checked on i686.
+# One-way ratchet: any change fails the tests until re-recorded with CAUSEWAY_BLESS_REASON="<why>".
+# change: CW8b: first record of hybrid helicopter flight (transit plan, threat stretches with cached shadow maps, refined route) on air_valley with fixed threats
+far stretches=0 first=177 points=177 hash=5da6d89fb463af2bbf49075f5c9f502a
+pass stretches=1 first=177 points=194 hash=9cf8f1f133cb6f6de544a6186c98ca12
+two_beach stretches=1 first=252 points=278 hash=976a21575a88a4122af61804503594cd

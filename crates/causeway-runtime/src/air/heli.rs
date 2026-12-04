@@ -156,6 +156,13 @@ pub trait Exposure {
     fn cost_per_mille(&self, p: [f64; 3]) -> u32;
 }
 
+/// A preferred height over the floor that varies with position (round CW8b: graded by the danger near threat
+/// zones). Must be deterministic.
+pub trait PreferredHeight {
+    /// The preferred height over the floor at world (x, y), metres.
+    fn preferred_m(&self, x: f64, y: f64) -> f64;
+}
+
 /// A known threat (an AA gun, a launcher, a tank) for [`MaskedThreats`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThreatSite {
@@ -294,6 +301,9 @@ pub struct HeliPlanner<'e> {
     band_cost: u64,
     weight: u64,
     exposure: Option<&'e dyn Exposure>,
+    preferred: Option<&'e dyn PreferredHeight>,
+    /// block -> preferred height (metres), memoised.
+    prefs: FnvMap<u32, f64>,
     /// state -> exposure cost (per mille), memoised.
     seen: FnvMap<u32, u32>,
     open: BinaryHeap<Reverse<(u64, u64, u32)>>,
@@ -346,6 +356,8 @@ impl<'e> HeliPlanner<'e> {
             band_cost,
             weight,
             exposure: None,
+            preferred: None,
+            prefs: FnvMap::default(),
             seen: FnvMap::default(),
             open: BinaryHeap::new(),
             g: FnvMap::default(),
@@ -375,6 +387,13 @@ impl<'e> HeliPlanner<'e> {
     /// than the route it replaces.
     pub fn with_exposure(mut self, exposure: &'e dyn Exposure) -> Self {
         self.exposure = Some(exposure);
+        self
+    }
+
+    /// Prefer a height that varies with position instead of the threat mode's constant one (set before the first
+    /// [`Self::step`]); the mode still sets the levels, the band cost and the weight.
+    pub fn with_preferred(mut self, preferred: &'e dyn PreferredHeight) -> Self {
+        self.preferred = Some(preferred);
         self
     }
 
@@ -504,14 +523,28 @@ impl<'e> HeliPlanner<'e> {
                 }
                 let id = self.id(layer, nx, ny, b2);
                 let ex = self.exposure_at(layer, id);
-                let c = d * (self.factor(b2) + ex) / 1000 + self.vcost(z2 - z);
+                let pref = self.pref_at(layer, nx, ny);
+                let c = d * (self.factor(b2, pref) + ex) / 1000 + self.vcost(z2 - z);
                 self.push(layer, id, g + c, s);
             }
         }
     }
 
-    fn factor(&self, level: usize) -> u64 {
-        let dh = (self.levels[level] - self.pref_m).abs();
+    /// The preferred height at a block (the hook's, memoised, or the mode's constant).
+    fn pref_at(&mut self, layer: &HeliLayer<'_, '_>, bx: usize, by: usize) -> f64 {
+        let Some(p) = self.preferred else { return self.pref_m };
+        let key = (by * layer.cw + bx) as u32;
+        if let Some(&h) = self.prefs.get(&key) {
+            return h;
+        }
+        let (x, y) = layer.block_centre(bx, by);
+        let h = p.preferred_m(x, y);
+        self.prefs.insert(key, h);
+        h
+    }
+
+    fn factor(&self, level: usize, pref_m: f64) -> u64 {
+        let dh = (self.levels[level] - pref_m).abs();
         1000 + (self.band_cost as f64 * dh / self.spec.band_m).round() as u64
     }
 
@@ -733,7 +766,7 @@ fn smooth(f: &AirField<'_>, wp: &[[f64; 3]], spec: &HeliSpec) -> Vec<AirPoint> {
     finish_points(pts, spec)
 }
 
-fn finish_points(pts: Vec<([f64; 3], AirPointKind)>, spec: &HeliSpec) -> Vec<AirPoint> {
+pub(crate) fn finish_points(pts: Vec<([f64; 3], AirPointKind)>, spec: &HeliSpec) -> Vec<AirPoint> {
     let mut out: Vec<AirPoint> = Vec::with_capacity(pts.len());
     let mut yaw = 0.0;
     let mut t = 0.0;
