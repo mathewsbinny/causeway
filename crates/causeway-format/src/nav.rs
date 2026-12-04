@@ -1,13 +1,14 @@
 //! `.cwnav`: the baked navigation world (docs/06-format.md, section 3).
 //!
-//! Chunks (canonical order): `CLAS`, `PART`, `TILE`, `TCAC`, `HPA0` (since 1.1, round CW3), `META`. Readers skip
-//! chunks they do not know (the later rounds' `WATR`, `AIRF`, `XLNK`, `TACT`); a different file major version is
-//! refused.
+//! Chunks (canonical order): `CLAS`, `PART`, `TILE`, `TCAC`, `HPA0` (since 1.1, round CW3), `AIRF` (the air layer,
+//! round CW8; written only when the scene has air classes), `META`. Readers skip chunks they do not know (the later
+//! rounds' `WATR`, `XLNK`, `TACT`); a different file major version is refused.
 //!
 //! `TILE` records hold one navmesh tile per (layer, tx, ty), stored raw so they are read in place from the mapped
 //! file. `TCAC` records hold the tile cache (pre-filter spans with part tags), compressed with `CWLZ1`, decoded
 //! only when a tile is rebuilt.
 
+use crate::air::{AIRF, AirData, AirView};
 use crate::common::{
     AgentClass, CLAS, DestructionGraph, DestructionView, META, PART, check_classes, decode_meta, encode_array,
     encode_meta, record_array,
@@ -165,6 +166,9 @@ pub enum LinkKind {
     Breach = 4,
     /// Door.
     Door = 5,
+    /// Parachute: from an air class's drop point down onto the ground mesh (round CW8; made at run time by
+    /// `causeway_runtime::air`, never stored in a `TILE`).
+    Parachute = 6,
 }
 
 impl LinkKind {
@@ -176,6 +180,7 @@ impl LinkKind {
             3 => Self::Drop,
             4 => Self::Breach,
             5 => Self::Door,
+            6 => Self::Parachute,
             _ => return None,
         })
     }
@@ -187,6 +192,7 @@ impl LinkKind {
             Self::Drop => "drop",
             Self::Breach => "breach",
             Self::Door => "door",
+            Self::Parachute => "parachute",
         }
     }
 }
@@ -374,7 +380,9 @@ impl<'a> NavTileView<'a> {
             }
         }
         for l in v.links.iter() {
-            if LinkKind::from_u8(l.kind).is_none() || l.flags & !(LINK_BIDIR | LINK_INACTIVE) != 0 {
+            if matches!(LinkKind::from_u8(l.kind), None | Some(LinkKind::Parachute))
+                || l.flags & !(LINK_BIDIR | LINK_INACTIVE) != 0
+            {
                 return Err(bad("link kind or flags"));
             }
         }
@@ -609,6 +617,8 @@ pub struct NavData {
     pub cache: Vec<OwnedTileRecord>,
     /// The abstract graph (`HPA0`, written when not empty).
     pub hpa: HpaData,
+    /// The air layer (`AIRF`, written when not empty).
+    pub air: AirData,
     /// Provenance.
     pub meta: Vec<(String, String)>,
 }
@@ -623,6 +633,9 @@ impl NavData {
         w.add(TCAC, 1, 0, write_tile_set(&self.cache));
         if !self.hpa.is_empty() {
             w.add(HPA0, 1, 0, self.hpa.encode());
+        }
+        if !self.air.is_empty() {
+            w.add(AIRF, 1, 0, self.air.encode());
         }
         w.add(META, 1, 0, encode_meta(&self.meta));
         w.finish()
@@ -644,6 +657,8 @@ pub struct NavView<'a> {
     pub cache: TileSet<'a>,
     /// The abstract graph, if the file has one.
     pub hpa: Option<HpaView<'a>>,
+    /// The air layer, if the file has one.
+    pub air: Option<AirView<'a>>,
 }
 
 impl<'a> NavView<'a> {
@@ -680,10 +695,24 @@ impl<'a> NavView<'a> {
             }
             None => None,
         };
+        let air = match container.chunk(AIRF) {
+            Some(c) => {
+                c.require_major(1)?;
+                Some(AirView::parse(c)?)
+            }
+            None => None,
+        };
         if let Some(m) = container.chunk(META) {
             decode_meta(m)?;
         }
-        let v = Self { container, classes, parts, tiles, cache, hpa };
+        let v = Self { container, classes, parts, tiles, cache, hpa, air };
+        if let Some(a) = &v.air {
+            for k in a.classes.iter() {
+                if !v.classes.iter().any(|c| c.id == k.class && c.layer == k.layer && c.domain == k.domain) {
+                    return Err(malformed(AIRF, "air class not in CLAS"));
+                }
+            }
+        }
         for r in v.tiles.iter() {
             if r.payload_version != NAV_TILE_VERSION || r.codec != crate::tiles::CODEC_NONE {
                 return Err(malformed(TILE, "tile payload version or codec"));
@@ -732,6 +761,7 @@ impl<'a> NavView<'a> {
             tiles: self.tiles.iter().map(|r| r.to_owned_record()).collect(),
             cache: self.cache.iter().map(|r| r.to_owned_record()).collect(),
             hpa: self.hpa.map(|h| h.to_owned_data()).unwrap_or_default(),
+            air: self.air.map(|a| a.to_owned_data()).unwrap_or_default(),
             meta: self.meta(),
         }
     }

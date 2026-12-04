@@ -310,6 +310,73 @@ a small fraction of the level. So:
 - **SVO:** kept behind the same `AirLayer` trait for a map with real free-space obstacles (a carrier's island is
   still ground-attached: floor field handles it). Decide in CW8 with a measurement, not now.
 
+### 3.7.1 As built (round CW8): the air layer
+
+`causeway_build::air` (`field.rs`, `sites.rs`, `measure.rs`) bakes the `AIRF` chunk (doc 06, 6.3.5);
+`causeway_runtime::air` (`field.rs`, `heli.rs`, `dubins3.rs`, `plane.rs`, `links.rs`) plans on it. Tests in
+`causeway-format/tests/air.rs` and `causeway-build/tests/air.rs` over the air scenes of `causeway_build::acorpus`
+(`air_valley`: beach, a ridge with a pass, a ravine, a 70 m tower, a bridge, a hangar roof, a helipad, an airstrip
+with an aeroplane spawner, spawns and objectives for two teams; `air_open`: no sites, no infantry); goldens in
+`goldens/air.txt` (recorded on x86_64, checked on i686); timings with `cwabench`.
+
+- **Flight field (per air class, on its own grid):** every scene triangle (terrain, collision, water surface) is
+  clipped to each cell square (Sutherland-Hodgman) and the clipped polygon's highest corner kept; heights rounded
+  *up* to a 100 mm quantum. The top is grown by the clearance radius (a disc as per-row sliding-window maxima),
+  raised by the vertical clearance, and held at or above the base floor (sea level + sea clearance, or the
+  clearance over the lowest solid). Tiles whose cells are all empty are not stored. Rows are baked in parallel;
+  the bytes are the same for any thread count (tested; MP_005 1 vs 4 threads identical).
+- **Class parameters:** rotary wing: 2 m cells, clearance radius max(class radius, 10 m) [E], vertical 5 m [E],
+  margin 300 m [B: BF1943 airnav], sea clearance 5 m, ceiling 200 m over the highest top [E]. Fixed wing: 4 m
+  cells, 25 m / 10 m [B], margin 600 m [B], sea clearance 30 m, ceiling + 600 m. No DICE BFBC2 helicopter flight
+  data was read: helicopter speeds and clearances are estimates [E]; BFBC2 has no fixed wing, so the aeroplane is
+  BF1943's (turn radius 150 m, climb 0.12 m/m, cruise 60 m [B]; 36.1 m/s, flight-path angle 0.2 [E]).
+- **Spots, lanes, drops:** helipad / deck / airstrip sites first, then a 16 m lattice of open ground (top flat
+  within 1 m over a 15 m radius, not water) with greedy 60 m spacing. Lanes: airnav1943's `choose_lane` ported
+  (take-off run 120 m, length and start candidates, centre line clear 40 m past and 2 m across, rise 0.5 m, wing
+  half-span 6 m, lift-off at 85 m, support drop 3.5 m, climb-out 300 m, approach 400 m); a take-off and a landing
+  lane per airstrip / deck site or spawner of the class; without one, an air entry per team (outside the field on
+  the team's side, heading to the centre). Drops: every objective plus each team's spawn nearest its centroid
+  (radius 30 m, exit 30 m over the ground for helicopters, 60 m for aeroplanes [E]).
+- **Helicopter A*:** state (8 m block, 10 m band over the block's floor, 24 bands). Moves: one band up or down in
+  place; to each of 8 neighbours at band -1 / 0 / +1 or "hold altitude", valid when the move's mid height clears
+  the floors of the blocks it touches (both side blocks on diagonals). Integer costs: horizontal millimetres x
+  (1000 + band cost x |band - preferred|) / 1000, climb 2.0 and descent 0.5 per vertical millimetre.
+  **Threat knob:** threatened prefers band 0 with band cost 250 per mille, transit band 4 (40 m) with 60 per mille.
+  Heuristic weight 1.5 (a plan costs at most 1.5 x the optimum): on MP_005, 50 routes, weight 1.0 gave a median
+  of 13.4 ms, p95 107 ms and 2 routes over the expansion cap; 1.5 gave 0.44 ms / 10.6 ms / 0 failures; 2.0
+  0.21 ms / 1.5 ms but the threatened routes rose from 11 m to 21 m over the floor (transit 36 / 28 / 27 m).
+  Time-sliced (`HeliPlanner::step(budget)`; any budget split gives the same plan). Smoothing: string pulling
+  against the fine floor, a shortcut taken only if it stays no higher over the floor than the search's points it
+  replaces plus one band (else a threatened route would bridge valleys and match transit), then a centripetal
+  Catmull-Rom spline sampled every 4 m, samples raised onto the floor (a span that still cuts the floor is flown
+  straight). Start or goal below the floor = vertical take-off / landing (`TakeOff`, `Hover`, `Land` points).
+- **Fixed wing:** a cruise surface on 64 m blocks (the floor's block maximum + 60 m, climb-limited to 0.12 m/m by
+  exact max-propagation from the highest blocks, BF1943 airnav's envelope), A* over 8 + 8 knight moves, string
+  pulling, then a **Dubins-airplane** chain: a 2-D Dubins curve with a constant flight-path angle, whole helical
+  turns added at the start (climb) or end (descent) when the height change is beyond the angle's reach (the
+  high-altitude case of Chitsaz and LaValle). The medium-altitude case and radius stretching are not implemented:
+  paths are feasible and at most one turn longer than the optimum. A curve under the floor lifts its end (up to 4
+  times), then a midpoint is put back; remaining violations are counted (0 on MP_005 / MP_006). Take-off: roll,
+  `TakeOff`, climb-out (`Approach`); landing: `Approach` to the lane's outer point, touchdown, roll-out; an attack
+  run ends on a given heading; loiter = a circle of the turn radius sampled every 10 m.
+- **Links to the ground:** `parachute_links` snaps each drop zone onto the foot class's mesh (`LinkStart` in the
+  air, `LinkEnd` on the mesh, link kind 6 `parachute`; `ParachuteLink::then` prepends them to the ground leg);
+  `parachute_at` jumps from any point with a drift cone of 0.3 m per metre of fall (none over water); descent 5 m/s
+  [E]. `pickup_points`: landing spots with the infantry mesh within reach.
+- **Measured (release, one thread unless said):** MP_005 (helicopter class from the scene, the aeroplane added
+  with `--add-plane`): air bake 1.3-1.7 s (helicopter alone 874 ms, 284 ms on 4 threads), `AIRF` 4.0 MB (311
+  tiles, 1.82 M cells, 97 spots, 2 air entries, 10 drops); helicopter layer 6 ms, 50 / 50 routes, plan median
+  0.7 ms, p95 21 ms, max 144 ms, threatened 15 m / transit 29 m mean over the floor; aeroplane layer 3 ms, 50 / 50,
+  median 0.22 ms, p95 0.64 ms. MP_006: air bake 2.3 s, `AIRF` 5.9 MB; helicopter median 4.3 ms, p95 185 ms, max
+  521 ms (threatened 17 m / transit 39 m); aeroplane median 0.48 ms, p95 1.6 ms. Full `cwtool bake` of MP_005 with
+  the air layer, 4 threads: 37.6 s, 317 MB.
+- **SVO decision: not needed.** `measure_overhangs` counts, from the tile cache, columns with a gap of at least
+  2 m between solids, cells where such a gap is a flyable passage (the class height + twice the vertical
+  clearance) and what survives eroding those cells by the clearance radius. MP_005: helicopter 3,312 of 495 k cells
+  overhang (0.67 %), 43 passage cells, **0 usable**; aeroplane 729 / 2 / 0. MP_006: helicopter 5,706 / 712 / 0,
+  aeroplane 1,205 / 11 / 0. Every under-space is narrower than the clearance disc, so the 2.5-D field loses no
+  route on these levels; an SVO stays deferred behind the same layer for a level that measures otherwise.
+
 ## 3.8 The multimodal graph and planner (kept, refined)
 
 - **Nodes**: the per-class HPA* abstract nodes, plus **transition nodes**: `Board` (a vehicle seat's entry point;

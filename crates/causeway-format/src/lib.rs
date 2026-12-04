@@ -16,6 +16,7 @@
 //! Versioning: a file whose major version differs is refused ([`container::FormatError::MajorVersion`]); a newer
 //! minor version is read. Unknown chunks are skipped (and kept by [`container::ContainerWriter::from_container`]).
 
+pub mod air;
 pub mod common;
 pub mod container;
 pub mod debug;

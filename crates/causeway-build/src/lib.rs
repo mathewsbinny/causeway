@@ -5,10 +5,13 @@
 //! ([`pipeline`]: filters, compact heightfield, erosion, watershed regions, contours, polygons, detail, BV trees;
 //! round CW2), off-mesh links ([`links`]), a navmesh inspector for tests and goldens ([`inspect`]), the synthetic
 //! corpus ([`corpus`]; the vehicle scenes of CW6 in [`vcorpus`]) and the golden ratchet ([`golden`]). Vehicle
-//! planning itself is in causeway-runtime (`vehicle`); boats and air are CW7-CW8.
+//! planning itself is in causeway-runtime (`vehicle`); the air layer's bake ([`air`]: flight fields, landing spots,
+//! lanes, drop zones, the overhang measurement; round CW8) with its test scenes in [`acorpus`]; boats are CW7.
 //!
 //! The only external dependency is `rayon`, behind the `parallel` feature; the bytes are the same either way.
 
+pub mod acorpus;
+pub mod air;
 pub mod bake;
 pub mod corpus;
 pub mod golden;

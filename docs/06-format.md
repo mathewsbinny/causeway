@@ -125,8 +125,9 @@ and state exist, reserved fields zero.
 | `TILE` | tile set (6.4), records raw | navmesh tiles, read in place | CW1 format, filled by CW2 |
 | `TCAC` | tile set (6.4), records `CWLZ1` | tile cache: rasterised spans with part tags | CW1 |
 | `HPA0` | 6.3.4 | abstract graph for HPA* (written when there are navmesh tiles; before `META`) | CW3 |
+| `AIRF` | 6.3.5 | air layer: flight fields, landing spots, lanes, drop zones (written when the scene has air classes; after `HPA0`, before `META`) | CW8 |
 | `META` | 6.4.3 | provenance, no clocks | CW1 |
-| `WATR`, `AIRF`, `XLNK`, `TACT` | reserved ids | water layer, flight field, transitions, tactical layer | CW7-CW11 |
+| `WATR`, `XLNK`, `TACT` | reserved ids | water layer, transitions, tactical layer | CW7-CW11 |
 
 ### 6.3.1 Navmesh tile payload (`TILE` record, payload version 1)
 
@@ -194,6 +195,8 @@ Area ids: 0 not walkable (too steep, no-nav, ladder geometry), 1 ground, 2 walk-
 `FNV-1a-128("causeway-bake\0" || len64 || baker version || len64 || scene file bytes)` with
 `BAKER_VERSION = "causeway-build <crate version> navmesh-1 hpa-1"` (CW1: `raster-1`; CW2: `navmesh-1`). The scene bytes hold the classes and bake settings,
 so the hash covers scene + settings + baker. The algorithm tag is bumped whenever the baker's output bytes change.
+A scene with air classes (CW8) adds the air tag after the baker version (`... || len64 || "air-1" || len64 || scene
+bytes`); ground-only scenes hash as before, so their goldens did not change.
 
 ### 6.3.4 Abstract graph (`HPA0`, chunk version 1.0, since file 1.1)
 
@@ -222,6 +225,29 @@ owner_dy, owner_dx, ord).
 Validated at open: canonical layout, contiguous class ranges, edge vertices in range and sorted, known kinds and
 flags, reserved fields zero, owner offsets only on links; at load the run time checks every entrance against the
 tiles (tile present, polygon index in range) and that every edge joins two vertices of one tile.
+
+### 6.3.5 Air layer (`AIRF`, chunk version 1.0, round CW8)
+
+Payload: a 16-byte header (`class_count`, `spot_count`, `lane_count`, `drop_count`; u32 each), four sections at
+16-byte boundaries, then a tile set (6.4.0) of field tiles keyed by (class layer, tx, ty), records raw, payload
+version 1:
+
+| Section | Record |
+|---|---|
+| classes | `AirClassRec` (64 B): `class u16, layer u16, domain u8 (3 rotary, 4 fixed wing), flags u8, tile_cells u16, cell_mm u32, quantum_mm u32, origin_mm [i32; 3], tx0 i32, ty0 i32, tiles_x u32, tiles_y u32, clear_r_mm u32, clear_v_mm u32, empty_floor u16, reserved u16, ceiling_mm i32, reserved u32`, sorted by class |
+| spots | `AirSpot` (32 B): `kind u8 (0 helipad, 1 open ground, 2 deck, 3 airstrip), flags u8, class u16, id u32, pos [i32; 3]` (world mm, the touchdown point), `radius_mm u32, yaw_cdeg i32, reserved u32` |
+| lanes | `AirLane` (48 B): `kind u8 (0 take-off, 1 landing, 2 air entry), flags u8 (1 clear, 2 carried, 4 turned), team u8, reserved u8, class u16, reserved u16, site u32 (u32::MAX for air entries), start, end, outer [i32; 3]` (world mm; outer = climb-out point, approach point, or the start again) |
+| drops | `AirDrop` (32 B): `kind u8 (0 objective, 1 spawn), team u8, class u16, id u32 (seed), ground [i32; 3], radius_mm u32, exit_agl_mm u32, reserved u32` |
+
+A field tile: `AirTileHeader` (16 B: `class u16, reserved u16, tx i32, ty i32, cells u16, reserved u16`), then
+`top` (u16 per cell), `floor` (u16 per cell) and `flags` (u8 per cell: 1 water, 2 terrain), each section at a
+16-byte boundary, cells row by row (x fastest). Heights are `quantum_mm` steps above `origin_mm[2]`; `top` 0 means
+no solid. A tile that is not stored has top 0 and floor `empty_floor` in every cell.
+
+Validated at open: canonical layout and exact length, classes sorted and each one an air class of `CLAS` with the
+same layer and domain, spots / lanes / drops naming a listed class with known kinds and flags and zero reserved
+fields, tiles inside their class's tile range with the class's size and class id. Link kind 6 (`parachute`) exists
+for run-time waypoints from the air layer; it is refused inside navmesh tiles.
 
 ## 6.4 Shared layouts
 
@@ -285,5 +311,9 @@ table: deterministic on every platform.
   refused, malformed contents with valid checksums refused, unknown chunks skipped and kept, major / minor version
   rules, 16-byte alignment of chunks, records and tile sections, the codec (property test with a fixed seed,
   corrupt and truncated blocks never panic), corpus loading, hot-swap with revisions.
+- `goldens/air.txt` (CW8): per air scene the `AIRF` hash and counts and a hash of fixed helicopter and aeroplane
+  plans; recorded on x86_64, checked on i686 (`tests/air.rs`). `cwabench [<file.cwscene>] [--nav <file.cwnav>]
+  [--add-plane] [--pairs N] [--seed S] [--threads N] [--weight W] [--plan-cell M] [--threat-cost C]`: air bake and
+  plan timings, the overhang measurement with `--nav`.
 - `scripts/ci.ps1`: fmt, clippy `-D warnings`, the tests on x86_64, the parallel feature, and the run-time crates'
   tests on `i686-pc-windows-msvc`.

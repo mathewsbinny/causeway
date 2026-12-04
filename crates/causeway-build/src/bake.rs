@@ -5,7 +5,7 @@
 //! leader's (and whose origin is the same) joins its group and reads the leader's cache tiles at its own coarser
 //! cells ([`crate::pipeline::field::downsample`]), so the expensive rasterisation runs once (docs/03-techniques.md
 //! 3.1). Every class then builds its navmesh tiles with [`crate::pipeline::tile_from_cache`] and gets its links
-//! ([`crate::links`]). Boats and aircraft are later rounds (CW7, CW8).
+//! ([`crate::links`]). Air classes get the air layer (`AIRF`, [`crate::air`], round CW8); boats are CW7.
 //!
 //! Deterministic: tiles are processed in (ty, tx) order and written sorted by (layer, ty, tx), all inputs are read
 //! in file order, no hash maps feed the output, and `META` holds no clocks. The parallel path (feature `parallel`)
@@ -188,7 +188,7 @@ fn tile_jobs(g: &Grid, tris: &[Tri]) -> Vec<((i32, i32), Vec<u32>)> {
 }
 
 /// Map `f` over `items` on `threads` workers (rayon with the `parallel` feature), results in item order.
-fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
+pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
     #[cfg(feature = "parallel")]
     if threads > 1 {
         use rayon::prelude::*;
@@ -370,6 +370,13 @@ pub fn bake(scene_bytes: &[u8], opts: BakeOptions) -> Result<(Vec<u8>, BakeRepor
     report.hpa_entrances = nav.hpa.entrances.len() as u64;
     report.hpa_edges = nav.hpa.edges.len() as u64;
     meta.push(("report".to_string(), report.line()));
+    // The air layer (round CW8): only scenes with air classes get it, and only their source hash carries its tag.
+    let (air, air_report) = crate::air::bake_air(&s, opts.threads);
+    if !air.is_empty() {
+        nav.air = air;
+        nav.source_hash = crate::air::source_hash(scene_bytes);
+        meta.push(("air_report".to_string(), air_report.line()));
+    }
     nav.meta = meta;
     Ok((nav.to_bytes(), report))
 }

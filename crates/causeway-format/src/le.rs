@@ -109,8 +109,8 @@ macro_rules! plain_record {
         }
     )*};
 }
-// Plain scalars and vectors used as records: indices, quantised vertices, float vertices, triangles.
-plain_record!(u16, u32, [u16; 3], [u32; 3], [f32; 3]);
+// Plain scalars and vectors used as records: indices, quantised vertices, float vertices, triangles, flags.
+plain_record!(u8, u16, u32, [u16; 3], [u32; 3], [f32; 3]);
 
 /// A bounds-checked view of `len` consecutive records of type `T`, read in place.
 #[derive(Clone, Copy, Debug)]
