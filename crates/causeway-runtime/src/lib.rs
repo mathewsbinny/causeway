@@ -38,6 +38,7 @@ pub mod mesh;
 pub mod query;
 pub mod vehicle;
 pub mod walls;
+pub mod water;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;

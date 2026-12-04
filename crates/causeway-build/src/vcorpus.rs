@@ -75,11 +75,22 @@ pub fn narrow_bridge() -> Scene {
         }
     });
     b.add_water(1, WaterKind::River, [23.0, 0.0], [41.0, 46.0], -1.0);
-    // A deck flush with the banks (no steps: the vehicle layers round span tops up to their 0.2 m cell height, so a
-    // 0.2 m step can read as 0.4 m, above their 0.35 m climb; CW2's behaviour, recorded in round CW6's results).
+    // A deck flush with the banks (until round CW7 the vehicle layers rounded span tops up to their 0.2 m cell height,
+    // so a 0.2 m step read as 0.4 m; the climb test now uses the fine heights: see `kerbs`).
     b.add_box([22.2, 19.2, -0.3], [42.0, 27.0, 0.0], PieceKind::Static);
     b.add_box([22.2, 19.2, 0.0], [42.0, 19.35, 1.0], PieceKind::Static);
     b.add_box([22.2, 26.85, 0.0], [42.0, 27.0, 1.0], PieceKind::Static);
+    b.scene
+}
+
+/// Flat ground (60 x 40 m) with two 14 x 20 m platforms: a 0.2 m kerb (x 10 .. 24) and a 0.5 m step (x 36 .. 50).
+/// A light vehicle (0.35 m climb) drives onto the first, not the second; a heavy vehicle (0.6 m) onto both (round
+/// CW7's fix of the vehicle layers' step rounding; not in [`NAMES`]).
+pub fn kerbs() -> Scene {
+    let mut b = SceneBuilder::new("v_kerbs");
+    flat(&mut b, 60, 40);
+    b.add_box([10.0, 10.0, -0.5], [24.0, 30.0, 0.2], PieceKind::Static);
+    b.add_box([36.0, 10.0, -0.5], [50.0, 30.0, 0.5], PieceKind::Static);
     b.scene
 }
 

@@ -11,12 +11,14 @@
 //! bot waits for), of every window, the whole route's planning time, expansions, windows per route and how many
 //! routes reached their goal (and, for the others, why they stopped and how far from the goal; `--verbose` prints
 //! each such route's windows). The options after the first line override the planner's options and the spec's
-//! lattice for experiments. Without a file the `long_road` vehicle scene is baked and used.
+//! lattice for experiments. Without a file the `long_road` vehicle scene is baked and used. A boat class (round CW7)
+//! defaults to the `rhib` spec and `VehiclePlanOptions::boat`.
 
 use std::process::ExitCode;
 use std::time::Instant;
 
 use causeway_build::{BakeOptions, bake, vcorpus};
+use causeway_format::Domain;
 use causeway_runtime::vehicle::fmath::PI;
 use causeway_runtime::vehicle::{Pose, Status, VehiclePlanOptions, VehiclePlanner, VehicleSpec};
 use causeway_runtime::{AgentClassId, World};
@@ -50,7 +52,25 @@ fn run(args: &[String]) -> Result<(), String> {
     let routes = num("--routes", 50)? as usize;
     let class = AgentClassId(num("--class", 1)? as u16);
     let seed = num("--seed", 1)?;
-    let spec_name = opt("--spec").unwrap_or_else(|| if class.0 == 2 { "tank".into() } else { "jeep".into() });
+    let file = args.first().filter(|a| !a.starts_with("--")).cloned();
+    let bytes = match &file {
+        Some(p) => std::fs::read(p).map_err(|e| format!("{p}: {e}"))?,
+        None => bake(&vcorpus::long_road().to_bytes(), BakeOptions::default()).map_err(|e| e.to_string())?.0,
+    };
+    let t = Instant::now();
+    let w = World::load(&bytes).map_err(|e| e.to_string())?;
+    println!("load {:.1} ms, {} bytes", t.elapsed().as_secs_f64() * 1000.0, bytes.len());
+    // A boat class (round CW7) plans with DICE's patrol boat and the boat options by default.
+    let boat = w.class(class).is_some_and(|c| Domain::from_u8(c.domain) == Some(Domain::Boat));
+    let spec_name = opt("--spec").unwrap_or_else(|| {
+        if boat {
+            "rhib".into()
+        } else if class.0 == 2 {
+            "tank".into()
+        } else {
+            "jeep".into()
+        }
+    });
     let mut spec = VehicleSpec::by_name(&spec_name).ok_or(format!("unknown spec {spec_name}"))?;
     if let Some(v) = opt("--pitch") {
         spec.kind.pitch = v.parse::<f64>().map_err(|e| e.to_string())?;
@@ -61,7 +81,7 @@ fn run(args: &[String]) -> Result<(), String> {
     if let Some(v) = opt("--radius") {
         spec.kind.radius = v.parse::<f64>().map_err(|e| e.to_string())?;
     }
-    let mut opts = VehiclePlanOptions::default();
+    let mut opts = if boat { VehiclePlanOptions::boat() } else { VehiclePlanOptions::default() };
     if let Some(v) = opt("--margin") {
         opts.margin = Some(v.parse::<f64>().map_err(|e| e.to_string())?);
     }
@@ -77,14 +97,6 @@ fn run(args: &[String]) -> Result<(), String> {
     if let Some(h) = opt("--horizon") {
         opts.horizon_m = h.parse::<f64>().map_err(|e| e.to_string())?;
     }
-    let file = args.first().filter(|a| !a.starts_with("--")).cloned();
-    let bytes = match &file {
-        Some(p) => std::fs::read(p).map_err(|e| format!("{p}: {e}"))?,
-        None => bake(&vcorpus::long_road().to_bytes(), BakeOptions::default()).map_err(|e| e.to_string())?.0,
-    };
-    let t = Instant::now();
-    let w = World::load(&bytes).map_err(|e| e.to_string())?;
-    println!("load {:.1} ms, {} bytes", t.elapsed().as_secs_f64() * 1000.0, bytes.len());
     let polys = w.polys(class);
     println!("class {}: {} polys, spec {} (kind {:?})", class.0, polys.len(), spec.name, spec.kind.kind);
     if polys.is_empty() {

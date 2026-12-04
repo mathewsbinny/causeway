@@ -28,6 +28,8 @@ const TOP: i32 = 1 << 24;
 pub struct CSpan {
     /// Floor height, cell heights above the field's `origin_z`.
     pub y: i32,
+    /// Floor height in the rasterising class's cell heights above `origin_z * sub` (the climb test's height).
+    pub yf: i32,
     /// Clearance above the floor, cell heights (capped).
     pub h: i32,
     /// Area id ([`AREA_NULL`] once filtered or eroded away).
@@ -93,6 +95,8 @@ impl Compact {
 struct Solid {
     smin: i32,
     smax: i32,
+    bot_f: i32,
+    top_f: i32,
     area: u8,
     part: u16,
 }
@@ -103,10 +107,10 @@ fn merge_column(p: &ClassParams, spans: &[super::field::FieldSpan], out: &mut Ve
         if s.area == AREA_WATER_SURFACE {
             water.push(s.smax);
         } else {
-            v.push(Solid { smin: s.smin, smax: s.smax, area: s.area, part: s.part });
+            v.push(Solid { smin: s.smin, smax: s.smax, bot_f: s.bot_f, top_f: s.top_f, area: s.area, part: s.part });
         }
     }
-    v.sort_unstable_by_key(|s| (s.smin, s.smax, s.part, s.area));
+    v.sort_unstable_by_key(|s| (s.smin, s.smax, s.part, s.area, s.top_f, s.bot_f));
     for s in v {
         if let Some(last) = out.last_mut()
             && s.smin <= last.smax
@@ -116,9 +120,11 @@ fn merge_column(p: &ClassParams, spans: &[super::field::FieldSpan], out: &mut Ve
                 core::cmp::Ordering::Less => (last.area, last.part),
                 core::cmp::Ordering::Equal => (s.area.max(last.area), s.part.min(last.part)),
             };
-            last.area = if (s.smax - last.smax).abs() <= p.climb { s.area.max(last.area) } else { top_area };
+            last.area = if (s.top_f - last.top_f).abs() <= p.climb_f { s.area.max(last.area) } else { top_area };
             last.part = top_part;
             last.smax = last.smax.max(s.smax);
+            last.top_f = last.top_f.max(s.top_f);
+            last.bot_f = last.bot_f.min(s.bot_f);
             continue;
         }
         out.push(s);
@@ -148,11 +154,11 @@ pub fn build(p: &ClassParams, f: &SpanField) -> Compact {
             if let Some((pw, pa, ptop)) = prev
                 && !walkable
                 && pw
-                && (s.smax - ptop).abs() <= p.climb
+                && (s.top_f - ptop).abs() <= p.climb_f
             {
                 s.area = pa;
             }
-            prev = Some((walkable, s.area, s.smax));
+            prev = Some((walkable, s.area, s.top_f));
         }
         solids.extend_from_slice(&col_buf);
         scols.push(solids.len() as u32);
@@ -176,6 +182,7 @@ pub fn build(p: &ClassParams, f: &SpanField) -> Compact {
                     continue;
                 }
                 let bot = s.smax;
+                let botf = s.top_f;
                 let top = col.get(j + 1).map_or(TOP, |t| t.smin);
                 let clear = top - bot;
                 let flags = if clear >= p.stand {
@@ -187,37 +194,42 @@ pub fn build(p: &ClassParams, f: &SpanField) -> Compact {
                 } else {
                     continue;
                 };
-                // Ledge and steepness (Recast's rcFilterLedgeSpans).
+                // Ledge and steepness (Recast's rcFilterLedgeSpans), on the fine heights. The water layer has no
+                // ledges: its edge is the shore, eroded by the class radius.
                 let mut minh = TOP;
-                let (mut asmin, mut asmax) = (bot, bot);
+                let (mut asmin, mut asmax) = (botf, botf);
                 for d in 0..4 {
+                    if p.water.is_some() {
+                        break;
+                    }
                     let (nx, ny) = (x + DX[d], y + DY[d]);
                     if nx < 0 || ny < 0 || nx >= n || ny >= n {
-                        minh = minh.min(-p.climb - bot);
+                        minh = minh.min(-p.climb_f - botf);
                         continue;
                     }
                     let ncol = scol(nx, ny);
                     let nbot = -p.climb;
                     let ntop = ncol.first().map_or(TOP, |t| t.smin);
                     if top.min(ntop) - bot.max(nbot) > min_h {
-                        minh = minh.min(nbot - bot);
+                        minh = minh.min(-p.climb_f - botf);
                     }
                     for (k, ns) in ncol.iter().enumerate() {
                         let nbot = ns.smax;
                         let ntop = ncol.get(k + 1).map_or(TOP, |t| t.smin);
                         if top.min(ntop) - bot.max(nbot) > min_h {
-                            minh = minh.min(nbot - bot);
-                            if (nbot - bot).abs() <= p.climb {
-                                asmin = asmin.min(nbot);
-                                asmax = asmax.max(nbot);
+                            let dz = ns.top_f - botf;
+                            minh = minh.min(dz);
+                            if dz.abs() <= p.climb_f {
+                                asmin = asmin.min(ns.top_f);
+                                asmax = asmax.max(ns.top_f);
                             }
                         }
                     }
                 }
                 // The spread test is a slope proxy; classes with the gradient slope check use that instead (with a
                 // one-cell step any slope would trip it).
-                let steep = p.slope_tan_milli.is_none() && asmax - asmin > p.climb;
-                if minh < -p.climb || steep {
+                let steep = p.slope_tan_milli.is_none() && p.water.is_none() && asmax - asmin > p.climb_f;
+                if minh < -p.climb_f || steep {
                     continue;
                 }
                 // Water depth: the highest surface in the open space above the floor.
@@ -229,7 +241,15 @@ pub fn build(p: &ClassParams, f: &SpanField) -> Compact {
                     }
                     area = AREA_SHALLOW;
                 }
-                spans.push(CSpan { y: bot, h: clear.min(0xFFFF), area, flags, part: s.part, con: [NOT_CONNECTED; 4] });
+                spans.push(CSpan {
+                    y: bot,
+                    yf: botf,
+                    h: clear.min(0xFFFF),
+                    area,
+                    flags,
+                    part: s.part,
+                    con: [NOT_CONNECTED; 4],
+                });
             }
             cells.push(spans.len() as u32);
         }
@@ -249,7 +269,7 @@ pub fn build(p: &ClassParams, f: &SpanField) -> Compact {
                         let o = &ch.spans[k];
                         let bot = s.y.max(o.y);
                         let top = (s.y + s.h).min(o.y + o.h);
-                        if top - bot >= min_h && (o.y - s.y).abs() <= p.climb {
+                        if top - bot >= min_h && (o.yf - s.yf).abs() <= p.climb_f {
                             ch.spans[i].con[d] = k as u32;
                             break;
                         }
@@ -266,11 +286,11 @@ pub fn build(p: &ClassParams, f: &SpanField) -> Compact {
             for (dn, dp) in [(0usize, 2usize), (3, 1)] {
                 let (a, b) = (ch.nei(i, dn), ch.nei(i, dp));
                 let (dz, dist) = match (a, b) {
-                    (Some(a), Some(b)) => ((ch.spans[b].y - ch.spans[a].y).abs(), 2),
-                    (Some(o), None) | (None, Some(o)) => ((ch.spans[o].y - s.y).abs(), 1),
+                    (Some(a), Some(b)) => ((ch.spans[b].yf - ch.spans[a].yf).abs(), 2),
+                    (Some(o), None) | (None, Some(o)) => ((ch.spans[o].yf - s.yf).abs(), 1),
                     (None, None) => continue,
                 };
-                if dz as i64 * p.cell_h_mm as i64 * 1000 > dist as i64 * p.cell_mm as i64 * tan {
+                if dz as i64 * p.fine_h_mm as i64 * 1000 > dist as i64 * p.cell_mm as i64 * tan {
                     steep.push(i);
                     break;
                 }

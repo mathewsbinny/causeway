@@ -55,6 +55,20 @@ impl Default for VehiclePlanOptions {
     }
 }
 
+impl VehiclePlanOptions {
+    /// Options for boats on the water layer (round CW7): a longer horizon (160 m + 40 m slack, replan at 50 m: an 8 m
+    /// turning radius at up to 25 m/s needs room), a 24 m corridor band (3 turning radii) and shots within 80 m.
+    pub fn boat() -> Self {
+        Self {
+            horizon_m: 160.0,
+            slack_m: 40.0,
+            replan_m: 50.0,
+            hybrid: HybridParams { corridor_m: 24.0, shot_range: 80.0, ..HybridParams::default() },
+            ..Self::default()
+        }
+    }
+}
+
 /// A planned vehicle window.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VehiclePlan {

@@ -17,8 +17,8 @@ boats / air are next.
 | Crate | What | Dependencies |
 |---|---|---|
 | `causeway-format` | the on-disk containers, zero-copy views, the `CWLZ1` codec, JSON / OBJ debug export | none |
-| `causeway-build` | the baker (`cwtool`), the synthetic corpus, vehicle, steering and air scenes, the air bake (CW8), the goldens, `cwvbench`, `cwsbench`, `cwabench` | `causeway-runtime` (for `HPA0`), `rayon` behind `parallel` |
-| `causeway-runtime` | load a `.cwnav` in place, tile revisions, hot-swap; nearest, A*, funnel, raycast, cost overlays, HPA*, time-sliced planner; ground vehicle planning (CW6: lattice hybrid A*, shots, receding horizon, speed profiles); air (CW8: flight field, helicopter A* on altitude bands, Dubins-airplane, lanes, parachute links) | none |
+| `causeway-build` | the baker (`cwtool`), the synthetic corpus, vehicle, water, steering and air scenes, the water layer and its links (CW7), the air bake (CW8), the goldens, `cwvbench`, `cwsbench`, `cwabench` | `causeway-runtime` (for `HPA0`), `rayon` behind `parallel` |
+| `causeway-runtime` | load a `.cwnav` in place, tile revisions, hot-swap; nearest, A*, funnel, raycast, cost overlays, HPA*, time-sliced planner; ground vehicle planning (CW6: lattice hybrid A*, shots, receding horizon, speed profiles); boats on the water layer and its `WATR` transition links (CW7); air (CW8: flight field, helicopter A* on altitude bands, Dubins-airplane, lanes, parachute links) | none |
 | `causeway-steer` | steering: infantry follower, ORCA crowd with navmesh walls, ground and aircraft trackers, `SteerOutput` (CW10) | `causeway-format`, `causeway-runtime` |
 | `causeway-nemesis` | the bridge to nemesis (CW12; stubs) | the two above |
 

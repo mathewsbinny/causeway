@@ -14,7 +14,7 @@ use causeway_format::common::{AgentClass, NONE_U16, NONE_U32};
 use causeway_format::nav::{CacheSpan, CacheTile, CacheTileHeader, SPAN_INACTIVE, SpanPart};
 use causeway_format::scene::{PieceKind, SceneView};
 
-pub use causeway_format::nav::{AREA_GROUND, AREA_NULL, AREA_WALK_ONLY, AREA_WATER_SURFACE};
+pub use causeway_format::nav::{AREA_GROUND, AREA_NULL, AREA_WALK_ONLY, AREA_WATER_BLOCKER, AREA_WATER_SURFACE};
 
 /// The grid of one rasterisation group (the finest class's cell settings).
 #[derive(Clone, Copy, Debug)]
@@ -114,7 +114,8 @@ pub fn scene_tris(s: &SceneView<'_>, g: &Grid) -> Vec<Tri> {
             PieceKind::Static | PieceKind::Destructible => AREA_GROUND,
             PieceKind::WalkOnly => AREA_WALK_ONLY,
             PieceKind::NoNav | PieceKind::Ladder => AREA_NULL,
-            PieceKind::WaterBlocker => continue, // the water layer's business (CW7)
+            // Solid for boats only (round CW7): its own area id, never merged with other solids.
+            PieceKind::WaterBlocker => AREA_WATER_BLOCKER,
         };
         let part = if p.part == NONE_U32 { NONE_U16 } else { p.part as u16 };
         for t in p.tri_first..p.tri_first + p.tri_count {
@@ -124,7 +125,7 @@ pub fn scene_tris(s: &SceneView<'_>, g: &Grid) -> Vec<Tri> {
                 v,
                 part,
                 state: p.state,
-                area: area_of(&v, walk),
+                area: if walk == AREA_WATER_BLOCKER { walk } else { area_of(&v, walk) },
                 solid_below: false,
                 piece: pi as u32,
                 facing: facing(&v),
@@ -218,9 +219,14 @@ fn add_span(col: &mut Vec<RawSpan>, mut s: RawSpan, merge_cells: i32) {
     let mut i = 0;
     while i < col.len() {
         let c = &col[i];
-        // One source per merged span: the same (part, state), and water only with water.
-        let same_group =
-            c.state == s.state && c.part == s.part && (c.area == AREA_WATER_SURFACE) == (s.area == AREA_WATER_SURFACE);
+        // One source per merged span: the same (part, state), water markers only with water markers, water
+        // blockers only with water blockers (round CW7).
+        let group = |a: u8| match a {
+            AREA_WATER_SURFACE => 1,
+            AREA_WATER_BLOCKER => 2,
+            _ => 0,
+        };
+        let same_group = c.state == s.state && c.part == s.part && group(c.area) == group(s.area);
         if !same_group || c.smin > s.smax || c.smax < s.smin {
             i += 1;
             continue;

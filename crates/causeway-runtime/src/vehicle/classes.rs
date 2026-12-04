@@ -316,7 +316,7 @@ impl VehicleSpec {
     };
     /// rsnvhybrid's car unchanged (radius 4.5 m, reach 0.6 m), with the jeep's dynamics but no r(v) table.
     pub const CAR: Self = Self { name: "car", kind: KindSpec::CAR, turn_radius: &[], ..Self::JEEP };
-    /// rsnvhybrid's boat (for CW7's water layer); dynamics [E].
+    /// rsnvhybrid's boat unchanged (reach 2.2 m); dynamics [E]. BFBC2's patrol boat is [`Self::RHIB`].
     pub const BOAT: Self = Self {
         name: "boat",
         kind: KindSpec::BOAT,
@@ -332,8 +332,32 @@ impl VehicleSpec {
         turn_radius: &[],
     };
 
+    /// BFBC2's patrol boat (RHIB, `Objects/Vehicles/Sea/Pbl`; the `boat` class, round CW7) on rsnvhybrid's boat
+    /// lattice. DICE's data (prepared levels, `Pbl.xml`): the ten `VehicleExitPointComponentData` points lie at
+    /// +-4.4..4.5 m along the hull and +-2.5 m across, so the hull reaches about 4.5 m from its centre: reach 2.0 m
+    /// beyond the suite's 2.5 m class radius [O]. CW-RE2: the water jet's `MaxVelocity` is 0 (no cap) and the
+    /// gearbox holds ratios (5.0 / 3.2 / 2.3, reverse -3.2), so DICE gives no top speed: 25 m/s forward and 5.5 m/s
+    /// reverse are [E] (the PWC's capped jet, 80 km/h = 22.2 m/s, is the only DICE boat speed). Steering is a turnable
+    /// jet nozzle (yaw input x -45 deg) plus the hull's `NonEngineSteer` 45 between 45 and 70 km/h; no turning radius
+    /// derives from it, so rsnvhybrid's 8 m stays [E] and there is no r(v) table. Acceleration, braking and lateral
+    /// limits [E] (CW13 tunes them live).
+    pub const RHIB: Self = Self {
+        name: "rhib",
+        kind: KindSpec { reach: 2.0, ..KindSpec::BOAT },
+        v_max: 25.0,
+        v_reverse: 5.5,
+        accel: 3.0,
+        decel: 4.0,
+        lateral: 4.0,
+        slope_full_deg: 90.0,
+        slope_zero_deg: 90.0,
+        slope_min_factor: 1.0,
+        pivot_rate: 0.0,
+        turn_radius: &[],
+    };
+
     /// Every preset.
-    pub const ALL: [Self; 6] = [Self::JEEP, Self::QUAD, Self::TANK, Self::APC, Self::CAR, Self::BOAT];
+    pub const ALL: [Self; 7] = [Self::JEEP, Self::QUAD, Self::TANK, Self::APC, Self::CAR, Self::BOAT, Self::RHIB];
 
     /// A preset by name.
     pub fn by_name(name: &str) -> Option<Self> {

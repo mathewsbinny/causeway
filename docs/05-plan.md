@@ -14,7 +14,7 @@ registered in the suite's `tasks/registry.toml` (branch `cw0`) with these codes.
 | CW-RE1 | Static RE: where a destructible part changes state (host event site), whether craters deform collision | bfo, private | CW0 | 10 | later |
 | CW5 | Dynamic layer: part-tagged tile cache, PartState / collapse / blocker events, budgeted rebuilds, breach links, crater patches if CW-RE1 says so (CW-RE1: craters are visual only, so none; doc 03, 3.4.1) | causeway | CW3, CW4 | 30 | done |
 | CW6 | Ground vehicles: lattice hybrid A* (Rust port of the user's `rsnvhybrid`) + Reeds-Shepp shots in a corridor, receding horizon, speed profiles (built: doc 03, 3.6.1) | causeway | CW3 | 30 | done |
-| CW7 | Boats: water layer (depth >= draft, waterline-band collision), beach / dock transitions, the boat hybrid kind | causeway, suite | CW4, CW6 | 16 | later |
+| CW7 | Boats: water layer (depth >= draft, waterline-band collision), beach / dock transitions, the boat hybrid kind; first, the vehicle layers' step rounding (built: doc 03, 3.6.2) | causeway, suite | CW4, CW6 | 16 | done |
 | CW8 | Air: 2.5-D flight floor field, helicopter A* on altitude bands, Dubins-airplane fixed wing, take-off / landing lanes, landing spots, parachute links; SVO decided by measurement (built: doc 03, 3.7.1; SVO not needed) | causeway | CW3 | 36 | later |
 | CW9 | Multimodal planner: transition nodes, (node, mode, vehicle) search on the abstract graphs, seat reservations, time-aware costs, lazy legs, replanning | causeway | CW5-CW8 | 36 | later |
 | CW10 | Steering: ORCA with navmesh edges, pure pursuit / Stanley, aircraft trajectory tracking (built: doc 03, 3.9.1) | causeway | CW3 | 20 | later |
