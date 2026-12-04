@@ -123,3 +123,20 @@ Recorded in the suite's `tasks/registry.toml` (`decisions` of CW0, CW1, CW12, CW
    (CW13); its FFI checks its own ABI version, which CW12 did not change.
 3. **Per-request planner set-up cache** (3.8.1: about half of a plan's time on BFBC2 levels): not done in CW12;
    cache it per world epoch in the bridge when CW13 measures plans per tick in game.
+
+## 5.8 CW13 (offline part) notes
+
+1. **Budgeted rebuilds in the bridge.** `BridgeOptions::rebuild_budget` (`None`: every touched tile at once, as
+   before): with a budget, `apply_event` only queues tiles and `observe` rebuilds one slice per tick
+   (`CausewayNav::rebuild_step`); `BridgeCounters::pending` counts what is queued. battlefield-opfor runs 2 tiles per
+   tick by default (`[dev] causeway_rebuild_tiles`); MP_005: one destruction queued 4 tiles, done in one tick at 4.
+2. **`Send` bounds (for the user).** `Box<dyn NavWorld>` (nemesis) and `Box<dyn TileBuilder>` carry no `Send` bound,
+   so a host keeping the manager in a global asserts `Send` itself (battlefield-opfor's adapter slot). Proposal: add
+   `+ Send` to both (each implementation then has to be `Send`; to check per crate when it is done).
+3. **Frame.** The BFBC2 bake's frame `(x, z, y)` is a mirror of the host's Nemesis frame `(x, -z, y)`; the host
+   mirrors at the `NavWorld` boundary. A bake option for the host's frame would remove the mirror; not needed now.
+4. **Nemesis by git.** causeway depends on nemesis by git revision (2af9c0f); local work on both uses a gitignored
+   `.cargo/config.toml` `[patch]`, never committed, and `Cargo.lock` is written without it.
+5. **Still open for the live run** (battlefield-opfor `docs/plans/causeway-live-run.md`): doc 07's INF items, the
+   vehicle input model (5.4), wreck detection (a wreck stays plannable until its entity goes), and the plan cache (5.7
+   item 3).
