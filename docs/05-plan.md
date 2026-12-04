@@ -18,12 +18,12 @@ registered in the suite's `tasks/registry.toml` (branch `cw0`) with these codes.
 | CW8 | Air: 2.5-D flight floor field, helicopter A* on altitude bands, Dubins-airplane fixed wing, take-off / landing lanes, landing spots, parachute links; SVO decided by measurement | causeway | CW3 | 36 | later |
 | CW9 | Multimodal planner: transition nodes, (node, mode, vehicle) search on the abstract graphs, seat reservations, time-aware costs, lazy legs, replanning | causeway | CW5-CW8 | 36 | later |
 | CW10 | Steering: ORCA with navmesh edges, pure pursuit / Stanley, aircraft trajectory tracking | causeway | CW3 | 20 | later |
-| CW11 | Tactical layer: cover points, visibility clusters, exposure; destruction-aware | causeway | CW5 | 24 | later |
-| CW12 | nemesis integration: `NavWorld` trait in nemesis-nav (a nemesis round, needs the user), bridge crate, leg executor, nav events in replays, nemesis-sim scenarios | causeway (+ nemesis) | CW9, CW10 | 24 | later |
+| CW11 | Tactical layer: cover points, visibility clusters, exposure; role-scored vantage points (sniper, MG overwatch, AT ambush) and baked spawn -> objective lanes (doc 03, 3.10.1); destruction-aware | causeway | CW5 | 32 | later |
+| CW12 | nemesis integration: `NavWorld` trait in nemesis-nav (a nemesis round, needs the user), bridge crate, leg executor, nav events in replays, nemesis-sim scenarios; anti-mobbing (objective slots, lane assignment, crowding overlay, seeded jitter) and perch use (reservation, relocation, seeding nemesis's perch learning) (doc 03, 3.10.1) | causeway (+ nemesis) | CW9, CW10 | 30 | later |
 | CW13 | battlefield-opfor host on causeway: load `.cwnav`, event feed (parts, vehicles, seats), replace HPD / traversal-v3 / flat grid; user-approved live run on 3 levels | bfo, causeway | CW12, CW-RE1 | 30 | later |
-| CW14 | Validation gates: botmeasure on causeway for 73 levels vs NavKit's baseline and DICE, multimodal scenario gates, bake time / size budgets, determinism ratchet | suite, causeway | CW4, CW9 | 20 | later |
+| CW14 | Validation gates: botmeasure on causeway for 73 levels vs NavKit's baseline and DICE, multimodal scenario gates, bake time / size budgets, determinism ratchet; tactical gates (lane spread, sniper holds a perch) once CW11 / CW12 land | suite, causeway | CW4, CW9 | 22 | later |
 | CW15 | Retire NavKit / k-navbuild from OPFOR's MP path; freeze the DICE-parity rounds | suite, bfo | CW13, CW14 | 8 | later |
-| | **Total (CW1-CW15 + CW-RE1)** | | | **394** | |
+| | **Total (CW1-CW15 + CW-RE1)** | | | **410** | |
 
 The **critical path** to "bots walk a causeway navmesh in game" is CW1 -> CW2 -> CW3 -> CW4 -> (CW12's bridge on the
 old `NavBackend`, ~8 of its 24 h) -> CW13's loading part: about 130 hours. Everything multimodal follows.
@@ -47,6 +47,8 @@ least building the fallback grid at the level's ground height, would give the cu
   under budget.
 - **Multimodal scenarios** (nemesis-sim, headless): walk-to-jeep-drive-dismount; boat beach landing; helicopter
   pickup; breach a wall; parachute onto an objective. Deterministic replays, hashes recorded.
+- **Tactical scenarios** (after CW11 / CW12): squads sent to one objective spread over at least 2 distinct lanes
+  (route overlap measured); a sniper bot reaches, reserves and holds a vantage point on test maps.
 - **Budgets:** bake time per level (doc 04's estimate x 1.5 as the ceiling), `.cwnav` size, run-time memory on i686,
   per-query and per-rebuild times.
 
