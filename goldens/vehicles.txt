@@ -1,0 +1,9 @@
+# causeway vehicle plan goldens: <scene> plans=<n> ok=<plans found> points=<trajectory points> hash=<hash128 of every result>
+# Fixed vehicle plans per vehicle scene (with and without analytic shots); recorded on x86_64, checked on i686.
+# One-way ratchet: any change fails the tests until re-recorded with CAUSEWAY_BLESS_REASON="<why>".
+# change: CW6: first record of the vehicle plans (lattice hybrid A* + shots, receding horizon, speed profiles)
+gate plans=4 ok=4 points=244 hash=d840df75c5468fed3433033481643cd8
+long_road plans=2 ok=2 points=251 hash=a8f75d77c68311862bd8e72c071b44e8
+narrow_bridge plans=4 ok=4 points=400 hash=d063d7fac4f28d6029e394c491dc1061
+pen plans=4 ok=4 points=429 hash=484d88ef3dc5840da64cb29c74a6fd4a
+street plans=6 ok=6 points=375 hash=1d43f6bba7b20f9344075f434bde2601
