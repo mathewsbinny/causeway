@@ -297,10 +297,25 @@ with `cwvbench`.
   SlopeGripMin / Max (wheeled 20 / 35 deg, quad 20 / 45, tracked 30 / 45) are DICE's and used as the slope band.
   Wheel spans (HMMWV 3.67 m, quad 1.69 m, M1A2 7.30 m, T-90 6.76 m, M3A3 5.73 m, BMD-3 5.11 m) set the body reach
   per preset (jeep 0.8 m, quad 0, tank 1.6 m, APC 0.8 m beyond the class clearance radius). DICE has no turning
-  radius or top speed field: `SteeringSensitivity` is a per-speed table of unresolved unit and the gearbox lists
-  shift speeds only, so the 4.5 m turn radius (rsnvhybrid's) and every speed / acceleration / lateral value are [E].
-  Presets: jeep 15 / 6 m/s, accel 4, decel 7, lateral 5; quad 18 / 5, 5, 8, 6; tank 10 / 4, 2, 5, 3, pivot
-  0.6 rad/s; APC 12 / 5, 2.5, 5, 3.5, pivot 0.7; `car` and `boat` keep rsnvhybrid's kinds unchanged.
+  radius or top speed field; round CW-RE2 derived what the engine computes from the stored fields ([D]; BFBC2Game.exe
+  PC build 795745, addresses only; `_rounds/cwre2/results.json` has every vehicle):
+  - *Steering* [D]: wheels with `SteeringType` 1 turn `pi x yaw input x S(|v| km/h)` radians, S the
+    `SteeringSensitivity` table (linear, clamped to +-0.5, 1 if empty; 0xAE34D0, 0xAE62D0, steer setter 0xAD5210 /
+    0xACD7F0): the unit is half-turns (HMMWV 0.25 = 45 deg). Kinematic radius of the vehicle's centre
+    `hypot(L / tan(steer), L / 2)` at 10 km/h: HMMWV 4.10 m, Vodnik 4.57, Cobra 4.29, CAV 4.16, quad 3.25 (its table
+    rises with speed: 0.1 at 0, 0.2 at 22 km/h). Presets: jeep 4.6 m (the class's widest), quad 3.3 m.
+  - *Slope* [D]: drive force x `(1 - clamp((slope - Min) / (Max - Min)))^SlopeGripExponent` (0xAE5620), exponent 1
+    on every MP vehicle: `slope_min_factor` 0.
+  - *Tracked* turning is a torque, zero at a yaw rate of `2 / TrackedTurnSpeedLimit` (0xAE63A0): M1A2 1.21 rad/s,
+    T-90 1.00, M3A3 1.00, BMD-3 1.11; a ceiling for `pivot_rate`, not the rate reached.
+  - *Speed bounds* [D]: engine rpm = driven wheels' `|w| x 60 / 2 pi x gear x DiffGearRatio x
+    TransmissionEfficiency` (0xAEDFD0), clamped to `RpmMax` (0xAD89A0); the automatic gearbox keeps gear g up to
+    `ForwardGearSpeeds[g - 1]` km/h (0xAE4E80). Wheeled vehicles keep 3-6 % of their peak torque at `RpmMax`, so the
+    speed there bounds the top speed: HMMWV 46.8 m/s forward, 10.9 reverse; Vodnik / Cobra 54.1 / 12.6; CAV 49.0 /
+    6.1; quad 33.5 / 11.2. Tracked vehicles keep 54-59 %, so their 15.5-17.0 m/s is no bound.
+  - Still [E] (CW13 measures them in game): top speeds, accelerations, braking, lateral limits, pivot rates.
+    Presets: jeep 15 / 6 m/s, accel 4, decel 7, lateral 5; quad 18 / 5, 5, 8, 6; tank 10 / 4, 2, 5, 3, pivot
+    0.6 rad/s; APC 12 / 5, 2.5, 5, 3.5, pivot 0.7; `car` and `boat` keep rsnvhybrid's kinds unchanged.
 - **Measured (MP_005, 50 random routes, seed 1, release, one thread):** jeep (class 1) reached 47 / 50; first
   window median 3.3 ms, p95 18.1 ms; any window median 3.2 ms, p95 15.3 ms; whole route median 50 ms, p95 170 ms
   (median 14 windows over 757 m). Tank (class 2): 47 / 50; first window median 2.8 ms, p95 4.1 ms; window p95

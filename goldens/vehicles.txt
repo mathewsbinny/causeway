@@ -2,8 +2,9 @@
 # Fixed vehicle plans per vehicle scene (with and without analytic shots); recorded on x86_64, checked on i686.
 # One-way ratchet: any change fails the tests until re-recorded with CAUSEWAY_BLESS_REASON="<why>".
 # change: CW6: first record of the vehicle plans (lattice hybrid A* + shots, receding horizon, speed profiles)
-gate plans=4 ok=4 points=244 hash=d840df75c5468fed3433033481643cd8
-long_road plans=2 ok=2 points=251 hash=a8f75d77c68311862bd8e72c071b44e8
-narrow_bridge plans=4 ok=4 points=400 hash=d063d7fac4f28d6029e394c491dc1061
-pen plans=4 ok=4 points=429 hash=484d88ef3dc5840da64cb29c74a6fd4a
-street plans=6 ok=6 points=375 hash=1d43f6bba7b20f9344075f434bde2601
+# change: CW-RE2: DICE-derived class values - jeep turn radius 4.5 -> 4.6 m, quad 4.5 -> 3.3 m (SteeringSensitivity x pi on the wheelbase at 10 km/h), slope_min_factor 0.3 -> 0 (drive force zero at SlopeGripMaxAngle)
+gate plans=4 ok=4 points=260 hash=fab12bd6f8bfcf178eb9a3fc611ea53b
+long_road plans=2 ok=2 points=225 hash=ea7e8577ce62e3918f5ee32ccf21e41b
+narrow_bridge plans=4 ok=4 points=432 hash=735fc86c1df8b11a328e7e7ceba887af
+pen plans=4 ok=4 points=429 hash=5011a5a52aa9c04013d3ec126854b393
+street plans=6 ok=6 points=379 hash=b012d00df6fbd1750781c23353c9a3c9

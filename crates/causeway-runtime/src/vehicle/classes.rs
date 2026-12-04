@@ -7,11 +7,26 @@
 //! **Vehicle specs** put a kind together with BFBC2 data where DICE's blueprints have it (round CW6 read them from
 //! the prepared levels' `Objects/Vehicles/Land/*.xml`, PC build): the body's reach from the wheel layout
 //! (`WheelComponentData.Transform` spans plus the wheel radius: a lower bound of the body length), the slope grip
-//! band (`WheelConfigData.SlopeGripMinAngle` / `SlopeGripMaxAngle`) and the masses in the docs. Values marked [E] are
-//! estimates: BFBC2's blueprints have no turning radius or top speed field (`WheelConfigData.SteeringSensitivity` is a
-//! speed table of a unit not yet resolved, and the gearbox lists shift speeds, not top speeds), so the turning radius
-//! stays rsnvhybrid's 4.5 m for every wheeled vehicle and the speeds / accelerations are estimates until CW14 measures
-//! them in game. docs/03-techniques.md 3.6 has the table with sources.
+//! band (`WheelConfigData.SlopeGripMinAngle` / `SlopeGripMaxAngle`) and the masses in the docs.
+//!
+//! Round CW-RE2 read how BFBC2Game.exe (PC build 795745) turns those fields into motion (addresses only):
+//! - **[D] steering**: a wheel with `SteeringType` 1 is turned by `pi x yaw input x S(|v| km/h)` radians, S the
+//!   `WheelConfigData.SteeringSensitivity` table (linear between its points, clamped to +-0.5, 1 if empty; 0xAE34D0,
+//!   0xAE62D0, the wheel's steer setter 0xAD5210 / 0xACD7F0). The unit is half-turns: HMMWV 0.25 = 45 deg. With the
+//!   wheelbase from the wheel transforms, the kinematic radius of the vehicle's centre is
+//!   `hypot(L / tan(steer), L / 2)`, taken at 10 km/h (manoeuvring speed). Tyre slip only widens it.
+//! - **[D] slope**: drive force x `(1 - clamp((slope - Min) / (Max - Min)))^SlopeGripExponent` (0xAE5620): zero at
+//!   `SlopeGripMaxAngle` (exponent 1 on every MP vehicle), so `slope_min_factor` is 0.
+//! - **tracked turning** is a torque, not a radius: it falls to zero at a yaw rate of `2 / TrackedTurnSpeedLimit`
+//!   rad/s (0xAE63A0): a ceiling on `pivot_rate`, not the rate reached.
+//! - **speeds**: the engine rpm follows the driven wheels (`|w| x 60 / 2 pi x gear x DiffGearRatio x
+//!   TransmissionEfficiency`, 0xAEDFD0), is clamped to `RpmMax` (0xAD89A0) and the automatic gearbox keeps gear g up to
+//!   `ForwardGearSpeeds[g - 1]` km/h (0xAE4E80). For the wheeled vehicles the torque left at `RpmMax` is 3-6 % of the
+//!   peak, so the speed at `RpmMax` in the top gear bounds the top speed [D]; the top speed itself is a balance with
+//!   rolling resistance and tyre forces that was not derived, so speeds, accelerations, braking and the lateral limit
+//!   stay [E] (below the bounds) until CW13 measures them in game.
+//!
+//! [D]: DICE-derived (formula on DICE's data); [E]: estimate. docs/03-techniques.md 3.6.1 has the table with sources.
 
 /// How a vehicle turns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -125,10 +140,17 @@ pub struct VehicleSpec {
 impl VehicleSpec {
     /// Light four-wheelers (HMMWV, Vodnik, Cobra, CAV; the `light_vehicle` class). Reach 0.8 m from DICE's wheel
     /// layout (HMMWV: wheels 3.67 m apart, radius 0.475 m: body >= 4.62 m, half 2.31 m beyond the 1.5 m disc);
-    /// slope grip 20-35 deg (DICE); turning radius rsnvhybrid's 4.5 m [E].
+    /// slope grip 20-35 deg (DICE), drive force zero at 35 deg [D].
+    ///
+    /// Turning radius 4.6 m [D]: the widest of the class at 10 km/h, centre of the vehicle (front wheels'
+    /// `SteeringSensitivity` x pi, wheelbase from the wheel transforms): Vodnik 0.2 = 36 deg on 3.12 m: 4.57 m;
+    /// Cobra 0.25 on 3.84 m: 4.29 m; CAV 0.2 on 2.84 m: 4.16 m; HMMWV 0.25 on 3.67 m: 4.10 m.
+    ///
+    /// Speeds [E], below DICE's bounds [D]: forward <= 46.8 m/s (HMMWV at `RpmMax` 5000 in gear 4, 1.4 x 3.8,
+    /// wheel 0.475 m; Vodnik / Cobra 54.1, CAV 49.0), reverse <= 10.9 m/s (HMMWV, reverse gear 1: -6).
     pub const JEEP: Self = Self {
         name: "jeep",
-        kind: KindSpec { reach: 0.8, ..KindSpec::CAR },
+        kind: KindSpec { radius: 4.6, reach: 0.8, ..KindSpec::CAR },
         v_max: 15.0,
         v_reverse: 6.0,
         accel: 4.0,
@@ -136,14 +158,18 @@ impl VehicleSpec {
         lateral: 5.0,
         slope_full_deg: 20.0,
         slope_zero_deg: 35.0,
-        slope_min_factor: 0.3,
+        slope_min_factor: 0.0,
         pivot_rate: 0.0,
     };
     /// The quad bike (`light_vehicle` class). Its body (wheels 1.69 m apart, radius 0.32 m: >= 2.33 m long) fits
-    /// in the 1.5 m disc, so reach 0; slope grip 20-45 deg (DICE); turning radius rsnvhybrid's 4.5 m [E].
+    /// in the 1.5 m disc, so reach 0; slope grip 20-45 deg (DICE), drive force zero at 45 deg [D].
+    ///
+    /// Turning radius 3.3 m [D]: `SteeringSensitivity` rises with speed (0.1 at 0, 0.15 at 8, 0.2 at 22 km/h); at
+    /// 10 km/h 0.157 = 28.3 deg on the 1.69 m wheelbase: 3.25 m at the centre. Speeds [E], below DICE's bounds [D]:
+    /// forward <= 33.5 m/s (`RpmMax` 5000, gear 3 2.0 x 2.5, wheel 0.32 m), reverse <= 11.2 m/s.
     pub const QUAD: Self = Self {
         name: "quad",
-        kind: KindSpec { reach: 0.0, ..KindSpec::CAR },
+        kind: KindSpec { radius: 3.3, reach: 0.0, ..KindSpec::CAR },
         v_max: 18.0,
         v_reverse: 5.0,
         accel: 5.0,
@@ -151,12 +177,16 @@ impl VehicleSpec {
         lateral: 6.0,
         slope_full_deg: 20.0,
         slope_zero_deg: 45.0,
-        slope_min_factor: 0.3,
+        slope_min_factor: 0.0,
         pivot_rate: 0.0,
     };
     /// Main battle tanks (M1A2, T-90; the `heavy_vehicle` class, DICE's 2.5 m Kynapse radius). Reach 1.6 m from
     /// DICE's track wheels (M1A2: 7.30 m between the end wheels, radius 0.48 m: >= 8.26 m long, half 4.13 m beyond
-    /// the 2.5 m disc; T-90 1.36 m); slope grip 30-45 deg (DICE); pivot turns.
+    /// the 2.5 m disc; T-90 1.36 m); slope grip 30-45 deg (DICE), drive force zero at 45 deg [D]; pivot turns.
+    ///
+    /// Pivot rate 0.6 rad/s [E], under DICE's turn-torque ceiling [D] `2 / TrackedTurnSpeedLimit`: M1A2 1.21, T-90
+    /// 1.00 rad/s. Speeds [E]: the speed at `RpmMax` (1600, gear 2 1.4 x 4.88 x 0.75, wheel 0.48 m: M1A2 15.7, T-90
+    /// 15.5 m/s) is no bound here, 54-56 % of the peak torque is left there.
     pub const TANK: Self = Self {
         name: "tank",
         kind: KindSpec { reach: 1.6, ..KindSpec::TRACKED },
@@ -167,11 +197,13 @@ impl VehicleSpec {
         lateral: 3.0,
         slope_full_deg: 30.0,
         slope_zero_deg: 45.0,
-        slope_min_factor: 0.3,
+        slope_min_factor: 0.0,
         pivot_rate: 0.6,
     };
-    /// Tracked APCs (M3A3 Bradley, BMD-3; `heavy_vehicle`). Reach 0.8 m from DICE's track wheels (M3A3: 5.73 m
-    /// between the end wheels, radius 0.4 m: >= 6.53 m long; BMD-3 0.43 m); slope grip 30-45 deg (DICE).
+    /// Tracked APCs (M3A3 Bradley, BMD-3, AA BMD-3; `heavy_vehicle`). Reach 0.8 m from DICE's track wheels (M3A3:
+    /// 5.73 m between the end wheels, radius 0.4 m: >= 6.53 m long; BMD-3 0.43 m); slope grip 30-45 deg (DICE),
+    /// drive force zero at 45 deg [D]. Pivot rate 0.7 rad/s [E], under DICE's ceiling [D] (M3A3 1.00, BMD-3 1.11
+    /// rad/s); speeds [E] (speed at `RpmMax`: M3A3 17.0, BMD-3 16.1 m/s, no bound).
     pub const APC: Self = Self {
         name: "apc",
         kind: KindSpec { reach: 0.8, ..KindSpec::TRACKED },
@@ -182,10 +214,10 @@ impl VehicleSpec {
         lateral: 3.5,
         slope_full_deg: 30.0,
         slope_zero_deg: 45.0,
-        slope_min_factor: 0.3,
+        slope_min_factor: 0.0,
         pivot_rate: 0.7,
     };
-    /// rsnvhybrid's car unchanged (reach 0.6 m), with the jeep's dynamics.
+    /// rsnvhybrid's car unchanged (radius 4.5 m, reach 0.6 m), with the jeep's dynamics.
     pub const CAR: Self = Self { name: "car", kind: KindSpec::CAR, ..Self::JEEP };
     /// rsnvhybrid's boat (for CW7's water layer); dynamics [E].
     pub const BOAT: Self = Self {
