@@ -6,6 +6,7 @@
 //! cwtool json <file> [--full]                  .cwscene / .cwnav -> JSON on stdout
 //! cwtool obj <file> [--spans]                  .cwscene / .cwnav -> OBJ on stdout
 //! cwtool check <file>                          validate, print a one-line summary
+//! cwtool bench [--runs N] [--threads N]        bake every corpus scene N times, print min / median ms
 //! ```
 
 use std::process::ExitCode;
@@ -17,7 +18,7 @@ use causeway_format::{NavView, SceneView, nav, scene};
 fn usage() -> ExitCode {
     eprintln!(
         "usage: cwtool corpus <dir> | bake <in.cwscene> <out.cwnav> [--threads N] | json <file> [--full] | \
-         obj <file> [--spans] | check <file>"
+         obj <file> [--spans] | check <file> | bench [--runs N] [--threads N]"
     );
     ExitCode::from(2)
 }
@@ -28,7 +29,34 @@ fn read(p: &str) -> Result<Vec<u8>, String> {
 
 fn run(args: &[String]) -> Result<(), String> {
     let flag = |f: &str| args.iter().any(|a| a == f);
+    let num = |f: &str, d: usize| -> Result<usize, String> {
+        args.iter()
+            .position(|a| a == f)
+            .and_then(|k| args.get(k + 1))
+            .map_or(Ok(d), |v| v.parse::<usize>())
+            .map_err(|e| e.to_string())
+    };
     match args.first().map(String::as_str) {
+        Some("bench") => {
+            let (runs, threads) = (num("--runs", 5)?.max(1), num("--threads", 1)?);
+            for (name, s) in corpus::all() {
+                let sb = s.to_bytes();
+                let mut ms: Vec<f64> = Vec::with_capacity(runs);
+                let mut line = String::new();
+                for _ in 0..runs {
+                    let t = std::time::Instant::now();
+                    let (bytes, r) = bake(&sb, BakeOptions { threads }).map_err(|e| format!("{name}: {e}"))?;
+                    ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                    line = format!("{} bytes, {} tiles, {} polys", bytes.len(), r.tiles, r.polys);
+                }
+                ms.sort_by(f64::total_cmp);
+                println!(
+                    "{name}: min {:.1} ms, median {:.1} ms ({runs} runs, {threads} threads; {line})",
+                    ms[0],
+                    ms[ms.len() / 2]
+                );
+            }
+        }
         Some("corpus") => {
             let dir = args.get(1).ok_or("missing <dir>")?;
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;

@@ -1,24 +1,20 @@
 //! Rasterisation into the tile cache: the first stage of the ground pipeline (docs/03-techniques.md 3.2 step 1,
-//! 3.4), done here so the tile cache, its part tags and the codec carry real data from round CW1 on. The later
-//! stages (filters, compact heightfield, erosion, regions, contours, polygons) are round CW2.
+//! 3.4). The later stages ([`crate::pipeline`]) read only the cache tiles this writes.
 //!
 //! Per tile (with a border of `ceil(r / cs) + 3` cells), every solid triangle is clipped to each cell it covers;
 //! the clipped polygon's height range becomes a span tagged with the destructible part and state that produced it.
-//! Intact-state spans merge into each other (Recast's rule: overlapping spans join; the top decides the area and
-//! the part tag; the other parts go to the overflow list). Later-state spans (a damaged wall, a ruin) stay
-//! separate and inactive, merged only with spans of the same part and state, so the run time can switch them on.
-//! Heightfield cells are solid from the bottom of the tile to the surface.
+//! Spans merge (Recast's rule: overlapping spans join; the top decides the area) only within one **source**: the
+//! same part and state, static with static, water with water. Spans of different parts stay separate in a column
+//! (since CW2), so a run-time rebuild that switches a part off removes exactly that part's solid and nothing
+//! below or beside it; the pipeline merges the active spans of every source per column. Later-state spans (a
+//! damaged wall, a ruin) are flagged inactive. Water surfaces are stored as marker spans
+//! ([`AREA_WATER_SURFACE`]), never solid. Heightfield cells are solid from the bottom of the tile to the surface.
 
 use causeway_format::common::{AgentClass, NONE_U16, NONE_U32};
 use causeway_format::nav::{CacheSpan, CacheTile, CacheTileHeader, SPAN_INACTIVE, SpanPart};
 use causeway_format::scene::{PieceKind, SceneView};
 
-/// Area id: not walkable.
-pub const AREA_NULL: u8 = 0;
-/// Area id: walkable ground.
-pub const AREA_GROUND: u8 = 1;
-/// Area id: walkable by infantry only.
-pub const AREA_WALK_ONLY: u8 = 2;
+pub use causeway_format::nav::{AREA_GROUND, AREA_NULL, AREA_WALK_ONLY, AREA_WATER_SURFACE};
 
 /// The grid of one rasterisation group (the finest class's cell settings).
 #[derive(Clone, Copy, Debug)]
@@ -86,9 +82,13 @@ pub struct Tri {
     pub area: u8,
     /// Solid from the tile bottom up (terrain).
     pub solid_below: bool,
+    /// The piece it belongs to ([`NONE_U32`] for terrain and water): a piece's surfaces are filled per column.
+    pub piece: u32,
+    /// Facing: 1 up, -1 down, 0 vertical (sign of the normal's z).
+    pub facing: i8,
 }
 
-/// Every rasterisable triangle of a scene, in a fixed order: pieces in file order, then heightfields.
+/// Every rasterisable triangle of a scene, in a fixed order: pieces in file order, water surfaces, heightfields.
 pub fn scene_tris(s: &SceneView<'_>, g: &Grid) -> Vec<Tri> {
     let mut out = Vec::new();
     let area_of = |v: &[[f32; 3]; 3], walk: u8| -> u8 {
@@ -98,7 +98,17 @@ pub fn scene_tris(s: &SceneView<'_>, g: &Grid) -> Vec<Tri> {
         let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
         if len > 0.0 && n[2] / len >= g.walk_cos { walk } else { AREA_NULL }
     };
-    for p in s.pieces.iter() {
+    let facing = |v: &[[f32; 3]; 3]| -> i8 {
+        let nz = (v[1][0] - v[0][0]) * (v[2][1] - v[0][1]) - (v[1][1] - v[0][1]) * (v[2][0] - v[0][0]);
+        if nz > 0.0 {
+            1
+        } else if nz < 0.0 {
+            -1
+        } else {
+            0
+        }
+    };
+    for (pi, p) in s.pieces.iter().enumerate() {
         let Some(kind) = PieceKind::from_u8(p.kind) else { continue };
         let walk = match kind {
             PieceKind::Static | PieceKind::Destructible => AREA_GROUND,
@@ -110,7 +120,30 @@ pub fn scene_tris(s: &SceneView<'_>, g: &Grid) -> Vec<Tri> {
         for t in p.tri_first..p.tri_first + p.tri_count {
             let Some(t) = s.tris.get(t as usize) else { continue };
             let v = t.map(|i| s.verts.get(i as usize).unwrap_or([0.0; 3]));
-            out.push(Tri { v, part, state: p.state, area: area_of(&v, walk), solid_below: false });
+            out.push(Tri {
+                v,
+                part,
+                state: p.state,
+                area: area_of(&v, walk),
+                solid_below: false,
+                piece: pi as u32,
+                facing: facing(&v),
+            });
+        }
+    }
+    for w in s.water.iter() {
+        for t in w.tri_first..w.tri_first + w.tri_count {
+            let Some(t) = s.tris.get(t as usize) else { continue };
+            let v = t.map(|i| s.verts.get(i as usize).unwrap_or([0.0; 3]));
+            out.push(Tri {
+                v,
+                part: NONE_U16,
+                state: 0,
+                area: AREA_WATER_SURFACE,
+                solid_below: false,
+                piece: NONE_U32,
+                facing: 0,
+            });
         }
     }
     for h in s.heightfields.iter() {
@@ -123,7 +156,15 @@ pub fn scene_tris(s: &SceneView<'_>, g: &Grid) -> Vec<Tri> {
                     continue;
                 };
                 for v in [[a, b, c], [a, c, d]] {
-                    out.push(Tri { v, part: NONE_U16, state: 0, area: area_of(&v, AREA_GROUND), solid_below: true });
+                    out.push(Tri {
+                        v,
+                        part: NONE_U16,
+                        state: 0,
+                        area: area_of(&v, AREA_GROUND),
+                        solid_below: true,
+                        piece: NONE_U32,
+                        facing: 1,
+                    });
                 }
             }
         }
@@ -174,11 +215,12 @@ pub fn tile_window(g: &Grid, tx: i32, ty: i32) -> (i32, i32, i32) {
 }
 
 fn add_span(col: &mut Vec<RawSpan>, mut s: RawSpan, merge_cells: i32) {
-    let inactive = s.state != 0;
     let mut i = 0;
     while i < col.len() {
         let c = &col[i];
-        let same_group = if inactive { c.state == s.state && c.part == s.part } else { c.state == 0 };
+        // One source per merged span: the same (part, state), and water only with water.
+        let same_group =
+            c.state == s.state && c.part == s.part && (c.area == AREA_WATER_SURFACE) == (s.area == AREA_WATER_SURFACE);
         if !same_group || c.smin > s.smax || c.smax < s.smin {
             i += 1;
             continue;
@@ -199,6 +241,43 @@ fn add_span(col: &mut Vec<RawSpan>, mut s: RawSpan, merge_cells: i32) {
     col.insert(at, s);
 }
 
+/// Fill one piece's surface spans per column (closed collision hulls are solid inside): a down-facing surface
+/// opens the solid, the next up-facing surface above closes it with its own top and area; vertical surfaces and
+/// unmatched surfaces stay as they are. Then add the spans to the columns.
+fn flush_piece(pending: &mut Vec<(usize, RawSpan, i8)>, cols: &mut [Vec<RawSpan>], merge_cells: i32) {
+    pending.sort_by_key(|(c, s, f)| (*c, s.smin, s.smax, *f));
+    let mut k = 0;
+    while k < pending.len() {
+        let c = pending[k].0;
+        let mut e = k;
+        while e < pending.len() && pending[e].0 == c {
+            e += 1;
+        }
+        let mut open: Option<RawSpan> = None;
+        for (_, s, f) in pending[k..e].iter().cloned() {
+            match (f, &mut open) {
+                (-1, None) => open = Some(s),
+                (1, Some(o)) => {
+                    let filled = RawSpan { smin: o.smin.min(s.smin), smax: s.smax.max(o.smax), ..s };
+                    open = None;
+                    add_span(&mut cols[c], filled, merge_cells);
+                }
+                (-1, Some(o)) => {
+                    // A second bottom before a top: the lower one stays a plain surface, the higher one opens.
+                    let first = core::mem::replace(o, s);
+                    add_span(&mut cols[c], first, merge_cells);
+                }
+                _ => add_span(&mut cols[c], s, merge_cells),
+            }
+        }
+        if let Some(o) = open {
+            add_span(&mut cols[c], o, merge_cells);
+        }
+        k = e;
+    }
+    pending.clear();
+}
+
 /// Rasterise the triangles `idx` of `tris` into one cache tile; `None` when the tile gets no span.
 pub fn rasterise_tile(g: &Grid, tx: i32, ty: i32, tris: &[Tri], idx: &[u32]) -> Option<CacheTile> {
     if idx.is_empty() {
@@ -216,8 +295,15 @@ pub fn rasterise_tile(g: &Grid, tx: i32, ty: i32, tris: &[Tri], idx: &[u32]) -> 
     let mut cols: Vec<Vec<RawSpan>> = vec![Vec::new(); (n * n) as usize];
     let (mut row, mut rest, mut cell, mut rest2, mut tmp) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // Surfaces of the current piece, per column: (column, span, facing); filled and added when the piece ends.
+    let mut pending: Vec<(usize, RawSpan, i8)> = Vec::new();
+    let mut cur_piece = NONE_U32;
     for &ti in idx {
         let t = &tris[ti as usize];
+        if t.piece != cur_piece {
+            flush_piece(&mut pending, &mut cols, g.merge_cells);
+            cur_piece = t.piece;
+        }
         let bx0 = t.v.iter().map(|v| v[0]).fold(f32::INFINITY, f32::min);
         let bx1 = t.v.iter().map(|v| v[0]).fold(f32::NEG_INFINITY, f32::max);
         let by0 = t.v.iter().map(|v| v[1]).fold(f32::INFINITY, f32::min);
@@ -265,10 +351,15 @@ pub fn rasterise_tile(g: &Grid, tx: i32, ty: i32, tris: &[Tri], idx: &[u32]) -> 
                 let smin = smin.clamp(0, 0xFFFE);
                 let smax = smax.clamp(smin + 1, 0xFFFF);
                 let s = RawSpan { smin, smax, area: t.area, part: t.part, state: t.state, extra: Vec::new() };
-                add_span(&mut cols[(y * n + x) as usize], s, g.merge_cells);
+                if t.piece == NONE_U32 {
+                    add_span(&mut cols[(y * n + x) as usize], s, g.merge_cells);
+                } else {
+                    pending.push(((y * n + x) as usize, s, t.facing));
+                }
             }
         }
     }
+    flush_piece(&mut pending, &mut cols, g.merge_cells);
     let mut tile = CacheTile {
         header: CacheTileHeader {
             layer: g.layer,

@@ -65,6 +65,45 @@ radius: NavKit's fit puts DICE's nodes 0.35-0.45 m from collision, KYG); DICE's 
 it would take 2 cells (0.5 m) each side and close it. doc 04 measured 0.2 m everywhere at 1-2.3 s per level for the
 first stages (4 threads), so a coarser infantry grid buys nothing worth the lost openings.
 
+### 3.2.1 As built (round CW2)
+
+`causeway_build::pipeline` (filters / compact / erosion in `compact.rs`, watershed in `region.rs`, `contour.rs`,
+`mesh.rs`, `detail.rs`), links in `links.rs`, the driver in `bake.rs`. What differs from the plan above, and why:
+
+- **Shared rasterisation:** the finest ground class (infantry, 0.2 m / 0.1 m) rasterises; a class whose cell and
+  cell height are whole multiples (vehicles, 0.6 m / 0.2 m) reads the infantry cache tiles as the union of its
+  3 x 3 fine columns, heights rounded outward. One `TCAC` layer serves all three ground classes.
+- **Tile cache per source:** spans merge only within one (part, state) and static with static; the pipeline merges
+  the active spans per column. CW1's cross-part merge lost each part's extent (destroying a wall would also have
+  removed the ground merged under it). Closed pieces are filled per column (a down-facing surface up to the next
+  up-facing one of the same piece): surface-only rasterisation left a walkable "floor" inside a 2 m box.
+- **Slope** comes from triangle normals for the rasterising class; coarser classes check the heightfield
+  gradient (central difference, `tan(slope)`) and skip Recast's neighbour-spread test, which with a one-cell step
+  marks every gentle slope steep.
+- **Postures:** one polygon flag (stand >= 1.8 m, crouch >= 1.2 m, prone >= 0.6 m; prone is a build constant, the
+  class record has no prone field). Regions never cross a change of (area, posture, part), so polygons are uniform.
+- **Water:** water surfaces are marker spans in the cache; a floor under more than the wading / fording depth is
+  removed before erosion (so agents keep their radius from deep water), shallower water is area 3.
+- **Regions:** watershed only; the layer partition's guarantee (no region holds two floors of one column) is the
+  merge rule, so stacked floors stay apart. The distance field is blurred (Recast's box blur). Recast's "single
+  shared edge" merge test is not used; holes are spliced into outlines instead.
+- **Detail:** interior samples only (edges are not sampled, so neighbours agree without coordination).
+- **Links:** authored ladders / jumps / drops / doors (foot only); breach links per non-ruin part as in 3.4, with
+  the part at least max(1 m, 2 r) wide. Auto-generated jump / drop links from ledges are not built yet.
+- **Not yet:** min-region keep-if-linked (the 8 m^2 rule drops small linked areas), Recast's border-vertex
+  removal, area costs by material, dynamic blockers (CW5).
+
+Bake time per corpus scene (release, this PC, 3 ground classes; min of 7 runs; `cwtool bench`):
+
+| scene | 1 thread | 4 threads |
+|---|---|---|
+| stairs | 35.9 ms | 22.2 ms |
+| house | 50.3 ms | 37.2 ms |
+| bridge | 40.5 ms | 23.1 ms |
+| destructible_wall | 45.3 ms | 32.5 ms |
+| ladder | 20.7 ms | 14.0 ms |
+| shore | 42.4 ms | 26.9 ms |
+
 ## 3.3 Long routes: HPA* over tiles (added)
 
 A two-level graph per class: abstract nodes on each tile's border portals (merged per portal span), intra-tile edges

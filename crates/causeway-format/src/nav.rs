@@ -39,6 +39,27 @@ pub const NEI_NONE: u16 = 0;
 /// 2 = +x, 3 = -y).
 pub const NEI_PORTAL: u16 = 0x8000;
 
+/// Area id: not walkable (too steep, no-nav, ladder geometry).
+pub const AREA_NULL: u8 = 0;
+/// Area id: walkable ground.
+pub const AREA_GROUND: u8 = 1;
+/// Area id: walkable by infantry only (vehicle classes treat it as solid).
+pub const AREA_WALK_ONLY: u8 = 2;
+/// Area id (polygons only): shallow water, deeper than 0 and at most the class's wading / fording depth.
+pub const AREA_SHALLOW: u8 = 3;
+/// Area id (tile-cache spans only): a water surface marker. Not solid; the pipeline measures water depth from it.
+pub const AREA_WATER_SURFACE: u8 = 0x7F;
+
+/// Polygon flag: the clearance fits the class standing (full height).
+pub const POLY_STAND: u16 = 1;
+/// Polygon flag: the clearance fits crouching, not standing.
+pub const POLY_CROUCH: u16 = 2;
+/// Polygon flag: the clearance fits lying prone only.
+pub const POLY_PRONE: u16 = 4;
+
+/// Detail-triangle flag bit `k` (k = 0..3): edge `v[k] -> v[(k + 1) % 3]` lies on the polygon's boundary.
+pub const DETAIL_EDGE_BOUNDARY: u8 = 1;
+
 crate::record! {
     /// Header of a navmesh tile payload (48 bytes). Vertex coordinates are cells from the tile's corner
     /// (x, y in `cell_mm`, z in `cell_h_mm` above `origin_z`).

@@ -1,22 +1,33 @@
 //! The bake: `.cwscene` -> `.cwnav`.
 //!
-//! Round CW1 bakes the agent classes, the destruction graph, provenance and the tile cache (rasterised spans with
-//! part tags, [`crate::raster`]). The navmesh tiles (`TILE`) come with the rest of the ground pipeline in CW2.
+//! Ground classes (foot and ground vehicles) form **rasterisation groups**: the finest class rasterises the scene
+//! into the tile cache ([`crate::raster`]); a class whose cell and cell height are whole multiples of the
+//! leader's (and whose origin is the same) joins its group and reads the leader's cache tiles at its own coarser
+//! cells ([`crate::pipeline::field::downsample`]), so the expensive rasterisation runs once (docs/03-techniques.md
+//! 3.1). Every class then builds its navmesh tiles with [`crate::pipeline::tile_from_cache`] and gets its links
+//! ([`crate::links`]). Boats and aircraft are later rounds (CW7, CW8).
 //!
-//! Deterministic: tiles are processed and written in (ty, tx) order, all inputs are read in file order, no hash
-//! maps feed the output, and `META` holds no clocks. The parallel path (feature `parallel`) computes the same tiles
-//! on rayon's pool and collects them in the same order, so its bytes equal the single-threaded bake.
+//! Deterministic: tiles are processed in (ty, tx) order and written sorted by (layer, ty, tx), all inputs are read
+//! in file order, no hash maps feed the output, and `META` holds no clocks. The parallel path (feature `parallel`)
+//! computes the same tiles on rayon's pool and collects them in the same order, so its bytes equal the
+//! single-threaded bake.
 
-use causeway_format::common::Domain;
+use std::collections::{BTreeMap, BTreeSet};
+
+use causeway_format::common::{AgentClass, CLAS, Domain};
 use causeway_format::hash::{Hash128, hex};
-use causeway_format::nav::{CacheTile, NavData};
+use causeway_format::nav::{CacheTile, LinkKind, NavData, NavTile, NavTileHeader};
 use causeway_format::scene::SceneView;
 use causeway_format::{FormatError, OwnedTileRecord};
 
+use crate::links::{self, BreachCandidate};
+use crate::pipeline::field::{FineGrid, PartStates};
+use crate::pipeline::params::ClassParams;
+use crate::pipeline::{Source, TileStats, tile_from_cache};
 use crate::raster::{Grid, Tri, rasterise_tile, scene_tris};
 
 /// The baker's identity, part of every `.cwnav` source hash: bump the algorithm tag when output bytes change.
-pub const BAKER_VERSION: &str = concat!("causeway-build ", env!("CARGO_PKG_VERSION"), " raster-1");
+pub const BAKER_VERSION: &str = concat!("causeway-build ", env!("CARGO_PKG_VERSION"), " navmesh-1");
 
 /// Bake options.
 #[derive(Clone, Copy, Debug)]
@@ -34,8 +45,20 @@ impl Default for BakeOptions {
 /// What a bake produced (counts only: deterministic, so goldens can store it).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BakeReport {
-    /// Navmesh tiles.
+    /// Navmesh tiles (all classes).
     pub tiles: u32,
+    /// Navmesh polygons.
+    pub polys: u64,
+    /// Navmesh vertices.
+    pub verts: u64,
+    /// Detail triangles.
+    pub detail_tris: u64,
+    /// Authored off-mesh links.
+    pub links: u64,
+    /// Breach links.
+    pub breach_links: u64,
+    /// Contours whose triangulation did not complete (should stay 0).
+    pub bad_triangulations: u64,
     /// Tile-cache tiles.
     pub cache_tiles: u32,
     /// Spans in the tile cache.
@@ -56,8 +79,15 @@ impl BakeReport {
     /// One line, `key=value` pairs, for goldens and logs.
     pub fn line(&self) -> String {
         format!(
-            "tiles={} cache_tiles={} spans={} tagged={} inactive={} overflow={} cache_raw={} cache_stored={}",
+            "tiles={} polys={} verts={} detail_tris={} links={} breach={} bad_tri={} cache_tiles={} spans={} \
+             tagged={} inactive={} overflow={} cache_raw={} cache_stored={}",
             self.tiles,
+            self.polys,
+            self.verts,
+            self.detail_tris,
+            self.links,
+            self.breach_links,
+            self.bad_triangulations,
             self.cache_tiles,
             self.spans,
             self.tagged_spans,
@@ -76,6 +106,30 @@ pub fn source_hash(scene_bytes: &[u8]) -> [u8; 16] {
         .update_framed(BAKER_VERSION.as_bytes())
         .update_framed(scene_bytes)
         .finish()
+}
+
+/// The rasterisation groups of a scene's ground classes: (leader, members incl. the leader), leaders finest
+/// first, members in (cell, cell height, id) order.
+pub fn ground_groups(classes: &[AgentClass]) -> Vec<(AgentClass, Vec<AgentClass>)> {
+    let mut ground: Vec<AgentClass> = classes
+        .iter()
+        .filter(|c| matches!(Domain::from_u8(c.domain), Some(Domain::Foot | Domain::GroundVehicle)))
+        .copied()
+        .collect();
+    ground.sort_by_key(|c| (c.cell_mm, c.cell_h_mm, c.id));
+    let mut groups: Vec<(AgentClass, Vec<AgentClass>)> = Vec::new();
+    for c in ground {
+        let joins = groups.iter_mut().find(|(l, _)| {
+            c.cell_mm.is_multiple_of(l.cell_mm.max(1))
+                && c.cell_h_mm.is_multiple_of(l.cell_h_mm.max(1))
+                && c.origin_mm == l.origin_mm
+        });
+        match joins {
+            Some((_, m)) => m.push(c),
+            None => groups.push((c, vec![c])),
+        }
+    }
+    groups
 }
 
 fn tile_jobs(g: &Grid, tris: &[Tri]) -> Vec<((i32, i32), Vec<u32>)> {
@@ -127,34 +181,115 @@ fn tile_jobs(g: &Grid, tris: &[Tri]) -> Vec<((i32, i32), Vec<u32>)> {
         .collect()
 }
 
-fn run_tiles(g: &Grid, tris: &[Tri], jobs: &[((i32, i32), Vec<u32>)], threads: usize) -> Vec<Option<CacheTile>> {
+/// Map `f` over `items` on `threads` workers (rayon with the `parallel` feature), results in item order.
+fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
     #[cfg(feature = "parallel")]
     if threads > 1 {
         use rayon::prelude::*;
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("rayon pool");
-        return pool
-            .install(|| jobs.par_iter().map(|((tx, ty), idx)| rasterise_tile(g, *tx, *ty, tris, idx)).collect());
+        return pool.install(|| items.par_iter().map(&f).collect());
     }
     let _ = threads;
-    jobs.iter().map(|((tx, ty), idx)| rasterise_tile(g, *tx, *ty, tris, idx)).collect()
+    items.iter().map(f).collect()
+}
+
+/// The tiles (as (ty, tx)) of a coarser class covering the fine cache tiles' interiors.
+fn coarse_tiles(
+    p: &ClassParams,
+    fine_tile: i32,
+    k: i32,
+    fine: &BTreeMap<(i32, i32), &CacheTile>,
+) -> BTreeSet<(i32, i32)> {
+    let mut out = BTreeSet::new();
+    for &(ftx, fty) in fine.keys() {
+        let span = |t: i32| {
+            let (a, b) = (t * fine_tile, (t + 1) * fine_tile - 1);
+            (a.div_euclid(k).div_euclid(p.tile), b.div_euclid(k).div_euclid(p.tile))
+        };
+        let ((x0, x1), (y0, y1)) = (span(ftx), span(fty));
+        for ty in y0..=y1 {
+            for tx in x0..=x1 {
+                out.insert((ty, tx));
+            }
+        }
+    }
+    out
+}
+
+struct ClassJob<'a> {
+    class: AgentClass,
+    p: ClassParams,
+    src: Source<'a>,
+    breach: BTreeMap<(i32, i32), Vec<BreachCandidate>>,
+}
+
+fn class_tile(
+    job: &ClassJob<'_>,
+    s: &SceneView<'_>,
+    open_states: &[u8],
+    tx: i32,
+    ty: i32,
+) -> Option<(NavTile, TileStats)> {
+    let p = &job.p;
+    let built = tile_from_cache(p, job.src, tx, ty, PartStates::default());
+    let (mut tile, stats) = match &built {
+        Some(b) => (b.tile.clone(), b.stats),
+        None => (
+            NavTile {
+                header: NavTileHeader { layer: p.layer, class: p.class, tx, ty, ..NavTileHeader::default() },
+                ..NavTile::default()
+            },
+            TileStats::default(),
+        ),
+    };
+    tile.links = links::authored(p, s, tx, ty, tile.header.origin_z);
+    if let (Some(b), Some(cands)) = (&built, job.breach.get(&(tx, ty)))
+        && let Some(open) = tile_from_cache(p, job.src, tx, ty, PartStates(open_states))
+    {
+        tile.links.extend(links::breach(p, job.class.radius_mm, cands, &b.compact, &open.compact));
+    }
+    (!tile.polys.is_empty() || !tile.links.is_empty()).then_some((tile, stats))
+}
+
+/// The class settings and span source of every ground class, for rebuilding tiles from a `.cwnav`'s cache
+/// (round CW5's run time and the tests): (class, params, leader class).
+pub fn class_plan(classes: &[AgentClass]) -> Vec<(AgentClass, ClassParams, AgentClass)> {
+    let mut out = Vec::new();
+    for (leader, members) in ground_groups(classes) {
+        for c in members {
+            out.push((c, ClassParams::of(&c, c.id != leader.id), leader));
+        }
+    }
+    out
 }
 
 /// Bake a scene file into `.cwnav` bytes.
 pub fn bake(scene_bytes: &[u8], opts: BakeOptions) -> Result<(Vec<u8>, BakeReport), FormatError> {
     let s = SceneView::open(scene_bytes)?;
     let mut report = BakeReport::default();
-    // The rasterisation group: the finest ground class (vehicle layers read it at coarser cells in CW2).
-    let ground = s
-        .classes
-        .iter()
-        .filter(|c| matches!(Domain::from_u8(c.domain), Some(Domain::Foot | Domain::GroundVehicle)))
-        .min_by_key(|c| (c.cell_mm, c.cell_h_mm, c.id));
+    let classes = s.classes.to_vec();
+    let groups = ground_groups(&classes);
+    let mut layers: Vec<u16> = groups.iter().flat_map(|(_, m)| m.iter().map(|c| c.layer)).collect();
+    layers.sort_unstable();
+    if layers.windows(2).any(|w| w[0] == w[1]) {
+        return Err(FormatError::Malformed { id: CLAS, what: "two ground classes bake into one layer".into() });
+    }
+    let cands = links::breach_candidates(&s);
+    let open_states = links::breach_states(&s);
     let mut cache: Vec<OwnedTileRecord> = Vec::new();
-    if let Some(c) = ground {
-        let g = Grid::of(&c);
+    let mut tiles: Vec<OwnedTileRecord> = Vec::new();
+    let mut raster_classes: Vec<String> = Vec::new();
+    for (leader, members) in &groups {
+        let g = Grid::of(leader);
         let tris = scene_tris(&s, &g);
         let jobs = tile_jobs(&g, &tris);
-        for tile in run_tiles(&g, &tris, &jobs, opts.threads).into_iter().flatten() {
+        let fine: Vec<CacheTile> =
+            par_map(&jobs, opts.threads, |((tx, ty), idx)| rasterise_tile(&g, *tx, *ty, &tris, idx))
+                .into_iter()
+                .flatten()
+                .collect();
+        raster_classes.push(leader.name_str());
+        for tile in &fine {
             report.spans += tile.spans.len() as u64;
             report.tagged_spans += tile.spans.iter().filter(|x| x.part != u16::MAX).count() as u64;
             report.inactive_spans += tile.spans.iter().filter(|x| x.state != 0).count() as u64;
@@ -164,26 +299,56 @@ pub fn bake(scene_bytes: &[u8], opts: BakeOptions) -> Result<(Vec<u8>, BakeRepor
             report.cache_stored_bytes += rec.stored.len() as u64;
             cache.push(rec);
         }
+        let map: BTreeMap<(i32, i32), &CacheTile> = fine.iter().map(|t| ((t.header.tx, t.header.ty), t)).collect();
+        for c in members {
+            let own = c.id == leader.id;
+            let p = ClassParams::of(c, !own);
+            let (src, mut list): (Source<'_>, BTreeSet<(i32, i32)>) = if own {
+                (Source::Own(&map), map.keys().map(|&(tx, ty)| (ty, tx)).collect())
+            } else {
+                let fg =
+                    FineGrid { cell_mm: leader.cell_mm, cell_h_mm: leader.cell_h_mm, tile: leader.tile_cells as i32 };
+                let k = (c.cell_mm / leader.cell_mm.max(1)) as i32;
+                (Source::Coarse(fg, &map), coarse_tiles(&p, fg.tile, k, &map))
+            };
+            for (tx, ty) in links::authored_tiles(&p, &s) {
+                list.insert((ty, tx));
+            }
+            let mut breach: BTreeMap<(i32, i32), Vec<BreachCandidate>> = BTreeMap::new();
+            for cand in &cands {
+                breach.entry(links::tile_of(&p, cand.center[0], cand.center[1])).or_default().push(*cand);
+            }
+            let job = ClassJob { class: *c, p, src, breach };
+            let list: Vec<(i32, i32)> = list.into_iter().collect();
+            let built = par_map(&list, opts.threads, |&(ty, tx)| class_tile(&job, &s, &open_states, tx, ty));
+            for (tile, stats) in built.into_iter().flatten() {
+                report.tiles += 1;
+                report.polys += tile.polys.len() as u64;
+                report.verts += tile.verts.len() as u64;
+                report.detail_tris += tile.detail_tris.len() as u64;
+                report.breach_links += tile.links.iter().filter(|l| l.kind == LinkKind::Breach as u8).count() as u64;
+                report.links += tile.links.iter().filter(|l| l.kind != LinkKind::Breach as u8).count() as u64;
+                report.bad_triangulations += stats.bad_triangulations as u64;
+                tiles.push(tile.to_record(0));
+            }
+        }
     }
     report.cache_tiles = cache.len() as u32;
+    let key = |r: &OwnedTileRecord| (r.key.layer, r.key.ty, r.key.tx);
+    cache.sort_by_key(key);
+    tiles.sort_by_key(key);
     let scene_meta = s.meta();
     let mut meta = vec![
         ("baker".to_string(), BAKER_VERSION.to_string()),
         ("scene_hash".to_string(), hex(&causeway_format::hash::hash128(scene_bytes))),
         ("scene_source_hash".to_string(), hex(&s.container.header.source_hash)),
-        ("raster_class".to_string(), ground.map(|c| c.name_str()).unwrap_or_default()),
+        ("raster_class".to_string(), raster_classes.join(",")),
     ];
     if let Some((_, v)) = scene_meta.iter().find(|(k, _)| k == "scene") {
         meta.push(("scene".to_string(), v.clone()));
     }
     meta.push(("report".to_string(), report.line()));
-    let nav = NavData {
-        source_hash: source_hash(scene_bytes),
-        classes: s.classes.to_vec(),
-        parts: s.parts.to_owned_graph(),
-        tiles: Vec::new(),
-        cache,
-        meta,
-    };
+    let nav =
+        NavData { source_hash: source_hash(scene_bytes), classes, parts: s.parts.to_owned_graph(), tiles, cache, meta };
     Ok((nav.to_bytes(), report))
 }

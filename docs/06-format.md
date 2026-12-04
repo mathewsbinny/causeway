@@ -150,6 +150,23 @@ Validated at open: canonical length and padding, polygon vertex / neighbour indi
 indices, BV indices and escapes, link kinds; the header's (layer, tx, ty) equals its directory key and its
 (class, layer) is in `CLAS`.
 
+Semantics as baked by CW2's ground pipeline (`causeway_build::pipeline`):
+- One tile per (class layer, tx, ty) that has polygons or links; each ground class bakes into its own layer.
+- Vertices are cell corners inside the tile, `0..=tile_cells` in x and y; polygons are convex, **counter-clockwise
+  seen from above (+z)**, 3-6 vertices. Vertices within two cell heights at the same x, y are shared. A wall edge
+  has `neis = 0`; an edge on the tile's boundary (both ends on x = 0, y = tile, x = tile or y = 0) is a portal with
+  side 0, 1, 2 or 3; neighbouring tiles' portal edges lie on the same grid line and overlap, but their vertices
+  need not coincide (the run time matches them by overlap, like Detour).
+- Polygon `area`: 1 ground, 2 walk-only, 3 shallow water (deeper than 0, at most the class's wading / fording
+  depth). `flags`: exactly one posture bit, 1 stand, 2 crouch, 4 prone (the highest posture the clearance fits).
+  `part`: the destructible part that carries the floor (rubble, a destructible floor), `0xFFFF` static.
+- Detail: one sub-mesh per polygon; triangles over the polygon's vertices plus interior samples (detail vertices,
+  tile cells, z in cell heights); detail triangle `flags` bit k marks edge `v[k] -> v[k+1]` on the polygon boundary.
+- BV tree: bounds in tile cells over polygon and detail vertices; median split on the longest axis.
+- Links: authored ladders / jumps / drops / doors (foot classes only) in the tile holding their start `a`,
+  `reference` = the scene link id, `radius` = half the authored width. Breach links (`kind 4`, flags both ways +
+  inactive, `reference` = part index) in the tile holding the part's centre.
+
 ### 6.3.2 Tile-cache payload (`TCAC` record, payload version 1, compressed)
 
 Header (32 B): `layer u16, reserved u16, tx i32, ty i32, width u16, height u16, border u16, reserved u16,
@@ -159,18 +176,21 @@ indices (the spans of column `c` are `spans[col[c]..col[c+1]]`), spans, overflow
 
 `CacheSpan` (8 B): `smin u16, smax u16` (cell heights above `origin_z`), `part u16` (`0xFFFF` static),
 `state u8, area u8` (area id in the low 7 bits; `0x80` = inactive). Within a column, spans are ordered by
-(smin, smax, state). Intact spans (state 0) are merged Recast-style; the part tag is the one whose triangle gave
-the top, the others go to the overflow list. Later-state spans (state > 0: rubble, a ruin) are kept separate and
-inactive, merged only with the same (part, state).
+(smin, smax, state). Spans merge Recast-style only within one source: the same (part, state), static with static,
+water markers with water markers (since CW2; CW1 merged every intact span and kept the other parts in the overflow
+list, which lost each part's own extent). So a rebuild that switches a part off removes exactly its solid. Later-
+state spans (state > 0: rubble, a ruin) carry the inactive flag; a span is active when its part is in its state.
+The overflow list is kept in the format and is empty in CW2's bakes. Water surfaces are marker spans with area
+`0x7F` (not solid; the pipeline measures water depth from their top).
 
 `SpanPart` (8 B): `span u32, part u16, state u8, reserved u8`, sorted by span.
 
-Area ids: 0 not walkable (too steep, no-nav, ladder geometry), 1 ground, 2 walk-only.
+Area ids: 0 not walkable (too steep, no-nav, ladder geometry), 1 ground, 2 walk-only, `0x7F` water surface marker.
 
 ### 6.3.3 Source hash
 
 `FNV-1a-128("causeway-bake\0" || len64 || baker version || len64 || scene file bytes)` with
-`BAKER_VERSION = "causeway-build <crate version> raster-1"`. The scene bytes hold the classes and bake settings,
+`BAKER_VERSION = "causeway-build <crate version> navmesh-1"` (CW1: `raster-1`). The scene bytes hold the classes and bake settings,
 so the hash covers scene + settings + baker. The algorithm tag is bumped whenever the baker's output bytes change.
 
 ## 6.4 Shared layouts

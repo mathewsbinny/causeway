@@ -260,9 +260,13 @@ pub fn house() -> Scene {
     flat(&mut b, 32.0);
     let (x0, y0, x1, y1) = (10.0f32, 10.0f32, 20.0f32, 18.0f32);
     let t = 0.3f32;
-    // Ground floor slab and upper floor (with a stair opening at x 11..12.2, y 10.3..13).
+    // Ground floor slab and upper floor, with a stair opening over the inner staircase (x 10.3..11.7,
+    // y 12.3..16.5): four slab pieces around it.
     b.add_box([x0, y0, 0.0], [x1, y1, 0.1], PieceKind::Static);
-    b.add_box([x0, y0, 3.0], [x1, y1, 3.2], PieceKind::Static);
+    b.add_box([x0, y0, 3.0], [x1, 12.3, 3.2], PieceKind::Static);
+    b.add_box([11.7, 12.3, 3.0], [x1, y1, 3.2], PieceKind::Static);
+    b.add_box([x0, 16.5, 3.0], [11.7, y1, 3.2], PieceKind::Static);
+    b.add_box([x0, 12.3, 3.0], [x0 + t, 16.5, 3.2], PieceKind::Static);
     // Ground floor walls, a 1.2 m door gap in the south wall.
     b.add_box([x0, y0, 0.1], [14.0, y0 + t, 3.0], PieceKind::Static);
     b.add_box([15.2, y0, 0.1], [x1, y0 + t, 3.0], PieceKind::Static);

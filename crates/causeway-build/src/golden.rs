@@ -1,18 +1,27 @@
 //! The golden ratchet (docs/05-plan.md 5.2): per corpus scene, the scene file hash, the `.cwnav` hash and the bake
-//! report. A bake whose bytes differ from its golden fails the tests; re-recording needs a stated reason, which is
+//! report, plus per class the polygons, walkable area, islands and links per kind ([`crate::inspect::summary`]).
+//! A bake whose bytes differ from its golden fails the tests; re-recording needs a stated reason, which is
 //! appended to the file's change log, so goldens never change silently.
 //!
 //! Re-record: `CAUSEWAY_BLESS_REASON="why the bytes changed" cargo test -p causeway-build --test goldens`.
 
 use std::collections::BTreeMap;
 
+use causeway_format::NavView;
 use causeway_format::hash::{hash128, hex};
 
 use crate::bake::BakeReport;
 
 /// The golden line of one scene.
 pub fn line(name: &str, scene: &[u8], nav: &[u8], r: &BakeReport) -> String {
-    format!("{name} scene={} nav={} nav_bytes={} {}", hex(&hash128(scene)), hex(&hash128(nav)), nav.len(), r.line())
+    let classes = NavView::open(nav).map(|v| crate::inspect::summary(&v).join(" ")).unwrap_or_default();
+    format!(
+        "{name} scene={} nav={} nav_bytes={} {} | {classes}",
+        hex(&hash128(scene)),
+        hex(&hash128(nav)),
+        nav.len(),
+        r.line()
+    )
 }
 
 /// A parsed goldens file: the change log (comment lines) and the golden line per scene.
