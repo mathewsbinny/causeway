@@ -1,0 +1,695 @@
+//! `.cwnav`: the baked navigation world (docs/06-format.md, section 3).
+//!
+//! Chunks (canonical order): `CLAS`, `PART`, `TILE`, `TCAC`, `META`. Readers skip chunks they do not know (the
+//! later rounds' `WATR`, `AIRF`, `XLNK`, `HPA0`, `TACT`); a different file major version is refused.
+//!
+//! `TILE` records hold one navmesh tile per (layer, tx, ty), stored raw so they are read in place from the mapped
+//! file. `TCAC` records hold the tile cache (pre-filter spans with part tags), compressed with `CWLZ1`, decoded
+//! only when a tile is rebuilt.
+
+use crate::common::{
+    AgentClass, CLAS, DestructionGraph, DestructionView, META, PART, check_classes, decode_meta, encode_array,
+    encode_meta, record_array,
+};
+use crate::container::ChunkId;
+use crate::container::{Container, ContainerWriter, FormatError, malformed};
+use crate::le::{Record, Records, push_all};
+use crate::sect;
+use crate::tiles::{OwnedTileRecord, TileKey, TileSet, write_tile_set};
+
+/// File magic.
+pub const MAGIC: [u8; 4] = *b"CWNV";
+/// Format major version this crate reads and writes.
+pub const MAJOR: u16 = 1;
+/// Format minor version this crate writes.
+pub const MINOR: u16 = 0;
+/// `TILE`: navmesh tiles.
+pub const TILE: ChunkId = ChunkId(*b"TILE");
+/// `TCAC`: the tile cache.
+pub const TCAC: ChunkId = ChunkId(*b"TCAC");
+/// Payload layout version of [`NavTile`].
+pub const NAV_TILE_VERSION: u8 = 1;
+/// Payload layout version of [`CacheTile`].
+pub const CACHE_TILE_VERSION: u8 = 1;
+/// Maximum vertices per polygon.
+pub const MAX_POLY_VERTS: usize = 6;
+/// Neighbour value: no neighbour (a wall).
+pub const NEI_NONE: u16 = 0;
+/// Neighbour flag: the edge is a portal to the neighbouring tile; the low 3 bits give the side (0 = -x, 1 = +y,
+/// 2 = +x, 3 = -y).
+pub const NEI_PORTAL: u16 = 0x8000;
+
+crate::record! {
+    /// Header of a navmesh tile payload (48 bytes). Vertex coordinates are cells from the tile's corner
+    /// (x, y in `cell_mm`, z in `cell_h_mm` above `origin_z`).
+    pub struct NavTileHeader(48) {
+        /// Layer.
+        layer: u16,
+        /// Agent class id.
+        class: u16,
+        /// Tile column.
+        tx: i32,
+        /// Tile row.
+        ty: i32,
+        /// Z of vertex z = 0, in cell heights above the class origin.
+        origin_z: i32,
+        /// Vertices.
+        vert_count: u32,
+        /// Polygons.
+        poly_count: u32,
+        /// Detail sub-meshes (0 or `poly_count`).
+        detail_mesh_count: u32,
+        /// Detail vertices.
+        detail_vert_count: u32,
+        /// Detail triangles.
+        detail_tri_count: u32,
+        /// BV-tree nodes.
+        bv_node_count: u32,
+        /// Off-mesh links.
+        link_count: u32,
+        /// Reserved, zero.
+        reserved: u32,
+    }
+}
+
+crate::record! {
+    /// A navmesh polygon (32 bytes).
+    pub struct Poly(32) {
+        /// Vertex indices (first `vert_count` used, rest zero).
+        verts: [u16; 6],
+        /// Per edge: [`NEI_NONE`], 1 + neighbour polygon index, or [`NEI_PORTAL`] | side.
+        neis: [u16; 6],
+        /// Number of vertices (3..=6).
+        vert_count: u8,
+        /// Area id (cost class).
+        area: u8,
+        /// Flags (walk, crouch, prone, ...).
+        flags: u16,
+        /// Destructible part that carries this polygon (index into `PART` parts), or `0xFFFF` for static.
+        part: u16,
+        /// Reserved, zero.
+        reserved: u16,
+    }
+}
+
+crate::record! {
+    /// Detail sub-mesh of one polygon (12 bytes).
+    pub struct DetailMesh(12) {
+        /// First detail vertex.
+        vert_base: u32,
+        /// First detail triangle.
+        tri_base: u32,
+        /// Detail vertices.
+        vert_count: u16,
+        /// Detail triangles.
+        tri_count: u16,
+    }
+}
+
+crate::record! {
+    /// A detail triangle (4 bytes): indices < poly vert count are polygon vertices, the rest detail vertices.
+    pub struct DetailTri(4) {
+        /// Corner indices.
+        v: [u8; 3],
+        /// Edge flags.
+        flags: u8,
+    }
+}
+
+crate::record! {
+    /// A BV-tree node (16 bytes): bounds in cells; `index` >= 0 is a polygon, < 0 is minus the escape offset.
+    pub struct BvNode(16) {
+        /// Minimum corner.
+        min: [u16; 3],
+        /// Maximum corner.
+        max: [u16; 3],
+        /// Polygon index or negative escape offset.
+        index: i32,
+    }
+}
+
+/// Off-mesh link kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LinkKind {
+    /// Ladder.
+    Ladder = 1,
+    /// Jump up a ledge.
+    JumpUp = 2,
+    /// Drop down a ledge.
+    Drop = 3,
+    /// Through a destructible part once destroyed (starts inactive).
+    Breach = 4,
+    /// Door.
+    Door = 5,
+}
+
+impl LinkKind {
+    /// From the stored byte.
+    pub fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            1 => Self::Ladder,
+            2 => Self::JumpUp,
+            3 => Self::Drop,
+            4 => Self::Breach,
+            5 => Self::Door,
+            _ => return None,
+        })
+    }
+    /// Lower-case name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ladder => "ladder",
+            Self::JumpUp => "jump_up",
+            Self::Drop => "drop",
+            Self::Breach => "breach",
+            Self::Door => "door",
+        }
+    }
+}
+
+/// Link flag: traversable both ways.
+pub const LINK_BIDIR: u8 = 1;
+/// Link flag: inactive until an event activates it (breach links).
+pub const LINK_INACTIVE: u8 = 2;
+
+crate::record! {
+    /// An off-mesh link (32 bytes); ends in tile-local cells (they may lie outside the tile).
+    pub struct OffMeshLink(32) {
+        /// Start.
+        a: [i32; 3],
+        /// End.
+        b: [i32; 3],
+        /// Radius in cells.
+        radius: u16,
+        /// [`LinkKind`] as a byte.
+        kind: u8,
+        /// [`LINK_BIDIR`], [`LINK_INACTIVE`].
+        flags: u8,
+        /// Kind-specific reference (part index for breaches, door / ladder id).
+        reference: u32,
+    }
+}
+
+/// A navmesh tile (owned).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NavTile {
+    /// Header (counts are recomputed on encode).
+    pub header: NavTileHeader,
+    /// Vertices.
+    pub verts: Vec<[u16; 3]>,
+    /// Polygons.
+    pub polys: Vec<Poly>,
+    /// Detail sub-meshes.
+    pub detail_meshes: Vec<DetailMesh>,
+    /// Detail vertices.
+    pub detail_verts: Vec<[u16; 3]>,
+    /// Detail triangles.
+    pub detail_tris: Vec<DetailTri>,
+    /// BV tree.
+    pub bv_nodes: Vec<BvNode>,
+    /// Off-mesh links.
+    pub links: Vec<OffMeshLink>,
+}
+
+/// A navmesh tile read in place.
+#[derive(Clone, Copy, Debug)]
+pub struct NavTileView<'a> {
+    /// Header.
+    pub header: NavTileHeader,
+    /// Vertices.
+    pub verts: Records<'a, [u16; 3]>,
+    /// Polygons.
+    pub polys: Records<'a, Poly>,
+    /// Detail sub-meshes.
+    pub detail_meshes: Records<'a, DetailMesh>,
+    /// Detail vertices.
+    pub detail_verts: Records<'a, [u16; 3]>,
+    /// Detail triangles.
+    pub detail_tris: Records<'a, DetailTri>,
+    /// BV tree.
+    pub bv_nodes: Records<'a, BvNode>,
+    /// Off-mesh links.
+    pub links: Records<'a, OffMeshLink>,
+}
+
+fn sec<'a, T: Record + 'a>(id: ChunkId, d: &'a [u8], off: usize, n: u32) -> Result<Records<'a, T>, FormatError> {
+    d.get(off..).and_then(|b| Records::new(b, n as usize)).ok_or_else(|| malformed(id, "section out of range"))
+}
+
+fn nav_sizes(h: &NavTileHeader) -> Option<[usize; 7]> {
+    Some([
+        sect::bytes_of(h.vert_count, 6)?,
+        sect::bytes_of(h.poly_count, Poly::SIZE)?,
+        sect::bytes_of(h.detail_mesh_count, DetailMesh::SIZE)?,
+        sect::bytes_of(h.detail_vert_count, 6)?,
+        sect::bytes_of(h.detail_tri_count, DetailTri::SIZE)?,
+        sect::bytes_of(h.bv_node_count, BvNode::SIZE)?,
+        sect::bytes_of(h.link_count, OffMeshLink::SIZE)?,
+    ])
+}
+
+impl NavTile {
+    /// Encode the payload (header counts filled in).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut h = self.header;
+        h.vert_count = self.verts.len() as u32;
+        h.poly_count = self.polys.len() as u32;
+        h.detail_mesh_count = self.detail_meshes.len() as u32;
+        h.detail_vert_count = self.detail_verts.len() as u32;
+        h.detail_tri_count = self.detail_tris.len() as u32;
+        h.bv_node_count = self.bv_nodes.len() as u32;
+        h.link_count = self.links.len() as u32;
+        let mut hb = Vec::new();
+        h.push_to(&mut hb);
+        sect::write(
+            &hb,
+            &[
+                &encode_array(&self.verts),
+                &encode_array(&self.polys),
+                &encode_array(&self.detail_meshes),
+                &encode_array(&self.detail_verts),
+                &encode_array(&self.detail_tris),
+                &encode_array(&self.bv_nodes),
+                &encode_array(&self.links),
+            ],
+        )
+    }
+
+    /// The tile record for this tile (stored raw, readable in place).
+    pub fn to_record(&self, revision: u32) -> OwnedTileRecord {
+        let key = TileKey { layer: self.header.layer, tx: self.header.tx, ty: self.header.ty };
+        OwnedTileRecord::encode(key, NAV_TILE_VERSION, revision, &self.encode(), crate::tiles::CODEC_NONE)
+    }
+}
+
+impl<'a> NavTileView<'a> {
+    /// Validate a navmesh tile payload: canonical size, every index in range.
+    pub fn parse(d: &'a [u8]) -> Result<Self, FormatError> {
+        let bad = |w: &str| malformed(TILE, w.to_string());
+        if d.len() < NavTileHeader::SIZE {
+            return Err(bad("tile header truncated"));
+        }
+        let h = NavTileHeader::read(d);
+        if h.reserved != 0 {
+            return Err(bad("tile header reserved field"));
+        }
+        let sizes = nav_sizes(&h).ok_or_else(|| bad("tile counts overflow"))?;
+        let (o, total) = sect::layout(NavTileHeader::SIZE, &sizes).ok_or_else(|| bad("tile counts overflow"))?;
+        if total != d.len() || !sect::padding_is_zero(d, NavTileHeader::SIZE, &o, &sizes) {
+            return Err(bad("tile length or padding is not canonical"));
+        }
+        let v = Self {
+            header: h,
+            verts: sec(TILE, d, o[0], h.vert_count)?,
+            polys: sec(TILE, d, o[1], h.poly_count)?,
+            detail_meshes: sec(TILE, d, o[2], h.detail_mesh_count)?,
+            detail_verts: sec(TILE, d, o[3], h.detail_vert_count)?,
+            detail_tris: sec(TILE, d, o[4], h.detail_tri_count)?,
+            bv_nodes: sec(TILE, d, o[5], h.bv_node_count)?,
+            links: sec(TILE, d, o[6], h.link_count)?,
+        };
+        for p in v.polys.iter() {
+            let n = p.vert_count as usize;
+            if !(3..=MAX_POLY_VERTS).contains(&n) {
+                return Err(bad("polygon vertex count"));
+            }
+            if p.verts[..n].iter().any(|&i| i as u32 >= h.vert_count) {
+                return Err(bad("polygon vertex index"));
+            }
+            for &e in &p.neis[..n] {
+                if e & NEI_PORTAL == 0 && e != NEI_NONE && (e - 1) as u32 >= h.poly_count {
+                    return Err(bad("polygon neighbour index"));
+                }
+            }
+            if p.reserved != 0 || p.verts[n..].iter().chain(&p.neis[n..]).any(|&x| x != 0) {
+                return Err(bad("polygon unused fields must be zero"));
+            }
+        }
+        if h.detail_mesh_count != 0 && h.detail_mesh_count != h.poly_count {
+            return Err(bad("detail mesh count"));
+        }
+        for (i, m) in v.detail_meshes.iter().enumerate() {
+            let pv = v.polys.get(i).map_or(0, |p| p.vert_count as u32);
+            if m.vert_base as u64 + m.vert_count as u64 > h.detail_vert_count as u64
+                || m.tri_base as u64 + m.tri_count as u64 > h.detail_tri_count as u64
+            {
+                return Err(bad("detail mesh range"));
+            }
+            for t in m.tri_base..m.tri_base + m.tri_count as u32 {
+                let t = v.detail_tris.get(t as usize).ok_or_else(|| bad("detail tri"))?;
+                if t.v.iter().any(|&k| k as u32 >= pv + m.vert_count as u32) {
+                    return Err(bad("detail triangle index"));
+                }
+            }
+        }
+        let nb = h.bv_node_count as i64;
+        for (i, n) in v.bv_nodes.iter().enumerate() {
+            let ok = if n.index >= 0 { (n.index as u32) < h.poly_count } else { i as i64 - n.index as i64 <= nb };
+            if !ok {
+                return Err(bad("BV node index"));
+            }
+        }
+        for l in v.links.iter() {
+            if LinkKind::from_u8(l.kind).is_none() || l.flags & !(LINK_BIDIR | LINK_INACTIVE) != 0 {
+                return Err(bad("link kind or flags"));
+            }
+        }
+        Ok(v)
+    }
+
+    /// Copy into an owned tile.
+    pub fn to_owned_tile(&self) -> NavTile {
+        NavTile {
+            header: self.header,
+            verts: self.verts.to_vec(),
+            polys: self.polys.to_vec(),
+            detail_meshes: self.detail_meshes.to_vec(),
+            detail_verts: self.detail_verts.to_vec(),
+            detail_tris: self.detail_tris.to_vec(),
+            bv_nodes: self.bv_nodes.to_vec(),
+            links: self.links.to_vec(),
+        }
+    }
+}
+
+crate::record! {
+    /// Header of a tile-cache payload (32 bytes). The grid includes a border of `border` cells on each side.
+    pub struct CacheTileHeader(32) {
+        /// Rasterisation group (classes that share one voxelisation).
+        layer: u16,
+        /// Reserved, zero.
+        reserved0: u16,
+        /// Tile column.
+        tx: i32,
+        /// Tile row.
+        ty: i32,
+        /// Columns, border included.
+        width: u16,
+        /// Rows, border included.
+        height: u16,
+        /// Border cells on each side.
+        border: u16,
+        /// Reserved, zero.
+        reserved1: u16,
+        /// Z of span height 0, in cell heights above the class origin.
+        origin_z: i32,
+        /// Spans.
+        span_count: u32,
+        /// Extra part tags.
+        overflow_count: u32,
+    }
+}
+
+/// Span flag: the span belongs to a later state and starts inactive.
+pub const SPAN_INACTIVE: u8 = 0x80;
+
+crate::record! {
+    /// A solid span in a cache column (8 bytes), bottom to top within a column.
+    pub struct CacheSpan(8) {
+        /// Bottom, cell heights above `origin_z`.
+        smin: u16,
+        /// Top, cell heights above `origin_z`.
+        smax: u16,
+        /// Destructible part that produced it (index into `PART` parts), or `0xFFFF` for static.
+        part: u16,
+        /// Part state that shows it (0 = intact).
+        state: u8,
+        /// Area id in the low 7 bits; [`SPAN_INACTIVE`] on top.
+        area: u8,
+    }
+}
+
+crate::record! {
+    /// An extra part tag of a span merged from several parts (8 bytes).
+    pub struct SpanPart(8) {
+        /// Span index.
+        span: u32,
+        /// Part index.
+        part: u16,
+        /// Part state.
+        state: u8,
+        /// Reserved, zero.
+        reserved: u8,
+    }
+}
+
+/// A tile-cache tile (owned).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CacheTile {
+    /// Header (counts recomputed on encode).
+    pub header: CacheTileHeader,
+    /// `width * height + 1` prefix indices: the spans of column `c` are `spans[columns[c]..columns[c + 1]]`.
+    pub columns: Vec<u32>,
+    /// Spans.
+    pub spans: Vec<CacheSpan>,
+    /// Extra part tags, sorted by span.
+    pub overflow: Vec<SpanPart>,
+}
+
+/// A tile-cache tile viewed over decoded bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct CacheTileView<'a> {
+    /// Header.
+    pub header: CacheTileHeader,
+    /// Column prefix indices.
+    pub columns: Records<'a, u32>,
+    /// Spans.
+    pub spans: Records<'a, CacheSpan>,
+    /// Extra part tags.
+    pub overflow: Records<'a, SpanPart>,
+}
+
+impl CacheTile {
+    /// Encode the payload (header counts filled in).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut h = self.header;
+        h.span_count = self.spans.len() as u32;
+        h.overflow_count = self.overflow.len() as u32;
+        let mut hb = Vec::new();
+        h.push_to(&mut hb);
+        let mut cols = Vec::new();
+        push_all(&mut cols, &self.columns);
+        sect::write(&hb, &[&cols, &encode_array(&self.spans), &encode_array(&self.overflow)])
+    }
+
+    /// The tile record for this cache tile (compressed).
+    pub fn to_record(&self, revision: u32) -> OwnedTileRecord {
+        let key = TileKey { layer: self.header.layer, tx: self.header.tx, ty: self.header.ty };
+        OwnedTileRecord::encode(key, CACHE_TILE_VERSION, revision, &self.encode(), crate::tiles::CODEC_LZ)
+    }
+}
+
+impl<'a> CacheTileView<'a> {
+    /// Validate a decoded tile-cache payload.
+    pub fn parse(d: &'a [u8]) -> Result<Self, FormatError> {
+        let bad = |w: &str| malformed(TCAC, w.to_string());
+        if d.len() < CacheTileHeader::SIZE {
+            return Err(bad("cache header truncated"));
+        }
+        let h = CacheTileHeader::read(d);
+        if h.reserved0 != 0 || h.reserved1 != 0 {
+            return Err(bad("cache header reserved field"));
+        }
+        let ncol = h.width as u32 * h.height as u32 + 1;
+        let sizes = [
+            sect::bytes_of(ncol, 4).ok_or_else(|| bad("cache counts"))?,
+            sect::bytes_of(h.span_count, CacheSpan::SIZE).ok_or_else(|| bad("cache counts"))?,
+            sect::bytes_of(h.overflow_count, SpanPart::SIZE).ok_or_else(|| bad("cache counts"))?,
+        ];
+        let (o, total) = sect::layout(CacheTileHeader::SIZE, &sizes).ok_or_else(|| bad("cache counts"))?;
+        if total != d.len() || !sect::padding_is_zero(d, CacheTileHeader::SIZE, &o, &sizes) {
+            return Err(bad("cache length or padding is not canonical"));
+        }
+        let v = Self {
+            header: h,
+            columns: Records::new(&d[o[0]..], ncol as usize).ok_or_else(|| bad("columns"))?,
+            spans: Records::new(&d[o[1]..], h.span_count as usize).ok_or_else(|| bad("spans"))?,
+            overflow: Records::new(&d[o[2]..], h.overflow_count as usize).ok_or_else(|| bad("overflow"))?,
+        };
+        let mut prev = 0u32;
+        for (i, c) in v.columns.iter().enumerate() {
+            if (i == 0 && c != 0) || c < prev || c > h.span_count {
+                return Err(bad("column index"));
+            }
+            prev = c;
+        }
+        if prev != h.span_count {
+            return Err(bad("last column index"));
+        }
+        let mut prev_span = 0u32;
+        for s in v.overflow.iter() {
+            if s.span >= h.span_count || s.span < prev_span {
+                return Err(bad("overflow span index"));
+            }
+            prev_span = s.span;
+        }
+        Ok(v)
+    }
+
+    /// The spans of column (x, y), border included.
+    pub fn column(&self, x: u16, y: u16) -> impl Iterator<Item = CacheSpan> + '_ {
+        let c = y as usize * self.header.width as usize + x as usize;
+        let a = self.columns.get(c).unwrap_or(0) as usize;
+        let b = self.columns.get(c + 1).unwrap_or(0) as usize;
+        (a..b).filter_map(move |i| self.spans.get(i))
+    }
+
+    /// Copy into an owned tile.
+    pub fn to_owned_tile(&self) -> CacheTile {
+        CacheTile {
+            header: self.header,
+            columns: self.columns.to_vec(),
+            spans: self.spans.to_vec(),
+            overflow: self.overflow.to_vec(),
+        }
+    }
+}
+
+/// A `.cwnav` file (owned), the writer's input.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NavData {
+    /// Hash of scene + settings + baker version.
+    pub source_hash: [u8; 16],
+    /// Agent classes.
+    pub classes: Vec<AgentClass>,
+    /// Destruction graph.
+    pub parts: DestructionGraph,
+    /// Navmesh tile records.
+    pub tiles: Vec<OwnedTileRecord>,
+    /// Tile-cache records.
+    pub cache: Vec<OwnedTileRecord>,
+    /// Provenance.
+    pub meta: Vec<(String, String)>,
+}
+
+impl NavData {
+    /// The file bytes, canonical and reproducible.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = ContainerWriter::new(MAGIC, MAJOR, MINOR, self.source_hash);
+        w.add(CLAS, 1, 0, encode_array(&self.classes));
+        w.add(PART, 1, 0, self.parts.encode());
+        w.add(TILE, 1, 0, write_tile_set(&self.tiles));
+        w.add(TCAC, 1, 0, write_tile_set(&self.cache));
+        w.add(META, 1, 0, encode_meta(&self.meta));
+        w.finish()
+    }
+}
+
+/// A validated `.cwnav` over borrowed (typically memory-mapped) bytes.
+#[derive(Clone, Debug)]
+pub struct NavView<'a> {
+    /// The container.
+    pub container: Container<'a>,
+    /// Agent classes.
+    pub classes: Records<'a, AgentClass>,
+    /// Destruction graph.
+    pub parts: DestructionView<'a>,
+    /// Navmesh tiles.
+    pub tiles: TileSet<'a>,
+    /// Tile cache.
+    pub cache: TileSet<'a>,
+}
+
+impl<'a> NavView<'a> {
+    /// Validate a whole file once: container, known chunks' versions and structure, every navmesh tile.
+    /// Tile-cache records are checked structurally here and decoded only on use ([`Self::cache_tile`]).
+    pub fn open(bytes: &'a [u8]) -> Result<Self, FormatError> {
+        let container = Container::parse(bytes, MAGIC, MAJOR)?;
+        let ch = container.require(CLAS)?;
+        ch.require_major(1)?;
+        let classes = record_array::<AgentClass>(ch)?;
+        check_classes(CLAS, &classes)?;
+        let parts = match container.chunk(PART) {
+            Some(c) => {
+                c.require_major(1)?;
+                DestructionView::parse(c)?
+            }
+            None => DestructionView::empty(),
+        };
+        let set = |id| -> Result<TileSet<'a>, FormatError> {
+            match container.chunk(id) {
+                Some(c) => {
+                    c.require_major(1)?;
+                    TileSet::parse(c)
+                }
+                None => Ok(TileSet::empty(id)),
+            }
+        };
+        let tiles = set(TILE)?;
+        let cache = set(TCAC)?;
+        if let Some(m) = container.chunk(META) {
+            decode_meta(m)?;
+        }
+        let v = Self { container, classes, parts, tiles, cache };
+        for r in v.tiles.iter() {
+            if r.payload_version != NAV_TILE_VERSION || r.codec != crate::tiles::CODEC_NONE {
+                return Err(malformed(TILE, "tile payload version or codec"));
+            }
+            v.check_tile_key(r.key, &NavTileView::parse(r.stored)?.header)?;
+        }
+        for r in v.cache.iter() {
+            if r.payload_version != CACHE_TILE_VERSION {
+                return Err(malformed(TCAC, "cache payload version"));
+            }
+        }
+        Ok(v)
+    }
+
+    fn check_tile_key(&self, key: TileKey, h: &NavTileHeader) -> Result<(), FormatError> {
+        if (h.layer, h.tx, h.ty) != (key.layer, key.tx, key.ty) {
+            return Err(malformed(TILE, "tile header does not match its directory entry"));
+        }
+        if !self.classes.iter().any(|c| c.id == h.class && c.layer == h.layer) {
+            return Err(malformed(TILE, "tile class / layer not in CLAS"));
+        }
+        Ok(())
+    }
+
+    /// The navmesh tile at a key, read in place (validated at open).
+    pub fn tile(&self, key: TileKey) -> Option<NavTileView<'a>> {
+        self.tiles.get(key).and_then(|r| NavTileView::parse(r.stored).ok())
+    }
+
+    /// Decode the tile-cache record at a key.
+    pub fn cache_tile(&self, key: TileKey) -> Option<Result<CacheTile, FormatError>> {
+        self.cache.get(key).map(|r| decode_cache_record(&r.raw(TCAC)?))
+    }
+
+    /// Provenance entries.
+    pub fn meta(&self) -> Vec<(String, String)> {
+        self.container.chunk(META).and_then(|m| decode_meta(m).ok()).unwrap_or_default()
+    }
+
+    /// Copy everything known into an owned [`NavData`] (unknown chunks are dropped).
+    pub fn to_owned_data(&self) -> NavData {
+        NavData {
+            source_hash: self.container.header.source_hash,
+            classes: self.classes.to_vec(),
+            parts: self.parts.to_owned_graph(),
+            tiles: self.tiles.iter().map(|r| r.to_owned_record()).collect(),
+            cache: self.cache.iter().map(|r| r.to_owned_record()).collect(),
+            meta: self.meta(),
+        }
+    }
+}
+
+/// Validate decoded tile-cache bytes and copy them out.
+pub fn decode_cache_record(raw: &[u8]) -> Result<CacheTile, FormatError> {
+    Ok(CacheTileView::parse(raw)?.to_owned_tile())
+}
+
+/// Validate a navmesh tile record before swapping it into a running world (CRC, version, layout).
+pub fn check_nav_record(r: &OwnedTileRecord) -> Result<(), FormatError> {
+    if !r.as_record().verify() {
+        return Err(malformed(TILE, "tile record checksum"));
+    }
+    if r.payload_version != NAV_TILE_VERSION || r.codec != crate::tiles::CODEC_NONE {
+        return Err(malformed(TILE, "tile payload version or codec"));
+    }
+    let h = NavTileView::parse(&r.stored)?.header;
+    if (h.layer, h.tx, h.ty) != (r.key.layer, r.key.tx, r.key.ty) {
+        return Err(malformed(TILE, "tile header does not match its key"));
+    }
+    Ok(())
+}

@@ -1,0 +1,13 @@
+[package]
+name = "causeway-steer"
+description = "causeway's steering: ORCA for infantry, path tracking for vehicles, boats and aircraft (zero dependencies)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Run-time crate: no external dependencies.
+[dependencies]
+
+[lints]
+workspace = true

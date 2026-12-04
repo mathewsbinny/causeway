@@ -1,0 +1,9 @@
+# causeway bake goldens: <scene> scene=<hash128 of .cwscene> nav=<hash128 of .cwnav> ...
+# One-way ratchet: any byte change fails the tests until re-recorded with a reason.
+# change: CW1: first goldens (tile cache only; navmesh tiles arrive in CW2)
+bridge scene=c06b4be638507daf46201aeb51b76bee nav=eddd7c927a7e63653172215c3ca2d7e4 nav_bytes=157056 tiles=0 cache_tiles=9 spans=40303 tagged=0 inactive=0 overflow=0 cache_raw=1008496 cache_stored=155828
+destructible_wall scene=e9cf2b386745bfe05c7af102a620c74b nav=2080bf916d78deac12e5c11f0cbba8ee nav_bytes=115792 tiles=0 cache_tiles=9 spans=29206 tagged=2163 inactive=1925 overflow=6 cache_raw=919776 cache_stored=114296
+house scene=4a3430905133e133add04fe3b1ba7053 nav=863aaf932c6d70fcc8ec19f6c69c46d4 nav_bytes=130496 tiles=0 cache_tiles=9 spans=38890 tagged=116 inactive=0 overflow=44 cache_raw=997552 cache_stored=129159
+ladder scene=f4a2afae35a9d606ffa048fb1c147fc4 nav=111f3c6c6a41aee14ec188cef0d94b94 nav_bytes=65808 tiles=0 cache_tiles=4 spans=16042 tagged=0 inactive=0 overflow=0 cache_raw=433248 cache_stored=64777
+shore scene=8f1e3e5e9e6528398df078738342e5a0 nav=8308fa10c2f5235f9ca0d5605673ef81 nav_bytes=267072 tiles=0 cache_tiles=9 spans=45838 tagged=0 inactive=0 overflow=0 cache_raw=1052768 cache_stored=265841
+stairs scene=2c50e4dd9a3bfcccb0ba69d5cfe61239 nav=b0cd3d39a05380c937ba23b81c9a4729 nav_bytes=114880 tiles=0 cache_tiles=9 spans=27631 tagged=0 inactive=0 overflow=0 cache_raw=907136 cache_stored=113659

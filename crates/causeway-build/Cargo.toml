@@ -1,0 +1,22 @@
+[package]
+name = "causeway-build"
+description = "causeway's offline baker: .cwscene -> .cwnav, the synthetic test corpus and the cwtool command"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Bake tiles in parallel with rayon; the output bytes are identical to the single-threaded path.
+parallel = ["dep:rayon"]
+
+[dependencies]
+causeway-format.workspace = true
+rayon = { workspace = true, optional = true }
+
+[[bin]]
+name = "cwtool"
+path = "src/bin/cwtool.rs"
+
+[lints]
+workspace = true

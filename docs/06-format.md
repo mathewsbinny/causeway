@@ -1,0 +1,236 @@
+# 6. On-disk formats, as built (round CW1)
+
+Round CW1, 2026-12-03. The code is `crates/causeway-format`; this page is the spec it implements. Both files are
+little-endian, Z-up, metres. Format version **1.0** for both.
+
+Design rules (the user's refinements of 2026-12-03):
+
+1. **Zero-copy loading.** Chunks start at 16-byte boundaries; every record has a fixed little-endian layout with
+   no implicit padding, read in place from the (memory-mapped) file. Opening a file validates bounds, checksums and
+   references once; after that a tile is a slice of the file, not a parsed copy. (Records are read field by field
+   with `from_le_bytes`, so there is no `unsafe` and no dependence on host alignment or endianness; the 16-byte
+   alignment keeps a pointer-cast reader in another language possible.)
+2. **Per-tile records**, each independently compressed and versioned (section 4), for streaming, single-tile
+   rebuilds and hot-swapping a re-baked tile (`causeway_runtime::World::swap_tile`).
+3. **Deterministic bytes.** The layout is canonical (section 1.3): the same data always gives the same bytes, and
+   the reader refuses any other placement, so write -> read -> write is byte-identical. Bakes use integer
+   quantisation, fixed orders and no hash-map iteration; `META` holds no clocks.
+4. **Debug export**: `cwtool json` (JSON) and `cwtool obj` (Wavefront OBJ) for viewing and diffing.
+5. **No run-time dependencies**: the LZ codec (`CWLZ1`, section 5), CRC-32 and the 128-bit hash are built in.
+
+## 6.1 The container (both files)
+
+### 6.1.1 Header (64 bytes)
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | `[u8; 4]` | magic: `CWSC` (scene) or `CWNV` (nav) |
+| 4 | u16 | format major version (1) |
+| 6 | u16 | format minor version (0) |
+| 8 | u16 | header size (64) |
+| 10 | u16 | chunk-table entry size (32) |
+| 12 | u8 | axis tag (1 = Z up, right-handed) |
+| 13 | u8 | unit tag (1 = metres) |
+| 14 | u16 | flags (0) |
+| 16 | u32 | chunk count |
+| 20 | u32 | chunk-table offset (64) |
+| 24 | u64 | file size |
+| 32 | `[u8; 16]` | source hash (section 6.3.3 for `.cwnav`; producer-defined for `.cwscene`) |
+| 48 | u32 | CRC-32 of the chunk table |
+| 52 | `[u8; 8]` | reserved (0) |
+| 60 | u32 | CRC-32 of header bytes 0..60 |
+
+### 6.1.2 Chunk table (32 bytes per entry, right after the header)
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | `[u8; 4]` | chunk id |
+| 4 | u16 | chunk layout major version |
+| 6 | u16 | chunk layout minor version |
+| 8 | u64 | payload offset (a multiple of 16) |
+| 16 | u64 | payload size |
+| 24 | u32 | CRC-32 of the payload |
+| 28 | u32 | reserved (0) |
+
+### 6.1.3 Canonical layout and validation
+
+The first payload starts at `align16(64 + 32 * count)`; each next payload at `align16(end of the previous)`; the
+file ends at `align16(end of the last)`. Every gap is zero. The reader checks, in this order: the magic; the major
+version (offset 4 is fixed for all versions, so a newer major is reported as such); the header CRC; the header
+fields; the file size (shorter = truncated, longer = trailing bytes); the table CRC; then per chunk the alignment,
+bounds, canonical position, zero padding, payload CRC and duplicate ids.
+
+**Versions.** A different file major is refused (`MajorVersion`); a newer minor is read. A known chunk with a
+different chunk major is refused (`ChunkVersion`); a newer chunk minor is read (minor revisions may only append
+fields a 1.0 reader can ignore). **Unknown chunks are skipped**; `ContainerWriter::from_container` keeps them
+verbatim, the typed writers drop them.
+
+CRC-32 is IEEE 802.3 (reflected 0xEDB88320, check value `CBF43926`).
+
+## 6.2 `.cwscene`: the source scene
+
+Chunks, canonical order. Every array chunk's length must be a whole number of records. "Sectioned" chunks have a
+16-byte header of `u32` counts (unused slots 0) followed by one section per count, each at a 16-byte boundary
+(offsets computed, not stored), the payload padded to 16.
+
+| Chunk | Layout | Contents |
+|---|---|---|
+| `CLAS` | array of `AgentClass` (80 B) | agent classes and bake settings (6.4.1); required |
+| `VERT` | array of `[f32; 3]` | vertices of solids and water |
+| `TRIS` | array of `[u32; 3]` | triangles, indices into `VERT` |
+| `PIEC` | array of `Piece` (24 B) | tagged triangle ranges |
+| `HFLD` | sectioned: heightfields (48 B), samples (u16) | regular grids |
+| `WATR` | array of `WaterBody` (32 B) | water bodies, their surface triangles a range of `TRIS` |
+| `LINK` | array of `SceneLink` (48 B) | ladders, jumps, drops, doors |
+| `XSIT` | sectioned: sites (48 B), points (`[f32; 3]`), seats (32 B) | transition sites |
+| `SEED` | array of `Seed` (32 B) | spawns and objectives |
+| `PART` | 6.4.2 | destruction graph |
+| `META` | 6.4.3 | provenance |
+
+**`Piece`** (24 B): `tri_first u32, tri_count u32, kind u8, body u8, material u16, part u32, state u8, flags u8,
+reserved u16, reserved u32`. Kinds: 0 static, 1 destructible (shown by state `state` of part `part`), 2 walk-only
+(infantry may walk it, vehicles may not), 3 no-nav (solid, carries no navmesh: roofs), 4 ladder (climbed through a
+`LINK`), 5 water-blocker (boats only). Only destructible pieces name a part (else `0xFFFFFFFF`). `body` is the
+engine body class (BFBC2 `'h'` / `'c'`).
+
+**`Heightfield`** (48 B): `origin [f32; 3], cell f32, scale f32, width u32, height u32, sample_first u32,
+material u16, flags u16, reserved [u32; 3]`. Sample (i, j) is at `origin + (i cell, j cell, s scale)`; `0xFFFF` is
+a hole. At least 2 x 2 samples.
+
+**`WaterBody`** (32 B): `id u32, kind u8 (0 sea, 1 river, 2 pond), flags u8, reserved u16, tri_first u32,
+tri_count u32, depth_mm u32 (0 = from the ground), reserved [u32; 3]`.
+
+**`SceneLink`** (48 B): `kind u8 (1 ladder, 2 jump up, 3 drop, 5 door; never 4 breach, which is baked), flags u8
+(1 = both ways), reserved u16, id u32, a [f32; 3], b [f32; 3], width f32, part u32, reserved [u32; 2]`. Ladders run
+from `a` (bottom) to `b` (top).
+
+**`Site`** (48 B): `kind u8 (0 vehicle spawner, 1 deck, 2 airstrip, 3 helipad, 4 dock), team u8, class u16,
+id u32, pos [f32; 3], yaw f32, point_first u32, point_count u32, seat_first u32, seat_count u32, reserved [u32; 2]`.
+**`Seat`** (32 B): `seat u8, flags u8 (1 = may parachute), reserved u16, entry [f32; 3], radius f32, exit [f32; 3]`
+(relative to the site pose).
+
+**`Seed`** (32 B): `kind u8 (0 soldier spawn, 1 vehicle spawn, 2 objective), team u8, reserved u16, id u32,
+pos [f32; 3], yaw f32, reserved [u32; 2]`.
+
+Validation at open: every index and range in bounds, coordinates finite, known kinds, destructible pieces' part
+and state exist, reserved fields zero.
+
+## 6.3 `.cwnav`: the navigation world
+
+| Chunk | Layout | Contents | Since |
+|---|---|---|---|
+| `CLAS` | array of `AgentClass` | classes and settings (copied from the scene); required | CW1 |
+| `PART` | 6.4.2 | destruction graph (copied from the scene) | CW1 |
+| `TILE` | tile set (6.4), records raw | navmesh tiles, read in place | CW1 format, filled by CW2 |
+| `TCAC` | tile set (6.4), records `CWLZ1` | tile cache: rasterised spans with part tags | CW1 |
+| `META` | 6.4.3 | provenance, no clocks | CW1 |
+| `WATR`, `AIRF`, `XLNK`, `HPA0`, `TACT` | reserved ids | water layer, flight field, transitions, abstract graph, tactical layer | CW7-CW11 |
+
+### 6.3.1 Navmesh tile payload (`TILE` record, payload version 1)
+
+A 48-byte header, then seven sections, each at a 16-byte boundary (offsets computed from the counts), payload
+padded to 16. Coordinates are **cells** from the tile's corner: x, y in `cell_mm`, z in `cell_h_mm` above
+`origin_z` (itself in cell heights above the class origin). World x of vertex x is
+`origin_mm.x / 1000 + (tx * tile_cells + x) * cell_mm / 1000`.
+
+Header (48 B): `layer u16, class u16, tx i32, ty i32, origin_z i32, vert_count, poly_count, detail_mesh_count,
+detail_vert_count, detail_tri_count, bv_node_count, link_count, reserved` (all u32 after `origin_z`).
+
+| Section | Record |
+|---|---|
+| vertices | `[u16; 3]` |
+| polygons | `Poly` (32 B): `verts [u16; 6], neis [u16; 6], vert_count u8 (3..6), area u8, flags u16, part u16 (0xFFFF static), reserved u16`; `neis`: 0 wall, 1 + polygon, or `0x8000 | side` (portal to the neighbour tile; 0 -x, 1 +y, 2 +x, 3 -y); unused slots 0 |
+| detail meshes | `DetailMesh` (12 B): `vert_base u32, tri_base u32, vert_count u16, tri_count u16` (0 or one per polygon) |
+| detail vertices | `[u16; 3]` |
+| detail triangles | `[u8; 3]` corners (< poly verts: polygon vertex, else detail vertex) + `flags u8` |
+| BV tree | `BvNode` (16 B): `min [u16; 3], max [u16; 3], index i32` (>= 0 polygon, < 0 minus the escape offset) |
+| off-mesh links | `OffMeshLink` (32 B): `a [i32; 3], b [i32; 3]` (tile cells, may lie outside), `radius u16, kind u8 (1 ladder, 2 jump up, 3 drop, 4 breach, 5 door), flags u8 (1 both ways, 2 inactive), reference u32` |
+
+Validated at open: canonical length and padding, polygon vertex / neighbour indices, detail ranges and corner
+indices, BV indices and escapes, link kinds; the header's (layer, tx, ty) equals its directory key and its
+(class, layer) is in `CLAS`.
+
+### 6.3.2 Tile-cache payload (`TCAC` record, payload version 1, compressed)
+
+Header (32 B): `layer u16, reserved u16, tx i32, ty i32, width u16, height u16, border u16, reserved u16,
+origin_z i32, span_count u32, overflow_count u32`. The grid is the tile plus `border` cells on every side
+(`border = ceil(radius / cell) + 3` of the rasterising class). Sections: `width * height + 1` u32 column prefix
+indices (the spans of column `c` are `spans[col[c]..col[c+1]]`), spans, overflow tags.
+
+`CacheSpan` (8 B): `smin u16, smax u16` (cell heights above `origin_z`), `part u16` (`0xFFFF` static),
+`state u8, area u8` (area id in the low 7 bits; `0x80` = inactive). Within a column, spans are ordered by
+(smin, smax, state). Intact spans (state 0) are merged Recast-style; the part tag is the one whose triangle gave
+the top, the others go to the overflow list. Later-state spans (state > 0: rubble, a ruin) are kept separate and
+inactive, merged only with the same (part, state).
+
+`SpanPart` (8 B): `span u32, part u16, state u8, reserved u8`, sorted by span.
+
+Area ids: 0 not walkable (too steep, no-nav, ladder geometry), 1 ground, 2 walk-only.
+
+### 6.3.3 Source hash
+
+`FNV-1a-128("causeway-bake\0" || len64 || baker version || len64 || scene file bytes)` with
+`BAKER_VERSION = "causeway-build <crate version> raster-1"`. The scene bytes hold the classes and bake settings,
+so the hash covers scene + settings + baker. The algorithm tag is bumped whenever the baker's output bytes change.
+
+## 6.4 Shared layouts
+
+### 6.4.0 Tile sets (`TILE`, `TCAC`)
+
+Header (16 B): `record_count u32, entry_size u16 (32), reserved (10 B, 0)`. Directory: `TileEntry` (32 B):
+`layer u16, codec u8 (0 raw, 1 CWLZ1), payload_version u8, tx i32, ty i32, revision u32, offset u32 (from the
+payload start), stored_len u32, raw_len u32, crc u32 (CRC-32 of the stored bytes)`, strictly sorted by
+(layer, ty, tx) (binary search). Records follow in directory order, each at a 16-byte boundary, zero-padded.
+Raw records have `raw_len == stored_len`; `raw_len` is at most 64 MiB.
+
+`revision` is 0 from a full bake and bumped by each single-tile rebuild; `causeway_runtime::World::swap_tile`
+accepts a record only if its CRC, payload version, layout and key check out and its revision is newer. Plans keep
+`VersionStamp`s (tile, revision) and stay valid while none of their tiles changed.
+
+### 6.4.1 `AgentClass` (80 B)
+
+`name [u8; 16]` (zero-padded UTF-8), `id u16, domain u8 (0 foot, 1 ground vehicle, 2 boat, 3 rotary wing,
+4 fixed wing), flags u8, radius_mm, height_mm, crouch_height_mm, step_mm, slope_cdeg, water_mm (wade / ford depth
+or draft), turn_radius_mm, speed_mmps, cell_mm, cell_h_mm` (u32 each), `tile_cells u16, layer u16,
+origin_mm [i32; 3], reserved u32`. Integers (millimetres, centidegrees) so settings hash and bake exactly. Ids are
+unique; cell sizes and tile size non-zero.
+
+### 6.4.2 `PART`: the destruction graph
+
+Sectioned: counts (objects, parts, states, 0), then `DestObject` (16 B: `object_ref u32, part_first u32,
+part_count u32, ruin_part u16` (relative to `part_first`, `0xFFFF` none), `collapse_pct u8, reserved u8`),
+`DestPart` (16 B: `object u32, state_first u32, state_count u16` (>= 1; state 0 intact), `part_number u16,
+flags u32`), `DestState` (16 B: `part u32, health_permille u16, state u8, reserved u8, reserved [u32; 2]`).
+Ranges must point back (`parts[object.part_first..].object == object`, and so on).
+
+### 6.4.3 `META`
+
+UTF-8 lines `key=value\n` in the writer's fixed order (keys contain no `=`, nothing contains a newline). The baker
+writes `baker`, `scene_hash`, `scene_source_hash`, `raster_class`, `scene`, `report` (counts). No timestamps or
+timings: they would break byte reproducibility (timings go to logs and benchmark files instead).
+
+## 6.5 `CWLZ1`: the tile-cache codec
+
+A block is a run of sequences: token byte (high nibble literal count, low nibble match length - 4; 15 = extended
+by bytes adding up to a byte below 255), the literals, then (unless the block ends) a u16 offset (1..65535) and the
+match-length extension. The last sequence is literals only and ends exactly at the end of the block. Matches may
+overlap their output. The raw length lives in the tile entry; the decoder refuses any block that would overrun or
+underrun it, read past its input or point before its output. The encoder is greedy with a fixed 8192-entry hash
+table: deterministic on every platform.
+
+## 6.6 Tools and tests
+
+- `cwtool corpus <dir>`, `cwtool bake <in> <out> [--threads N]`, `cwtool json <file> [--full]`,
+  `cwtool obj <file> [--spans]`, `cwtool check <file>`.
+- `corpus/*.cwscene`: the synthetic corpus (stairs, two-storey house, bridge over a river, destructible wall with a
+  ruin, ladder tower, shore with pier, dock and boat spawner), byte-checked against the generator
+  (`CAUSEWAY_REGEN_CORPUS=1` rewrites them).
+- `goldens/corpus.txt`: per scene the scene hash, `.cwnav` hash, size and bake report; a change fails until
+  re-recorded with `CAUSEWAY_BLESS_REASON="<why>"`, which appends the reason to the file's change log.
+- Tests: write -> read -> write byte identity (container, typed `.cwnav` / `.cwscene`, tile sets), two bakes
+  identical (and the parallel bake under `--features parallel`), every truncation and every single-bit flip
+  refused, malformed contents with valid checksums refused, unknown chunks skipped and kept, major / minor version
+  rules, 16-byte alignment of chunks, records and tile sections, the codec (property test with a fixed seed,
+  corrupt and truncated blocks never panic), corpus loading, hot-swap with revisions.
+- `scripts/ci.ps1`: fmt, clippy `-D warnings`, the tests on x86_64, the parallel feature, and the run-time crates'
+  tests on `i686-pc-windows-msvc`.

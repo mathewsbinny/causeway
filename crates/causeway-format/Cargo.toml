@@ -1,0 +1,13 @@
+[package]
+name = "causeway-format"
+description = "causeway's on-disk containers: the .cwscene source scene and the .cwnav navigation world (zero dependencies)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Run-time crate: no dependencies, no unsafe (docs/02-integration.md 2.3).
+[dependencies]
+
+[lints]
+workspace = true

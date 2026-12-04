@@ -1,0 +1,16 @@
+[package]
+name = "causeway-nemesis"
+description = "The bridge between causeway and the nemesis bot framework (NavWorld / NavBackend implementations)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# nemesis itself joins as a dependency in round CW12 (the NavWorld trait lives in nemesis-nav); nemesis never
+# depends on causeway (docs/02-integration.md 2.1).
+[dependencies]
+causeway-runtime.workspace = true
+causeway-steer.workspace = true
+
+[lints]
+workspace = true

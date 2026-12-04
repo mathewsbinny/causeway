@@ -1,13 +1,30 @@
 [workspace]
 resolver = "2"
-# The crates (round CW1): causeway-format, causeway-build, causeway-runtime, causeway-steer, causeway-nemesis.
-members = []
+members = [
+    "crates/causeway-format",
+    "crates/causeway-build",
+    "crates/causeway-runtime",
+    "crates/causeway-steer",
+    "crates/causeway-nemesis",
+]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[workspace.dependencies]
+causeway-format = { path = "crates/causeway-format" }
+causeway-runtime = { path = "crates/causeway-runtime" }
+causeway-steer = { path = "crates/causeway-steer" }
+# The only external dependency allowed in the workspace (docs/05-plan.md 5.6, decision 6): causeway-build only,
+# behind its `parallel` feature, producing the same bytes as the single-threaded path.
+rayon = "=1.12.0"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
