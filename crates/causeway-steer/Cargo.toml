@@ -6,8 +6,10 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# Run-time crate: no external dependencies.
+# Run-time crate: no external dependencies (causeway's own run-time crates only).
 [dependencies]
+causeway-format.workspace = true
+causeway-runtime.workspace = true
 
 [lints]
 workspace = true

@@ -350,6 +350,77 @@ a small fraction of the level. So:
 - **Aircraft:** trajectory tracking (cross-track + altitude PID) feeding nemesis's `drive_rotary_wing` /
   `drive_fixed_wing` instead of raw goals.
 
+### 3.9.1 As built (round CW10): steering
+
+`causeway_steer` (`infantry.rs`, `crowd.rs`, `orca.rs`, `ground.rs`, `air.rs`, `output.rs`, `sim.rs`, `v2.rs`) plus
+one additive run-time module, `causeway_runtime::walls` (`World::boundary_segments`, `poly_attrs`, `is_breached`,
+`is_door_open`). Tests in `causeway-build/tests/steer.rs` on the steering scenes of `causeway_build::scorpus`
+(doorway, plaza, pillars), the corpus ladder and breach scenes and the CW6 vehicle scenes; goldens in
+`goldens/steer.txt`; timings with `cwsbench`. Deterministic: `f64` with + - x / sqrt and CW6's `fmath`
+trigonometry only, so the goldens are shared by x86_64 and i686. Every gain and input model is an estimate [E]
+until CW13 identifies BFBC2's input response.
+
+- **Infantry follower** (`InfantryFollower`): follows a CW3 `Path` corner by corner (reached within 0.35 m); every
+  6 ticks and on every corner change, surface raycasts from the agent pick the farthest waypoint in straight reach
+  (never past a link start, at most 25 m ahead, height within 0.6 m): Detour's `optimizePathVisibility` in spirit.
+  A waypoint hidden behind a corner (the agent was pushed there) triggers a *local re-funnel*: a plain A* from the
+  agent to that waypoint, its corners spliced in (at most every 0.5 s); only if that fails does `Replan::Blocked`
+  follow after 1 s. Arrival: slow within 1.5 m, done within 0.3 m. Posture from the polygon under the agent
+  (crouch-only -> `CROUCH`, prone-only -> `PRONE`).
+- **Waypoint kinds:** at a link start within 0.6 m a `Traversal` starts: `Ladder` holds forward (look pitch +-0.6) to
+  the link end; `JumpUp` holds jump for 6 ticks while moving; `Drop` walks off; `Breach` waits (`Status::Waiting`,
+  no stuck timer) until `World::is_breached(part)`; `Door` waits holding `INTERACT` while the door is closed.
+- **Re-plan triggers** (the follower never plans; it reports a `Replan` reason at most once a second until handed a
+  new path): `Invalidated` (stale world stamp), `Stuck` (remaining path not 0.5 m shorter in 3 s; not while waiting
+  or held up by other agents), `OffPath` (more than 2.5 m from the current leg), `Blocked` (above).
+- **ORCA** (`Orca::solve`, RVO2's algorithm, our code): agent lines over a 2 s horizon (responsibility 0.5 between
+  bots, 1.0 against outside movers such as players), the 10 nearest neighbours within 5 m in (distance, id) order;
+  **navmesh walls as static lines**: `World::boundary_segments` lists the uncovered parts of polygon edges (no
+  connection, or a connection into a polygon the cost model forbids) within 3 m; each becomes the half-plane
+  "approach the wall's closest point no faster than gap / 0.6 s". The mesh is already eroded by the class radius, so
+  walls keep only a 0.05 m margin. Infeasible sets fall back to RVO2's 3-D program with the wall lines kept hard.
+- **Crowd** (`Crowd`): synchronous ticks (everyone solves against last tick's velocities, agents in insertion order);
+  wall sets cached per agent, refreshed after 0.75 m, 15 ticks or a world change. Two deterministic symmetry
+  breakers: a *keep-right* bias (preferred velocity turned 0.15 rad clockwise when a neighbour is within 3 m) plus a
+  +-0.05 rad jitter hashed from (id, tick); and *standoff yields* for single-file gaps ORCA cannot share: two agents
+  within 1.6 m, both nearly still for 0.5 s although they want to move: facing each other, the larger id backs off
+  along its path at 1 m/s until the other is 2.5 m away (1-4 s); same way, the one behind stands for 1 s.
+- **Ground vehicles** (`GroundTracker`): the CW6 trajectory is split into segments at direction changes and pivots.
+  Lateral laws give a motion-frame curvature: pure pursuit (look-ahead 0.5 s x speed + 3 m, at most 15 m), Stanley
+  (gain 1.5, softening 1 m/s, heading error closed in 0.6 s, path curvature fed forward); `Lateral::Auto` = pure
+  pursuit forward above 3 m/s, Stanley below and when reversing. Wheeled: `tan(delta) = sign(v) L k` over a 0.7 rad
+  lock with a 3 m wheelbase (3.6 m radius, a 20 % margin on the lattice's turn radius); tracked: `yaw rate = |v| k`
+  over 0.8 rad/s; pivots turn on the spot (done within 0.06 rad). Speed: the profile 0.5 s ahead, a stopping ramp
+  `sqrt(2 x 0.6 decel x gap)` into every cusp / pivot / goal, a 1 m/s crawl floor, slower at full lock when off the
+  line; a speed loop (2.5 /s) to throttle (negative = reverse) or brake. Movers predicted at constant velocity over
+  3 s cap the speed to stop short of them (never a swerve). Re-plan: `OffPath` beyond 4 m, `Stuck` after 4 s nearly
+  still while the plan asks for speed, `Horizon` when a window that does not reach the goal has less than 25 m left
+  (CW6's `replan_m`), `Invalidated` on a stale stamp.
+- **Aircraft** (`HeliTracker`, `PlaneTracker`) follow any `AirTrajectory` (position, velocity, optional heading per
+  time; `PoseTrack` = timed poses): CW8's paths plug in through that trait. Helicopter: position (0.5 /s) ->
+  velocity (1 /s, drag fed forward) -> tilt (`pitch = -atan(a_fwd / g)`, `roll = atan(a_right / g)`, <= 0.45 rad)
+  -> pitch / roll axes (attitude gain 4 /s); height -> climb rate -> collective (the thrust that holds it at the
+  current tilt); heading from the path, else the direction of travel; a stop is braked into over the last 10 s.
+  Fixed wing: L1 carrot `max(2.5 s x V, 80 m)` ahead -> bank (<= 1 rad) -> roll; flight-path angle -> pitch;
+  throttle from the speed map plus 0.1 per m/s. The reference time waits for a late aircraft (full rate within 4 m
+  of error, a tenth 8 m later) and runs up to twice as fast for one that is ahead.
+- **Output** (`SteerOutput`, one per agent per tick): nemesis's intent (`move_dir`, `speed`, absolute `look_yaw` /
+  `look_pitch`) plus BFBC2's `EntryInputAction` axes by name: `throttle` (EIA 0: on-foot forward, ground throttle /
+  reverse, helicopter collective, plane throttle), `strafe` (1), `brake` (2), `yaw` (4: steer / pedals / rudder,
+  right +), `pitch` (5, nose up +), `roll` (6, right +), and `Buttons` (jump 15, change pose 26, interact 27,
+  parachute 28, sprint 31). Signs follow nemesis's `VehicleControlAxes`; the game's own signs are CW13's to check.
+- **Models** (`sim`): an infantry body moving by surface raycasts with a wall slide, a kinematic bicycle, a
+  skid-steer model, a helicopter (rate axes, thrust along the rotor) and a coordinated-turn plane: test and benchmark
+  stand-ins for the game, not BFBC2's physics.
+- **Measured** (tests, 30 Hz): ten agents through one 1.6 m door in 21.9 s one way and 37.8 s both ways, no
+  deadlock, never closer than 0.6 m; 20 agents crossing a ring in 10.5 s (open plaza) and 17.8 s (pillar field);
+  ladder climbed holding forward; breach waits without a re-plan request and crosses once breached; jeep U-turn with
+  a reverse leg within 1 m of the plan with all three lateral laws; tank pivot; a 300 m receding horizon in 5
+  windows. Timing (`cwsbench`, release, one thread, 64 agents, 900 ticks): pillar field 1.8 us per agent-tick
+  median (2.5 us p95; 116 us per 64-agent tick), open plaza 0.9 us, doorway 1.5 us; ground tracker 0.2 us per
+  vehicle-tick. Finding: 64 agents through the single door jam (3 arrivals in 30 s): a single door needs queueing
+  at the tactical layer, not more steering.
+
 ## 3.10 Tactical layer (kept, refined)
 
 From the same voxels: **cover points** along navmesh boundary edges where the solid next to the edge rises to

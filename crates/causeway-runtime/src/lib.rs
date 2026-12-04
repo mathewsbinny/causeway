@@ -11,6 +11,8 @@
 //!   tile is swapped or a link changes state, and a time-sliced [`hpa::Planner`] (plan in steps under a budget).
 //! - **Ground vehicles** (CW6, [`vehicle`]): a lattice hybrid A* (the user's BF1943 `rsnvhybrid`, ported) with
 //!   Reeds-Shepp / Dubins / pivot shots inside the corridor, a receding horizon, speed profiles.
+//! - **Steering support** (CW10, [`walls`]): boundary segments near a point (ORCA's static obstacles), polygon
+//!   attributes (posture), breach / door state.
 //!
 //! Start and goal points slightly off the mesh are snapped onto the nearest polygon within the request's extent
 //! (4 m in plan, 2 m in height by default), preferring a start / goal pair on the same island, so a bot standing
@@ -26,6 +28,7 @@ pub mod hpa;
 pub mod mesh;
 pub mod query;
 pub mod vehicle;
+pub mod walls;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -38,6 +41,7 @@ use causeway_format::{FormatError, OwnedTileRecord, TileKey};
 pub use cost::{AreaCosts, CostModel};
 pub use hpa::{AbstractGraph, PlanOptions, Planner};
 pub use query::RayHit;
+pub use walls::{PolyAttrs, WallSegment};
 
 use geom::P3;
 use mesh::{ClassMesh, LinkEnds, NONE, Src, Store};

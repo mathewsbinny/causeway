@@ -193,3 +193,10 @@ velocities); nemesis produces *why and what* (goals, tactics, which vehicle, whe
 geometric answer into `AgentCommand`s (move direction, axes, seat commands). The mapping from a desired trajectory
 to BFBC2 input axes (how much throttle gives what speed, steering lag) is engine-specific calibration that belongs
 in the host (battlefield-opfor), measured in game, passed to nemesis's controllers as parameters.
+
+As built (CW10, doc 03, 3.9.1): causeway-steer emits a per-tick `SteerOutput` already in BFBC2 terms, which CW12 /
+CW13 can use directly or as a reference: the world-frame intent nemesis's `AgentCommand` carries (`move_dir`,
+`speed`, look angles) and the `EntryInputAction` axes and buttons the host writes for a virtual player
+(`SteerOutput::eia_analogs`, `Buttons::eia`; throttle 0, strafe 1, brake 2, yaw 4, pitch 5, roll 6; jump 15, change
+pose 26, interact 27, parachute 28, sprint 31). The input models behind the axes (`GroundParams`, `HeliParams`,
+`PlaneParams`) are the calibration hook: measured in game and passed in.

@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "causeway-format",
  "causeway-runtime",
+ "causeway-steer",
  "rayon",
 ]
 
@@ -33,6 +34,10 @@ dependencies = [
 [[package]]
 name = "causeway-steer"
 version = "0.1.0"
+dependencies = [
+ "causeway-format",
+ "causeway-runtime",
+]
 
 [[package]]
 name = "crossbeam-deque"
