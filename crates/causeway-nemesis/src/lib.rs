@@ -13,7 +13,9 @@
 //!   events (`SeatOccupancy`, `VehicleGone`), so replays reproduce them.
 //! - **Destruction**: part, collapse, door and blocker events go to [`World::apply`]. With a [`TileBuilder`] the
 //!   queued tiles are rebuilt at once (the whole queue, in the world's order) and the tactical layer refreshed;
-//!   the bridge's version moves so executors replan.
+//!   the bridge's version moves so executors replan. With [`BridgeOptions::rebuild_budget`] set (round CW13: a game
+//!   host) the queue is rebuilt a slice per tick instead, in `observe` (nemesis calls it once a tick), or by the
+//!   host through [`CausewayNav::rebuild_step`].
 //! - **Tactics**: CW11's [`Tactical`] answers cover, lines of sight, exposure, perches (roles sniper / MG / AT,
 //!   weighted by the objectives near the front) and lanes.
 //!
@@ -132,6 +134,10 @@ pub struct BridgeOptions {
     pub moved_m: f64,
     /// Answer lane queries (off: nemesis spreads squads by crowding and jitter alone; for comparisons).
     pub lanes: bool,
+    /// Rebuild destroyed tiles a slice per tick (`observe`) under this budget, instead of the whole queue in
+    /// `apply_event` (none, the default: CW12's behaviour). A game host sets a tile budget (deterministic) so one
+    /// collapse never stalls a frame.
+    pub rebuild_budget: Option<RebuildBudget>,
 }
 
 impl Default for BridgeOptions {
@@ -144,6 +150,7 @@ impl Default for BridgeOptions {
             mm: MmOptions::default(),
             moved_m: 12.0,
             lanes: true,
+            rebuild_budget: None,
         }
     }
 }
@@ -192,6 +199,8 @@ pub struct BridgeCounters {
     pub tiles_rebuilt: u64,
     /// The bridge's version (moves with every world change).
     pub version: u64,
+    /// Tiles queued for a rebuild (budgeted rebuilds: not yet swapped in).
+    pub pending: usize,
 }
 
 impl CausewayNav {
@@ -269,6 +278,7 @@ impl CausewayNav {
             events: self.events_applied,
             tiles_rebuilt: self.tiles_rebuilt,
             version: self.version,
+            pending: self.world.pending_rebuilds(),
         }
     }
 
@@ -393,14 +403,33 @@ impl CausewayNav {
     }
 
     fn rebuild_all(&mut self) {
-        let Some(b) = self.builder.as_deref() else { return };
-        let rep = self.world.rebuild(RebuildBudget { tiles: u32::MAX, time: None, compact: false }, b);
+        self.rebuild_with(RebuildBudget { tiles: u32::MAX, time: None, compact: false });
+    }
+
+    fn rebuild_with(&mut self, budget: RebuildBudget) -> usize {
+        let Some(b) = self.builder.as_deref() else { return 0 };
+        if self.world.pending_rebuilds() == 0 {
+            return 0;
+        }
+        let rep = self.world.rebuild(budget, b);
         self.tiles_rebuilt += rep.rebuilt.len() as u64;
         if let Some(t) = self.tact.as_mut()
             && !rep.rebuilt.is_empty()
         {
             t.refresh(&self.world, &rep.rebuilt);
         }
+        rep.rebuilt.len()
+    }
+
+    /// Rebuilds queued tiles under `budget` (none queued, or no builder: nothing). Returns the tiles swapped in;
+    /// the version moves when any was, so executors whose corridor changed replan. `observe` calls it with
+    /// [`BridgeOptions::rebuild_budget`] once a tick; a host may call it itself (a level load, a worker's slice).
+    pub fn rebuild_step(&mut self, budget: RebuildBudget) -> usize {
+        let n = self.rebuild_with(budget);
+        if n > 0 {
+            self.version += 1;
+        }
+        n
     }
 
     fn nearest_objective(&self, p: [f32; 3], within: f32) -> Option<u32> {
@@ -605,6 +634,9 @@ impl NavWorld for CausewayNav {
             }
         }
         let _ = self.reservations.expire(self.now_ms);
+        if let Some(b) = self.opts.rebuild_budget {
+            self.rebuild_step(b);
+        }
     }
 
     fn apply_event(&mut self, event: &NavEvent) -> NavChange {
@@ -647,7 +679,9 @@ impl NavWorld for CausewayNav {
         let inv = self.world.apply(&cw);
         let changed = !inv.tiles.is_empty() || !inv.links.is_empty() || !inv.uncached.is_empty();
         if changed {
-            self.rebuild_all();
+            if self.opts.rebuild_budget.is_none() {
+                self.rebuild_all();
+            }
             self.version += 1;
         }
         NavChange { world_changed: changed, vehicles_changed: false }

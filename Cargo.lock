@@ -80,6 +80,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "nemesis-ai"
 version = "0.1.0"
+source = "git+https://github.com/mathewsbinny/nemesis.git?rev=2af9c0f87d89d3ce2fa3a3253b60fc82689acbc7#2af9c0f87d89d3ce2fa3a3253b60fc82689acbc7"
 dependencies = [
  "nemesis-core",
  "nemesis-nav",
@@ -89,6 +90,7 @@ dependencies = [
 [[package]]
 name = "nemesis-core"
 version = "0.1.0"
+source = "git+https://github.com/mathewsbinny/nemesis.git?rev=2af9c0f87d89d3ce2fa3a3253b60fc82689acbc7#2af9c0f87d89d3ce2fa3a3253b60fc82689acbc7"
 dependencies = [
  "nemesis-proto",
 ]
@@ -96,6 +98,7 @@ dependencies = [
 [[package]]
 name = "nemesis-nav"
 version = "0.1.0"
+source = "git+https://github.com/mathewsbinny/nemesis.git?rev=2af9c0f87d89d3ce2fa3a3253b60fc82689acbc7#2af9c0f87d89d3ce2fa3a3253b60fc82689acbc7"
 dependencies = [
  "nemesis-core",
  "nemesis-proto",
@@ -104,10 +107,12 @@ dependencies = [
 [[package]]
 name = "nemesis-proto"
 version = "0.1.0"
+source = "git+https://github.com/mathewsbinny/nemesis.git?rev=2af9c0f87d89d3ce2fa3a3253b60fc82689acbc7#2af9c0f87d89d3ce2fa3a3253b60fc82689acbc7"
 
 [[package]]
 name = "nemesis-sim"
 version = "0.1.0"
+source = "git+https://github.com/mathewsbinny/nemesis.git?rev=2af9c0f87d89d3ce2fa3a3253b60fc82689acbc7#2af9c0f87d89d3ce2fa3a3253b60fc82689acbc7"
 dependencies = [
  "nemesis-core",
  "nemesis-proto",

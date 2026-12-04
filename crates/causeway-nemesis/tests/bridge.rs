@@ -9,7 +9,7 @@ use causeway_build::{BakeOptions, bake, corpus, mcorpus, tcorpus};
 use causeway_nemesis::{Bridge, BridgeOptions, CausewayNav, VehicleTemplate};
 use causeway_runtime::multimodal::{SeatInfo, SeatRole, VehicleKind};
 use causeway_runtime::vehicle::VehicleSpec;
-use causeway_runtime::{AgentClassId, World};
+use causeway_runtime::{AgentClassId, RebuildBudget, World};
 use nemesis_ai::{NavTuning, TacticalOverlay, ThreatZone};
 use nemesis_nav::{
     CostOverlay, LegMode, NavAgentProfile, NavBackend, NavCoverQuery, NavEvent, NavPlan, NavPlanRequest, NavStart,
@@ -272,4 +272,35 @@ fn single_domain_backend() {
     assert!(nav.is_traversable(Vec3::new(5.0, 5.0, 0.0), LocomotionDomain::Foot));
     assert!(nav.nearest(Vec3::new(5.0, 5.0, 0.4), LocomotionDomain::Foot, 1.0).is_some());
     assert!(nav.raycast(Vec3::new(13.5, 8.0, 0.0), Vec3::new(13.5, 22.0, 0.0), LocomotionDomain::Foot).is_some());
+}
+
+#[test]
+fn budgeted_rebuilds_run_a_slice_per_tick_in_observe() {
+    let classes = World::load(wall()).expect("world").classes().to_vec();
+    let opts = BridgeOptions { rebuild_budget: Some(RebuildBudget::tiles(1)), ..BridgeOptions::default() };
+    let mut nav = CausewayNav::new(wall(), opts).expect("bridge").with_rebuilder(Box::new(Rebuilder::new(&classes)));
+    let (a, b) = (Vec3::new(13.5, 8.0, 0.0), Vec3::new(13.5, 22.0, 0.0));
+    let length = |p: &[Vec3]| p.windows(2).map(|w| w[0].distance(w[1])).sum::<f32>();
+    let round = nav.find_path(a, b, LocomotionDomain::Foot, &NoOverlay).expect("path");
+    let change = nav.apply_event(&NavEvent::PartState { object: 200, part: 1, state: 1 });
+    assert!(change.world_changed);
+    // Queued, not rebuilt: the event itself does no tile work.
+    let queued = nav.counters().pending;
+    assert!(queued > 0 && nav.counters().tiles_rebuilt == 0);
+    let v = nav.version();
+    // One tile per tick until the queue is empty; each slice moves the version.
+    let mut ticks = 0u64;
+    while nav.counters().pending > 0 {
+        ticks += 1;
+        nav.observe(Tick(ticks), &[]);
+        assert!(ticks <= queued as u64, "one tile per tick");
+    }
+    assert_eq!(nav.counters().tiles_rebuilt, queued as u64);
+    assert_eq!(nav.version(), v + queued as u64);
+    // The rebuilt world equals the unbudgeted one: the wall gap is open.
+    let through = nav.find_path(a, b, LocomotionDomain::Foot, &NoOverlay).expect("path");
+    assert!(length(&through.waypoints) + 2.0 < length(&round.waypoints));
+    // Nothing queued: a step does nothing and keeps the version.
+    assert_eq!(nav.rebuild_step(RebuildBudget::tiles(4)), 0);
+    assert_eq!(nav.version(), v + queued as u64);
 }
