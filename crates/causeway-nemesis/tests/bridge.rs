@@ -304,3 +304,18 @@ fn budgeted_rebuilds_run_a_slice_per_tick_in_observe() {
     assert_eq!(nav.rebuild_step(RebuildBudget::tiles(4)), 0);
     assert_eq!(nav.version(), v + queued as u64);
 }
+
+#[test]
+fn a_goal_metres_above_the_ground_plans_to_the_walkable_point_below() {
+    // A capture point's position is often its flag high on a pole or on a roof (BOT-MOVE1: MP_005's base flags
+    // 9-15 m above the ground): the planner reaches the walkable point under it instead of failing OffMesh.
+    let start = Vec3::new(20.0, 150.0, 2.0);
+    let ground_goal = Vec3::new(60.0, 150.0, 2.0);
+    let mut nav = coast_bridge();
+    let below = nav.plan(&request(ME, start, ground_goal), &NoOverlay).expect("plan below");
+    let high = nav.plan(&request(ME, start, Vec3::new(60.0, 150.0, 12.0)), &NoOverlay).expect("plan to a high goal");
+    let end = |p: &NavPlan| p.legs.last().map(|l| l.end).expect("a leg");
+    assert!(end(&high).distance(end(&below)) < 1.0, "{:?} vs {:?}", end(&high), end(&below));
+    // Out of reach (40 m up) it still fails.
+    assert!(nav.plan(&request(ME, start, Vec3::new(60.0, 150.0, 42.0)), &NoOverlay).is_err());
+}

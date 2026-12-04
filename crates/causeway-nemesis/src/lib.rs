@@ -47,6 +47,10 @@ use nemesis_proto::{EntityId, LocomotionDomain, Tick, Vec3 as NVec3};
 
 pub use causeway_runtime::Vec3;
 
+/// How far from a goal off the walkable surface the bridge looks for a walkable point instead: metres in plan
+/// (the first value; the second is unused) and in height.
+pub const GOAL_REACH: [f32; 3] = [12.0, 12.0, 20.0];
+
 fn v3(p: NVec3) -> [f32; 3] {
     [p.x, p.y, p.z]
 }
@@ -521,14 +525,17 @@ impl NavWorld for CausewayNav {
             may_pilot: req.profile.may_pilot,
             modes: req.profile.modes.0 & 0x7F,
         };
-        let creq = PlanRequest {
-            agent,
-            start,
-            goal: v64(req.goal),
-            now_ms: self.now_ms,
-            vehicles,
-            options: self.opts.mm.clone(),
-        };
+        // A goal off the walkable surface within reach of it (a capture point's position on a flag pole or a roof,
+        // metres above the ground): the nearest walkable point within a capture area's reach (the planner itself
+        // snaps only 4 m in plan and 2 m in height; round BOT-MOVE1, MP_005's base flags).
+        let mut goal = v64(req.goal);
+        let g32 = v3(req.goal);
+        if self.world.nearest_in(self.opts.foot, g32, [4.0, 4.0, 2.0]).is_err()
+            && let Ok(n) = self.world.nearest_in(self.opts.foot, g32, GOAL_REACH)
+        {
+            goal = [f64::from(n.pos[0]), f64::from(n.pos[1]), f64::from(n.pos[2])];
+        }
+        let creq = PlanRequest { agent, start, goal, now_ms: self.now_ms, vehicles, options: self.opts.mm.clone() };
         // A new plan replaces the agent's earlier ones (and their seat claims).
         self.release_agent_plans(agent_id);
         let danger = OverlayDanger(cost);
