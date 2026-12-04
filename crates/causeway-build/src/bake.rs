@@ -17,17 +17,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use causeway_format::common::{AgentClass, CLAS, Domain};
 use causeway_format::hash::{Hash128, hex};
 use causeway_format::nav::{CacheTile, LinkKind, NavData, NavTile, NavTileHeader};
+use causeway_format::ptil::PartTiles;
 use causeway_format::scene::SceneView;
 use causeway_format::{FormatError, OwnedTileRecord};
 
 use crate::links::{self, BreachCandidate};
-use crate::pipeline::field::{FineGrid, PartStates};
+use crate::pipeline::field::{FineGrid, PartStates, coarse_cache, has_parts};
 use crate::pipeline::params::ClassParams;
 use crate::pipeline::{Source, TileStats, tile_from_cache};
 use crate::raster::{Grid, Tri, rasterise_tile, scene_tris};
 
 /// The baker's identity, part of every `.cwnav` source hash: bump the algorithm tag when output bytes change.
-pub const BAKER_VERSION: &str = concat!("causeway-build ", env!("CARGO_PKG_VERSION"), " navmesh-1 hpa-1");
+pub const BAKER_VERSION: &str = concat!("causeway-build ", env!("CARGO_PKG_VERSION"), " navmesh-1 hpa-1 cache-2");
 
 /// Bake options.
 #[derive(Clone, Copy, Debug)]
@@ -59,9 +60,13 @@ pub struct BakeReport {
     pub breach_links: u64,
     /// Contours whose triangulation did not complete (should stay 0).
     pub bad_triangulations: u64,
-    /// Tile-cache tiles.
+    /// Tiles rasterised (all ground tiles of the rasterising classes).
+    pub raster_tiles: u32,
+    /// Spans rasterised.
+    pub raster_spans: u64,
+    /// Tile-cache tiles stored (round CW5: only tiles with destructible spans, fine and coarse).
     pub cache_tiles: u32,
-    /// Spans in the tile cache.
+    /// Spans in the stored tile cache.
     pub spans: u64,
     /// Spans tagged with a destructible part.
     pub tagged_spans: u64,
@@ -83,8 +88,9 @@ impl BakeReport {
     /// One line, `key=value` pairs, for goldens and logs.
     pub fn line(&self) -> String {
         format!(
-            "tiles={} polys={} verts={} detail_tris={} links={} breach={} bad_tri={} cache_tiles={} spans={} \
-             tagged={} inactive={} overflow={} cache_raw={} cache_stored={} hpa_entrances={} hpa_edges={}",
+            "tiles={} polys={} verts={} detail_tris={} links={} breach={} bad_tri={} raster_tiles={} \
+             raster_spans={} cache_tiles={} spans={} tagged={} inactive={} overflow={} cache_raw={} cache_stored={} \
+             hpa_entrances={} hpa_edges={}",
             self.tiles,
             self.polys,
             self.verts,
@@ -92,6 +98,8 @@ impl BakeReport {
             self.links,
             self.breach_links,
             self.bad_triangulations,
+            self.raster_tiles,
+            self.raster_spans,
             self.cache_tiles,
             self.spans,
             self.tagged_spans,
@@ -222,6 +230,29 @@ fn coarse_tiles(
     out
 }
 
+/// Whether the window of coarse tile (tx, ty) covers the interior of any fine tile in `fine`.
+fn window_touches(p: &ClassParams, fine_tile: i32, k: i32, tx: i32, ty: i32, fine: &BTreeSet<(i32, i32)>) -> bool {
+    let span = |t: i32| {
+        let (a, b) = ((t * p.tile - p.border) * k, ((t + 1) * p.tile + p.border) * k - 1);
+        (a.div_euclid(fine_tile), b.div_euclid(fine_tile))
+    };
+    let ((x0, x1), (y0, y1)) = (span(tx), span(ty));
+    fine.iter().any(|&(fx, fy)| (x0..=x1).contains(&fx) && (y0..=y1).contains(&fy))
+}
+
+/// The parts a cache tile holds spans of, by its key (layer, ty, tx).
+type CacheParts = BTreeMap<(u16, i32, i32), BTreeSet<u16>>;
+
+fn count_cache(report: &mut BakeReport, parts: &mut CacheParts, t: &CacheTile) {
+    let h = t.header;
+    parts.insert((h.layer, h.ty, h.tx), t.spans.iter().map(|x| x.part).filter(|&p| p != u16::MAX).collect());
+    report.cache_tiles += 1;
+    report.spans += t.spans.len() as u64;
+    report.tagged_spans += t.spans.iter().filter(|x| x.part != u16::MAX).count() as u64;
+    report.inactive_spans += t.spans.iter().filter(|x| x.state != 0).count() as u64;
+    report.overflow_tags += t.overflow.len() as u64;
+}
+
 struct ClassJob<'a> {
     class: AgentClass,
     p: ClassParams,
@@ -232,12 +263,12 @@ struct ClassJob<'a> {
 fn class_tile(
     job: &ClassJob<'_>,
     s: &SceneView<'_>,
-    open_states: &[u8],
+    (states, open_states): (&[u8], &[u8]),
     tx: i32,
     ty: i32,
 ) -> Option<(NavTile, TileStats)> {
     let p = &job.p;
-    let built = tile_from_cache(p, job.src, tx, ty, PartStates::default());
+    let built = tile_from_cache(p, job.src, tx, ty, PartStates(states));
     let (mut tile, stats) = match &built {
         Some(b) => (b.tile.clone(), b.stats),
         None => (
@@ -271,6 +302,14 @@ pub fn class_plan(classes: &[AgentClass]) -> Vec<(AgentClass, ClassParams, Agent
 
 /// Bake a scene file into `.cwnav` bytes.
 pub fn bake(scene_bytes: &[u8], opts: BakeOptions) -> Result<(Vec<u8>, BakeReport), FormatError> {
+    bake_states(scene_bytes, opts, &[])
+}
+
+/// Bake a scene with its destructible parts in the given states (index = part index; parts past the end intact):
+/// the navmesh tiles show that destruction state (the tile cache, `PTIL` and the breach candidates are the same as
+/// an intact bake's). This is the reference a run-time rebuild after the same events must equal (round CW5's
+/// destruction gate).
+pub fn bake_states(scene_bytes: &[u8], opts: BakeOptions, states: &[u8]) -> Result<(Vec<u8>, BakeReport), FormatError> {
     let s = SceneView::open(scene_bytes)?;
     let mut report = BakeReport::default();
     let classes = s.classes.to_vec();
@@ -283,6 +322,7 @@ pub fn bake(scene_bytes: &[u8], opts: BakeOptions) -> Result<(Vec<u8>, BakeRepor
     let cands = links::breach_candidates(&s);
     let open_states = links::breach_states(&s);
     let mut cache: Vec<OwnedTileRecord> = Vec::new();
+    let mut cache_parts: CacheParts = BTreeMap::new();
     let mut tiles: Vec<OwnedTileRecord> = Vec::new();
     let mut raster_classes: Vec<String> = Vec::new();
     for (leader, members) in &groups {
@@ -295,17 +335,18 @@ pub fn bake(scene_bytes: &[u8], opts: BakeOptions) -> Result<(Vec<u8>, BakeRepor
                 .flatten()
                 .collect();
         raster_classes.push(leader.name_str());
-        for tile in &fine {
-            report.spans += tile.spans.len() as u64;
-            report.tagged_spans += tile.spans.iter().filter(|x| x.part != u16::MAX).count() as u64;
-            report.inactive_spans += tile.spans.iter().filter(|x| x.state != 0).count() as u64;
-            report.overflow_tags += tile.overflow.len() as u64;
-            let rec = tile.to_record(0);
-            report.cache_raw_bytes += rec.raw_len as u64;
-            report.cache_stored_bytes += rec.stored.len() as u64;
+        report.raster_tiles += fine.len() as u32;
+        report.raster_spans += fine.iter().map(|t| t.spans.len() as u64).sum::<u64>();
+        // Only tiles that can change are cached (round CW5): those with spans of a destructible part.
+        let kept: Vec<&CacheTile> = fine.iter().filter(|t| has_parts(t)).collect();
+        for rec in par_map(&kept, opts.threads, |t| t.to_record(0)) {
             cache.push(rec);
         }
+        for t in &kept {
+            count_cache(&mut report, &mut cache_parts, t);
+        }
         let map: BTreeMap<(i32, i32), &CacheTile> = fine.iter().map(|t| ((t.header.tx, t.header.ty), t)).collect();
+        let tagged: BTreeSet<(i32, i32)> = kept.iter().map(|t| (t.header.tx, t.header.ty)).collect();
         for c in members {
             let own = c.id == leader.id;
             let p = ClassParams::of(c, !own);
@@ -315,7 +356,20 @@ pub fn bake(scene_bytes: &[u8], opts: BakeOptions) -> Result<(Vec<u8>, BakeRepor
                 let fg =
                     FineGrid { cell_mm: leader.cell_mm, cell_h_mm: leader.cell_h_mm, tile: leader.tile_cells as i32 };
                 let k = (c.cell_mm / leader.cell_mm.max(1)) as i32;
-                (Source::Coarse(fg, &map), coarse_tiles(&p, fg.tile, k, &map))
+                let list = coarse_tiles(&p, fg.tile, k, &map);
+                // Coarse cache tiles for the coarse tiles over destructible spans (round CW5).
+                let near: Vec<(i32, i32)> =
+                    list.iter().copied().filter(|&(ty, tx)| window_touches(&p, fg.tile, k, tx, ty, &tagged)).collect();
+                let coarse: Vec<CacheTile> =
+                    par_map(&near, opts.threads, |&(ty, tx)| coarse_cache(&p, fg, &map, tx, ty).filter(has_parts))
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                for (t, rec) in coarse.iter().zip(par_map(&coarse, opts.threads, |t| t.to_record(0))) {
+                    count_cache(&mut report, &mut cache_parts, t);
+                    cache.push(rec);
+                }
+                (Source::Coarse(fg, &map), list)
             };
             for (tx, ty) in links::authored_tiles(&p, &s) {
                 list.insert((ty, tx));
@@ -326,7 +380,7 @@ pub fn bake(scene_bytes: &[u8], opts: BakeOptions) -> Result<(Vec<u8>, BakeRepor
             }
             let job = ClassJob { class: *c, p, src, breach };
             let list: Vec<(i32, i32)> = list.into_iter().collect();
-            let built = par_map(&list, opts.threads, |&(ty, tx)| class_tile(&job, &s, &open_states, tx, ty));
+            let built = par_map(&list, opts.threads, |&(ty, tx)| class_tile(&job, &s, (states, &open_states), tx, ty));
             for (tile, stats) in built.into_iter().flatten() {
                 report.tiles += 1;
                 report.polys += tile.polys.len() as u64;
@@ -339,9 +393,20 @@ pub fn bake(scene_bytes: &[u8], opts: BakeOptions) -> Result<(Vec<u8>, BakeRepor
             }
         }
     }
-    report.cache_tiles = cache.len() as u32;
     let key = |r: &OwnedTileRecord| (r.key.layer, r.key.ty, r.key.tx);
     cache.sort_by_key(key);
+    // PTIL: each part's cache records, in directory order.
+    let mut lists: Vec<Vec<u32>> = vec![Vec::new(); s.parts.parts.len()];
+    for (i, parts) in cache_parts.values().enumerate() {
+        for &p in parts {
+            if let Some(l) = lists.get_mut(p as usize) {
+                l.push(i as u32);
+            }
+        }
+    }
+    let part_tiles = PartTiles::from_lists(&lists, cache.len() as u32);
+    report.cache_raw_bytes = cache.iter().map(|r| r.raw_len as u64).sum();
+    report.cache_stored_bytes = cache.iter().map(|r| r.stored.len() as u64).sum();
     tiles.sort_by_key(key);
     let scene_meta = s.meta();
     let mut meta = vec![
@@ -357,6 +422,8 @@ pub fn bake(scene_bytes: &[u8], opts: BakeOptions) -> Result<(Vec<u8>, BakeRepor
         source_hash: source_hash(scene_bytes),
         classes,
         parts: s.parts.to_owned_graph(),
+        part_tiles,
+        breach: cands.iter().map(BreachCandidate::to_record).collect(),
         tiles,
         cache,
         meta: meta.clone(),

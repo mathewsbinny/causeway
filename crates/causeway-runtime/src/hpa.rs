@@ -301,19 +301,38 @@ impl AbstractGraph {
         }
         ents.sort_by_key(|e| e.key());
         ents.dedup_by_key(|e| e.key());
-        let new_index = |k: EKey, ents: &[Ent]| ents.binary_search_by_key(&k, |e| e.key()).ok();
-        // Keep the edges of tiles that did not change, renumbered.
-        let mut edges: Vec<(u32, u32, u32)> = Vec::new();
-        for &(f, t, c) in &self.edges {
-            let (ef, et) = (&old[(f / 2) as usize], &old[(t / 2) as usize]);
-            let tile = ef.side(f % 2);
-            if edge_tiles.contains(&(tile.0, tile.1)) {
-                continue;
+        // Keep the edges of tiles that did not change, renumbered. Old and new entrances are both sorted by key, so
+        // one merge maps old indices to new ones (order-preserving: the kept edges stay sorted); a vertex flag
+        // marks the vertices of re-searched tiles (round CW5: this was a binary search per edge end and a full
+        // re-sort, about 25 ms per swap on MP_005's infantry graph).
+        let mut remap = vec![u32::MAX; old.len()];
+        let mut j = 0;
+        for (i, e) in old.iter().enumerate() {
+            let k = e.key();
+            while j < ents.len() && ents[j].key() < k {
+                j += 1;
             }
-            if let (Some(nf), Some(nt)) = (new_index(ef.key(), &ents), new_index(et.key(), &ents)) {
-                edges.push((2 * nf as u32 + f % 2, 2 * nt as u32 + t % 2, c));
+            if j < ents.len() && ents[j].key() == k {
+                remap[i] = j as u32;
             }
         }
+        let skip: Vec<bool> = (0..2 * old.len())
+            .map(|v| {
+                let t = old[v / 2].side((v % 2) as u32);
+                edge_tiles.contains(&(t.0, t.1))
+            })
+            .collect();
+        let mut kept: Vec<(u32, u32, u32)> = Vec::with_capacity(self.edges.len());
+        for &(f, t, c) in &self.edges {
+            if skip[f as usize] {
+                continue;
+            }
+            let (nf, nt) = (remap[(f / 2) as usize], remap[(t / 2) as usize]);
+            if nf != u32::MAX && nt != u32::MAX {
+                kept.push((2 * nf + f % 2, 2 * nt + t % 2, c));
+            }
+        }
+        let mut edges: Vec<(u32, u32, u32)> = Vec::new();
         self.ents = ents;
         self.index_tiles();
         let costs = AreaCosts::for_class(&m.class);
@@ -348,19 +367,39 @@ impl AbstractGraph {
             }
         }
         edges.sort_unstable();
-        edges.dedup_by_key(|e| (e.0, e.1));
-        self.edges = edges;
+        // Merge the (sorted) kept and new edges: the same order a sort of both would give.
+        let mut all = Vec::with_capacity(kept.len() + edges.len());
+        let (mut a, mut b) = (kept.into_iter().peekable(), edges.into_iter().peekable());
+        loop {
+            let next = match (a.peek(), b.peek()) {
+                (Some(x), Some(y)) => {
+                    if x <= y {
+                        a.next()
+                    } else {
+                        b.next()
+                    }
+                }
+                (Some(_), None) => a.next(),
+                (None, Some(_)) => b.next(),
+                (None, None) => break,
+            };
+            all.extend(next);
+        }
+        all.dedup_by_key(|e| (e.0, e.1));
+        self.edges = all;
         self.index_adj();
     }
 
     fn index_tiles(&mut self) {
-        self.tile_verts.clear();
+        // Reuse the per-tile lists (a swap renumbers every vertex but changes few tiles' lists).
+        self.tile_verts.values_mut().for_each(Vec::clear);
         for (i, e) in self.ents.iter().enumerate() {
             for s in 0..2u32 {
                 let t = e.side(s);
                 self.tile_verts.entry((t.0, t.1)).or_default().push(2 * i as u32 + s);
             }
         }
+        self.tile_verts.retain(|_, v| !v.is_empty());
     }
 
     fn index_adj(&mut self) {
@@ -373,6 +412,14 @@ impl AbstractGraph {
             first[i + 1] += first[i];
         }
         self.adj_first = first;
+    }
+
+    /// Approximate heap use, bytes.
+    pub fn heap_bytes(&self) -> usize {
+        self.ents.capacity() * core::mem::size_of::<Ent>()
+            + self.edges.capacity() * 12
+            + self.adj_first.capacity() * 4
+            + self.tile_verts.values().map(|v| v.capacity() * 4 + 32).sum::<usize>()
     }
 
     /// Vertices (2 per entrance).

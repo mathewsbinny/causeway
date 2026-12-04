@@ -210,6 +210,29 @@ partial state - exactly the states that matter (one blown wall, an opened shortc
 Expected rebuild cost per tile: doc 04's per-tile pass time without the rasterisation, run on the host's worker
 under a per-tick budget, at most a few tiles per explosion.
 
+### 3.4.1 As built (round CW5)
+
+- **Which tiles are cached:** only tiles that can change. A fine (infantry) tile is cached when any span in its
+  grid (tile plus border) carries a part. The vehicle classes share infantry's rasterisation and get a *coarse*
+  record for each of their tiles whose window touches a cached fine tile: the downsampling window with every
+  state's spans (exact duplicates dropped), from which the rebuild downsamples exactly as the bake does. Every
+  other tile is static and has no cache. MP_005 (Port Valdez): 3,444 rasterised tiles, 398 cache records (254
+  fine, 72 light, 72 heavy); the file went from 313.5 MB to 25.9 MB (cache 302.7 MB -> 14.9 MB stored, 59.2 MB
+  raw).
+- **Payload v2** (doc 06, 6.3.2): spans as predicted delta streams before `CWLZ1` (about 4x smaller than v1 +
+  `CWLZ1` on the same records). The ~6 MB target was not reached: the v2 streams' order-0 entropy is about 8.4 MB,
+  so only an entropy coder (a range coder) would get there; left as a later decision.
+- **Breach links** are placed by the bake and by the rebuild from the same candidates (`BRCH`, doc 06, 6.3.6) and
+  the tile's compact heightfields for the current and the all-open states, so a rebuilt tile's breach links equal
+  a fresh bake's (a destroyed part whose centre stays unwalkable keeps its link).
+- **Blockers** are carved in the compact stage after erosion: a floor whose cell centre lies inside the blocker
+  grown by the class radius, and whose standing space meets the blocker's height range, becomes not walkable.
+  Only cached tiles can be carved (`Invalidation::uncached` lists the rest for steering).
+- **Craters: none.** CW-RE1 (doc 07, 7.2) showed BFBC2's craters are visual only; no crater event, no patches.
+- **Gates** (tests `dynamic.rs` on the corpus, `cwtool dynbench` on MP_005): a wall part, a house collapse and a
+  bridge part rebuild to tiles identical to a fresh bake (polygons, links, breach links, abstract graph); every
+  wall state combination tested rebuilds like the bake; repairing returns the baked world.
+
 ## 3.5 Doors, gates and lifts (kept, but BFBC2 has almost none)
 
 A door is an off-mesh `Door { id }` link plus a swept volume carved like a dynamic blocker when closed. BFBC2's

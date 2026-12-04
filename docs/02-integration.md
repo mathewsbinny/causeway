@@ -158,6 +158,40 @@ changed. `swap_tile` takes CW5's rebuilt tiles. Plans carry `VersionStamp`s; a t
 itself when the world changes between its steps. Changing a link's state does not invalidate stamps (existing plans
 stay walkable; agents re-plan to profit from a new opening).
 
+As built in CW5 (`causeway_runtime::dynamic`, `causeway_build::Rebuilder`):
+
+```rust
+impl World {
+    pub fn apply(&mut self, ev: &NavEvent) -> Invalidation;          // marks tiles, no rebuild yet
+    pub fn rebuild(&mut self, budget: RebuildBudget, b: &dyn TileBuilder) -> RebuildReport;
+    pub fn next_job(&mut self) -> Option<RebuildJob>;                // for a host worker thread: build
+    pub fn finish_job(&mut self, job: &RebuildJob, tile: Option<NavTile>) -> Result<Option<u32>, FormatError>;
+    pub fn compact(&mut self);                                       // renumber polygons, drop dead slots
+    pub fn part_index(&self, object: u32, part: u16) -> Option<u32>;
+}
+pub enum NavEvent { PartState {..}, ObjectCollapsed {..}, LinkState {..},
+                    BlockerAdd { id: u32, shape: Shape }, BlockerRemove { id: u32 } }
+pub struct RebuildBudget { pub tiles: u32, pub time: Option<Duration>, pub compact: bool }
+```
+
+- Events go through `World::part_index` (a sorted (object, part) index, binary search). A part's tiles come from
+  the file's `PTIL` chunk (doc 06, 6.3.5): every tile-cache record holding its spans, including tiles where the
+  part carries no polygon (a wall). The invalidation lists these tiles for every class whose cache record carries
+  the part (the vehicle classes have their own coarse records over changed infantry tiles), plus the link tiles.
+- `PartState` clamps the state to the part's state count; `ObjectCollapsed` puts every part at its last state (the
+  ruin). Breach links become usable at once (as in CW3); the rebuild then places them as the bake would.
+- `BlockerAdd` / `BlockerRemove` (wrecks, parked vehicles): cylinders and oriented boxes, carved after erosion
+  (grown by the class radius). Only tiles with a cache record can be carved; the others are reported in
+  `Invalidation::uncached` for the steering layer to avoid (decision: no full-cache fallback).
+- `rebuild` takes jobs in tile-key order until the budget (tiles and / or time) runs out; islands and the abstract
+  graph are recomputed once per call over the swapped tiles. Every swap bumps the tile's revision; `compact` (or
+  `rebuild` with `compact` set; automatic when dead slots exceed live ones and 4,096) renumbers polygons and bumps
+  the world's `generation`, which `VersionStamp` carries, so plans made before it see they are stale.
+- A rebuilt tile equals a fresh bake of the same part states (`causeway_build::bake_states`): polygons, links
+  (breach links placed from `BRCH`, doc 06, 6.3.6) and the abstract graph; `causeway_build::rebuild::compare_world`
+  checks this (tests and `cwtool dynbench`).
+- There is no `Crater` event: CW-RE1 (doc 07, 7.2) found craters are visual only (no collision change).
+
 ## 2.7 The BFBC2 adapter
 
 **Offline half: the suite, new crate `bc2-causeway`** (depends on `bc2-scene`, `bc2-formats`, `bc2-navbuild`'s

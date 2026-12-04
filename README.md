@@ -10,7 +10,9 @@ legacy NavKit / k-navbuild path data for the Nemesis bots.
 **Status** (2026-12-03): foundation (CW1: the workspace, the `.cwscene` / `.cwnav` formats, the tile-cache
 rasterisation, a synthetic corpus and the golden ratchet), the ground navmesh pipeline (CW2), and the run-time
 queries with HPA* (CW3: nearest polygon, A* with off-mesh links, the funnel, raycasts, cost overlays, version stamps,
-the `HPA0` abstract graph and a time-sliced planner). Dynamic rebuilds (CW5) and vehicles / boats / air are next.
+the `HPA0` abstract graph and a time-sliced planner) and the dynamic layer (CW5: a part-tagged tile cache of the
+tiles that can change, part-state / collapse / blocker events, budgeted rebuilds equal to a fresh bake). Vehicles /
+boats / air are next.
 
 | Crate | What | Dependencies |
 |---|---|---|

@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use crate::common::{AgentClass, DestructionView, Domain};
 use crate::container::Container;
 use crate::hash::hex;
-use crate::nav::{CacheTileView, LinkKind, NavTileView, NavView, SPAN_INACTIVE, TCAC};
+use crate::nav::{LinkKind, NavTileView, NavView, SPAN_INACTIVE, decode_cache_tile};
 use crate::scene::{PieceKind, SceneView};
 use crate::tiles::{TileRecord, TileSet};
 
@@ -418,16 +418,12 @@ pub fn nav_to_json(n: &NavView<'_>, full: bool) -> String {
     });
     j.key("tile_cache");
     tile_dir_json(&mut j, &n.cache, &mut |j, r| {
-        let raw = match r.raw(TCAC) {
-            Ok(raw) => raw,
+        let t = match decode_cache_tile(r) {
+            Ok(t) => t,
             Err(e) => {
                 j.kv_str("error", &e.to_string());
                 return;
             }
-        };
-        let Ok(t) = CacheTileView::parse(&raw) else {
-            j.kv_str("error", "malformed cache tile");
-            return;
         };
         let h = t.header;
         j.kv_int("width", h.width as i64).kv_int("height", h.height as i64).kv_int("border", h.border as i64);
@@ -623,8 +619,7 @@ pub fn nav_to_obj(n: &NavView<'_>, spans: bool) -> String {
     }
     if spans {
         for r in n.cache.iter() {
-            let Ok(raw) = r.raw(TCAC) else { continue };
-            let Ok(t) = CacheTileView::parse(&raw) else { continue };
+            let Ok(t) = decode_cache_tile(&r) else { continue };
             let h = t.header;
             let Some(c) = n.classes.iter().find(|c| c.layer == h.layer) else { continue };
             let (cs, ch) = (c.cell_mm as f32 / 1000.0, c.cell_h_mm as f32 / 1000.0);

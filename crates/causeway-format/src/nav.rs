@@ -1,13 +1,16 @@
 //! `.cwnav`: the baked navigation world (docs/06-format.md, section 3).
 //!
-//! Chunks (canonical order): `CLAS`, `PART`, `TILE`, `TCAC`, `HPA0` (since 1.1, round CW3), `META`. Readers skip
+//! Chunks (canonical order): `CLAS`, `PART`, `TILE`, `TCAC`, `PTIL` and `BRCH` (since 1.2, round CW5), `HPA0`
+//! (since 1.1, round CW3), `META`. Readers skip
 //! chunks they do not know (the later rounds' `WATR`, `AIRF`, `XLNK`, `TACT`); a different file major version is
 //! refused.
 //!
 //! `TILE` records hold one navmesh tile per (layer, tx, ty), stored raw so they are read in place from the mapped
-//! file. `TCAC` records hold the tile cache (pre-filter spans with part tags), compressed with `CWLZ1`, decoded
-//! only when a tile is rebuilt.
+//! file. `TCAC` records hold the tile cache (pre-filter spans with part tags; since round CW5 only the tiles that
+//! can change, and payload version 2), compressed with `CWLZ1`, decoded only when a tile is rebuilt. `PTIL` lists
+//! the cache records of each part.
 
+use crate::brch::{BRCH, BreachRecord};
 use crate::common::{
     AgentClass, CLAS, DestructionGraph, DestructionView, META, PART, check_classes, decode_meta, encode_array,
     encode_meta, record_array,
@@ -16,6 +19,7 @@ use crate::container::ChunkId;
 use crate::container::{Container, ContainerWriter, FormatError, malformed};
 use crate::hpa::{HPA0, HpaData, HpaView};
 use crate::le::{Record, Records, push_all};
+use crate::ptil::{PTIL, PartTiles, PartTilesView};
 use crate::sect;
 use crate::tiles::{OwnedTileRecord, TileKey, TileSet, write_tile_set};
 
@@ -23,8 +27,9 @@ use crate::tiles::{OwnedTileRecord, TileKey, TileSet, write_tile_set};
 pub const MAGIC: [u8; 4] = *b"CWNV";
 /// Format major version this crate reads and writes.
 pub const MAJOR: u16 = 1;
-/// Format minor version this crate writes (1: the `HPA0` abstract graph, round CW3).
-pub const MINOR: u16 = 1;
+/// Format minor version this crate writes (1: the `HPA0` abstract graph, round CW3; 2: `PTIL` and cache payload
+/// version 2, round CW5).
+pub const MINOR: u16 = 2;
 /// `TILE`: navmesh tiles.
 pub const TILE: ChunkId = ChunkId(*b"TILE");
 /// `TCAC`: the tile cache.
@@ -32,7 +37,9 @@ pub const TCAC: ChunkId = ChunkId(*b"TCAC");
 /// Payload layout version of [`NavTile`].
 pub const NAV_TILE_VERSION: u8 = 1;
 /// Payload layout version of [`CacheTile`].
-pub const CACHE_TILE_VERSION: u8 = 1;
+pub const CACHE_TILE_VERSION: u8 = 2;
+/// Tile-cache payload version 1 (rounds CW1-CW4: span records as they are), still read.
+pub const CACHE_TILE_VERSION_1: u8 = 1;
 /// Maximum vertices per polygon.
 pub const MAX_POLY_VERTS: usize = 6;
 /// Neighbour value: no neighbour (a wall).
@@ -509,8 +516,13 @@ pub struct CacheTileView<'a> {
 }
 
 impl CacheTile {
-    /// Encode the payload (header counts filled in).
+    /// Encode the payload, version [`CACHE_TILE_VERSION`] ([`crate::spancodec`]; header counts filled in).
     pub fn encode(&self) -> Vec<u8> {
+        crate::spancodec::encode(self)
+    }
+
+    /// Encode the payload as version 1 (span records as they are; read through [`CacheTileView`]).
+    pub fn encode_v1(&self) -> Vec<u8> {
         let mut h = self.header;
         h.span_count = self.spans.len() as u32;
         h.overflow_count = self.overflow.len() as u32;
@@ -519,6 +531,14 @@ impl CacheTile {
         let mut cols = Vec::new();
         push_all(&mut cols, &self.columns);
         sect::write(&hb, &[&cols, &encode_array(&self.spans), &encode_array(&self.overflow)])
+    }
+
+    /// The spans of column (x, y), border included.
+    pub fn column(&self, x: u16, y: u16) -> impl Iterator<Item = CacheSpan> + '_ {
+        let c = y as usize * self.header.width as usize + x as usize;
+        let a = self.columns.get(c).copied().unwrap_or(0) as usize;
+        let b = self.columns.get(c + 1).copied().unwrap_or(0) as usize;
+        self.spans.get(a..b).unwrap_or(&[]).iter().copied()
     }
 
     /// The tile record for this cache tile (compressed).
@@ -607,6 +627,10 @@ pub struct NavData {
     pub tiles: Vec<OwnedTileRecord>,
     /// Tile-cache records.
     pub cache: Vec<OwnedTileRecord>,
+    /// Part -> cache records (`PTIL`, written when not empty).
+    pub part_tiles: PartTiles,
+    /// Breach candidates (`BRCH`, written when not empty).
+    pub breach: Vec<BreachRecord>,
     /// The abstract graph (`HPA0`, written when not empty).
     pub hpa: HpaData,
     /// Provenance.
@@ -621,6 +645,12 @@ impl NavData {
         w.add(PART, 1, 0, self.parts.encode());
         w.add(TILE, 1, 0, write_tile_set(&self.tiles));
         w.add(TCAC, 1, 0, write_tile_set(&self.cache));
+        if !self.part_tiles.is_empty() {
+            w.add(PTIL, 1, 0, self.part_tiles.encode());
+        }
+        if !self.breach.is_empty() {
+            w.add(BRCH, 1, 0, crate::brch::encode(&self.breach));
+        }
         if !self.hpa.is_empty() {
             w.add(HPA0, 1, 0, self.hpa.encode());
         }
@@ -644,6 +674,10 @@ pub struct NavView<'a> {
     pub cache: TileSet<'a>,
     /// The abstract graph, if the file has one.
     pub hpa: Option<HpaView<'a>>,
+    /// Part -> cache records, if the file has the index.
+    pub part_tiles: Option<PartTilesView<'a>>,
+    /// Breach candidates (empty if the file has none).
+    pub breach: Records<'a, BreachRecord>,
 }
 
 impl<'a> NavView<'a> {
@@ -683,7 +717,21 @@ impl<'a> NavView<'a> {
         if let Some(m) = container.chunk(META) {
             decode_meta(m)?;
         }
-        let v = Self { container, classes, parts, tiles, cache, hpa };
+        let part_tiles = match container.chunk(PTIL) {
+            Some(c) => {
+                c.require_major(1)?;
+                Some(PartTilesView::parse(c, parts.parts.len(), cache.len())?)
+            }
+            None => None,
+        };
+        let breach = match container.chunk(BRCH) {
+            Some(c) => {
+                c.require_major(1)?;
+                crate::brch::parse(c, parts.parts.len())?
+            }
+            None => Records::empty(),
+        };
+        let v = Self { container, classes, parts, tiles, cache, hpa, part_tiles, breach };
         for r in v.tiles.iter() {
             if r.payload_version != NAV_TILE_VERSION || r.codec != crate::tiles::CODEC_NONE {
                 return Err(malformed(TILE, "tile payload version or codec"));
@@ -691,7 +739,7 @@ impl<'a> NavView<'a> {
             v.check_tile_key(r.key, &NavTileView::parse(r.stored)?.header)?;
         }
         for r in v.cache.iter() {
-            if r.payload_version != CACHE_TILE_VERSION {
+            if r.payload_version != CACHE_TILE_VERSION && r.payload_version != CACHE_TILE_VERSION_1 {
                 return Err(malformed(TCAC, "cache payload version"));
             }
         }
@@ -715,7 +763,7 @@ impl<'a> NavView<'a> {
 
     /// Decode the tile-cache record at a key.
     pub fn cache_tile(&self, key: TileKey) -> Option<Result<CacheTile, FormatError>> {
-        self.cache.get(key).map(|r| decode_cache_record(&r.raw(TCAC)?))
+        self.cache.get(key).map(|r| decode_cache_payload(r.payload_version, &r.raw(TCAC)?))
     }
 
     /// Provenance entries.
@@ -731,15 +779,31 @@ impl<'a> NavView<'a> {
             parts: self.parts.to_owned_graph(),
             tiles: self.tiles.iter().map(|r| r.to_owned_record()).collect(),
             cache: self.cache.iter().map(|r| r.to_owned_record()).collect(),
+            part_tiles: self.part_tiles.map(|p| p.to_owned_index()).unwrap_or_default(),
+            breach: self.breach.to_vec(),
             hpa: self.hpa.map(|h| h.to_owned_data()).unwrap_or_default(),
             meta: self.meta(),
         }
     }
 }
 
-/// Validate decoded tile-cache bytes and copy them out.
+/// Validate decoded version 1 tile-cache bytes and copy them out.
 pub fn decode_cache_record(raw: &[u8]) -> Result<CacheTile, FormatError> {
     Ok(CacheTileView::parse(raw)?.to_owned_tile())
+}
+
+/// Validate decoded tile-cache bytes of a payload version (1 or 2) and decode them.
+pub fn decode_cache_payload(version: u8, raw: &[u8]) -> Result<CacheTile, FormatError> {
+    match version {
+        CACHE_TILE_VERSION => crate::spancodec::decode(raw),
+        CACHE_TILE_VERSION_1 => decode_cache_record(raw),
+        _ => Err(malformed(TCAC, "cache payload version")),
+    }
+}
+
+/// Decode a tile-cache record (decompress, then decode its payload version).
+pub fn decode_cache_tile(r: &crate::tiles::TileRecord<'_>) -> Result<CacheTile, FormatError> {
+    decode_cache_payload(r.payload_version, &r.raw(TCAC)?)
 }
 
 /// Validate a navmesh tile record before swapping it into a running world (CRC, version, layout).

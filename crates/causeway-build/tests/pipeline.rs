@@ -193,8 +193,9 @@ fn destructible_wall_blocks_until_rebuilt_without_it() {
         .map(|rec| v.cache_tile(rec.key).unwrap().unwrap())
         .collect();
     let map: BTreeMap<(i32, i32), &CacheTile> = cache.iter().map(|t| ((t.header.tx, t.header.ty), t)).collect();
-    // A rebuild from the decoded cache with the intact states gives the baked tiles exactly (links aside).
-    for rec in v.tiles.iter().filter(|rec| rec.key.layer == p.layer) {
+    // A rebuild from the decoded cache with the intact states gives the baked tiles exactly (links aside). Only
+    // the tiles with destructible spans are cached (round CW5).
+    for rec in v.tiles.iter().filter(|rec| rec.key.layer == p.layer && v.cache.get(rec.key).is_some()) {
         let mut baked = NavTileView::parse(rec.stored).unwrap().to_owned_tile();
         let links = core::mem::take(&mut baked.links);
         let rebuilt = tile_from_cache(&p, Source::Own(&map), rec.key.tx, rec.key.ty, PartStates::default()).unwrap();
@@ -226,9 +227,15 @@ fn destructible_wall_blocks_until_rebuilt_without_it() {
 fn vehicle_classes_share_the_infantry_rasterisation() {
     let nav = baked("bridge");
     let v = NavView::open(&nav).unwrap();
-    // One cache layer (infantry's), tiles for three ground classes.
-    let layers: std::collections::BTreeSet<u16> = v.cache.iter().map(|r| r.key.layer).collect();
-    assert_eq!(layers.into_iter().collect::<Vec<_>>(), vec![INFANTRY]);
+    // One rasterisation (infantry's), tiles for three ground classes; nothing destructible, nothing cached.
+    assert_eq!(v.cache.len(), 0);
+    let r = bake(&corpus::scene("bridge").unwrap().to_bytes(), BakeOptions::default()).unwrap().1;
+    assert!(r.raster_tiles > 0 && r.cache_tiles == 0, "{}", r.line());
+    // With a destructible span the vehicle classes get coarse cache records of their own layers.
+    let db = baked("destructible_bridge");
+    let dv = NavView::open(&db).unwrap();
+    let layers: std::collections::BTreeSet<u16> = dv.cache.iter().map(|r| r.key.layer).collect();
+    assert_eq!(layers.into_iter().collect::<Vec<_>>(), vec![INFANTRY, LIGHT, 2]);
     let classes: std::collections::BTreeSet<u16> =
         v.tiles.iter().map(|r| NavTileView::parse(r.stored).unwrap().header.class).collect();
     assert_eq!(classes.into_iter().collect::<Vec<_>>(), vec![0, 1, 2]);

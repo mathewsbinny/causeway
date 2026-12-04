@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use causeway_build::{BakeOptions, bake, corpus};
 use causeway_format::debug::{nav_to_json, nav_to_obj, scene_to_json, scene_to_obj};
-use causeway_format::nav::{CacheTileView, SPAN_INACTIVE, TCAC};
+use causeway_format::nav::{SPAN_INACTIVE, decode_cache_tile};
 use causeway_format::scene::PieceKind;
 use causeway_format::{NavView, SceneView};
 
@@ -59,11 +59,14 @@ fn bakes_are_byte_identical_and_valid() {
         }
         let v = NavView::open(&a).unwrap();
         assert_eq!(v.to_owned_data().to_bytes(), a, "{name}: read -> write");
-        assert!(ra.cache_tiles > 0 && ra.spans > 0, "{name}: {}", ra.line());
+        assert!(ra.raster_tiles > 0 && ra.raster_spans > 0, "{name}: {}", ra.line());
+        // Only tiles with destructible spans are cached (round CW5), each tagged and compressed.
+        assert_eq!(ra.cache_tiles > 0, ra.tagged_spans > 0, "{name}: {}", ra.line());
         for r in v.cache.iter() {
-            let raw = r.raw(TCAC).unwrap();
-            CacheTileView::parse(&raw).unwrap();
-            assert!(r.stored.len() < raw.len(), "{name}: cache tile did not compress");
+            let t = decode_cache_tile(&r).unwrap();
+            assert!(t.spans.iter().any(|s| s.part != u16::MAX), "{name}: untagged cache tile {:?}", r.key);
+            assert!(r.stored.len() < r.raw_len as usize, "{name}: cache tile did not compress");
+            assert_eq!(t.to_record(0).stored, r.stored, "{name}: cache tile re-encodes differently");
         }
         // Exports run and are deterministic.
         assert_eq!(nav_to_json(&v, false), nav_to_json(&NavView::open(&a).unwrap(), false));
@@ -81,9 +84,8 @@ fn destruction_is_tagged_in_the_tile_cache() {
     let v = NavView::open(&a).unwrap();
     let mut parts_seen = std::collections::BTreeSet::new();
     for rec in v.cache.iter() {
-        let raw = rec.raw(TCAC).unwrap();
-        let t = CacheTileView::parse(&raw).unwrap();
-        for s in t.spans.iter() {
+        let t = decode_cache_tile(&rec).unwrap();
+        for &s in &t.spans {
             if s.part != u16::MAX {
                 parts_seen.insert((s.part, s.state));
                 assert_eq!(s.state != 0, s.area & SPAN_INACTIVE != 0, "later states start inactive");
