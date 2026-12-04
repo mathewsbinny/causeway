@@ -350,8 +350,9 @@ with an aeroplane spawner, spawns and objectives for two teams; `air_open`: no s
   the bytes are the same for any thread count (tested; MP_005 1 vs 4 threads identical).
 - **Class parameters:** rotary wing: 2 m cells, clearance radius max(class radius, 10 m) [E], vertical 5 m [E],
   margin 300 m [B: BF1943 airnav], sea clearance 5 m, ceiling 200 m over the highest top [E]. Fixed wing: 4 m
-  cells, 25 m / 10 m [B], margin 600 m [B], sea clearance 30 m, ceiling + 600 m. No DICE BFBC2 helicopter flight
-  data was read: helicopter speeds and clearances are estimates [E]; BFBC2 has no fixed wing, so the aeroplane is
+  cells, 25 m / 10 m [B], margin 600 m [B], sea clearance 30 m, ceiling + 600 m. DICE stores no helicopter speed,
+  climb or turn rate (round CW-RE2): helicopter speeds and clearances are estimates [E], the pilot heights and the
+  tail-rotor fade are DICE's [D] (below); BFBC2 has no fixed wing, so the aeroplane is
   BF1943's (turn radius 150 m, climb 0.12 m/m, cruise 60 m [B]; 36.1 m/s, flight-path angle 0.2 [E]).
 - **Spots, lanes, drops:** helipad / deck / airstrip sites first, then a 16 m lattice of open ground (top flat
   within 1 m over a 15 m radius, not water) with greedy 60 m spacing. Lanes: airnav1943's `choose_lane` ported
@@ -360,19 +361,35 @@ with an aeroplane spawner, spawns and objectives for two teams; `air_open`: no s
   lane per airstrip / deck site or spawner of the class; without one, an air entry per team (outside the field on
   the team's side, heading to the centre). Drops: every objective plus each team's spawn nearest its centroid
   (radius 30 m, exit 30 m over the ground for helicopters, 60 m for aeroplanes [E]).
-- **Helicopter A*:** state (8 m block, 10 m band over the block's floor, 24 bands). Moves: one band up or down in
-  place; to each of 8 neighbours at band -1 / 0 / +1 or "hold altitude", valid when the move's mid height clears
-  the floors of the blocks it touches (both side blocks on diagonals). Integer costs: horizontal millimetres x
-  (1000 + band cost x |band - preferred|) / 1000, climb 2.0 and descent 0.5 per vertical millimetre.
-  **Threat knob:** threatened prefers band 0 with band cost 250 per mille, transit band 4 (40 m) with 60 per mille.
-  Heuristic weight 1.5 (a plan costs at most 1.5 x the optimum): on MP_005, 50 routes, weight 1.0 gave a median
-  of 13.4 ms, p95 107 ms and 2 routes over the expansion cap; 1.5 gave 0.44 ms / 10.6 ms / 0 failures; 2.0
-  0.21 ms / 1.5 ms but the threatened routes rose from 11 m to 21 m over the floor (transit 36 / 28 / 27 m).
-  Time-sliced (`HeliPlanner::step(budget)`; any budget split gives the same plan). Smoothing: string pulling
-  against the fine floor, a shortcut taken only if it stays no higher over the floor than the search's points it
-  replaces plus one band (else a threatened route would bridge valleys and match transit), then a centripetal
-  Catmull-Rom spline sampled every 4 m, samples raised onto the floor (a span that still cuts the floor is flown
-  straight). Start or goal below the floor = vertical take-off / landing (`TakeOff`, `Hover`, `Land` points).
+- **Helicopter A*:** state (8 m block, altitude level over the block's floor). Levels: every 10 m up to 230 m in
+  transit; under threat every 5 m up to 20 m, then every 10 m (nap of the earth: a few metres decide whether a
+  ridge masks the aircraft). Moves: one level up or down in place; to each of 8 neighbours at level -1 / 0 / +1 or
+  the lowest level holding the current altitude, valid when the move's mid height clears the floors of the blocks
+  it touches (both side blocks on diagonals). Integer costs: horizontal millimetres x (1000 + band cost x
+  |height - preferred height| / 10 m + exposure) / 1000, climb 2.0 and descent 0.5 per vertical millimetre.
+  **Threat knob:** threatened prefers the floor with band cost 250 per mille and heuristic weight 1.1 (close to the
+  optimum, so the route really takes the cover; expansion cap 800 k); transit prefers 50 m (DICE's
+  `EvasiveAltitude` [D]) with 60 per mille and weight 1.5 (cap 200 k). The weight 1.5 was measured on MP_005 (50
+  routes, uniform 10 m levels): 1.0 gave a median of 13.4 ms, p95 107 ms and 2 routes over the cap; 1.5 gave
+  0.44 ms / 10.6 ms / 0 failures; 2.0 0.21 ms / 1.5 ms but threatened routes rose from 11 m to 21 m over the floor.
+  Under threat with the fine levels, weights 1.1 / 1.2 / 1.3 gave on MP_005 a median of 20 / 7.9 / 4.0 ms and
+  9.0 / 10.5 / 11.4 m over the floor; on MP_006 all three left long routes over a 200 k cap, hence the separate
+  threatened cap. **Exposure hook:** `HeliPlanner::with_exposure(&dyn Exposure)`: `Exposure::cost_per_mille(p)` is
+  charged per metre flown into a block at a level (memoised per state), and string pulling keeps no shortcut more
+  exposed than the points it replaces; CW9 / CW11 plug their known AA / launcher / tank positions in here.
+  `MaskedThreats` is the simple model: each `ThreatSite` (eye point, range, cost) sees a point when the straight
+  line clears the field's solid tops, sampled every field cell. Tested on `air_valley`: a launcher east of the
+  ridge, a threatened route north along the ridge's east foot is in sight at every sample without the hook; with
+  it the plan goes round behind the ridge (longer, higher, in sight at 18 % of its samples). Time-sliced
+  (`HeliPlanner::step(budget)`; any budget split gives the same plan). Smoothing: string pulling against the fine
+  floor, a shortcut taken only if it stays no higher over the floor than the search's points it replaces plus one
+  level spacing (5 m under threat, 10 m in transit; else a threatened route would bridge valleys and match transit),
+  then a centripetal Catmull-Rom spline sampled every 4 m, samples raised onto the floor (a span that still cuts the
+  floor is flown straight). Start or goal below the floor = vertical take-off / landing (`TakeOff`, `Hover`, `Land`
+  points). **DICE pilot values [D]** (round CW-RE2, AI `HelicopterControlConstantData` and the tail-rotor engines):
+  `attack_point` hovers at `AttackHeight` 55 m over a target; point times include the yaw change at the tail
+  rotor's authority, which fades linearly to 30 % (`HorisontalMinEffectMod`) at 95 km/h (yaw rate 1 rad/s at full
+  authority [E]).
 - **Fixed wing:** a cruise surface on 64 m blocks (the floor's block maximum + 60 m, climb-limited to 0.12 m/m by
   exact max-propagation from the highest blocks, BF1943 airnav's envelope), A* over 8 + 8 knight moves, string
   pulling, then a **Dubins-airplane** chain: a 2-D Dubins curve with a constant flight-path angle, whole helical
@@ -388,10 +405,18 @@ with an aeroplane spawner, spawns and objectives for two teams; `air_open`: no s
   [E]. `pickup_points`: landing spots with the infantry mesh within reach.
 - **Measured (release, one thread unless said):** MP_005 (helicopter class from the scene, the aeroplane added
   with `--add-plane`): air bake 1.3-1.7 s (helicopter alone 874 ms, 284 ms on 4 threads), `AIRF` 4.0 MB (311
-  tiles, 1.82 M cells, 97 spots, 2 air entries, 10 drops); helicopter layer 6 ms, 50 / 50 routes, plan median
-  0.7 ms, p95 21 ms, max 144 ms, threatened 15 m / transit 29 m mean over the floor; aeroplane layer 3 ms, 50 / 50,
-  median 0.22 ms, p95 0.64 ms. MP_006: air bake 2.3 s, `AIRF` 5.9 MB; helicopter median 4.3 ms, p95 185 ms, max
-  521 ms (threatened 17 m / transit 39 m); aeroplane median 0.48 ms, p95 1.6 ms. Full `cwtool bake` of MP_005 with
+  tiles, 1.82 M cells, 97 spots, 2 air entries, 10 drops); helicopter layer 6 ms; aeroplane layer 3 ms, 50 / 50,
+  median 0.22 ms, p95 0.64 ms. MP_006: air bake 2.3 s, `AIRF` 5.9 MB; aeroplane median 0.48 ms, p95 1.6 ms.
+  Helicopter, 50 random routes each (25 threatened, 25 transit), all planned:
+
+  | level | threatened median / p95 / max | transit median / p95 / max | mean height over the floor, threatened / transit |
+  |---|---|---|---|
+  | MP_005 | 10.2 / 286 / 426 ms | 0.26 / 2.3 / 7.6 ms | 8.7 / 26.5 m (median) |
+  | MP_006 | 72 / 631 / 2,506 ms | 0.98 / 12 / 60 ms | 9.7 / 28.1 m (median) |
+
+  Before the fine levels (uniform 10 m levels, weight 1.5 for both) threatened routes flew 15 m (MP_005) and 17 m
+  (MP_006) over the floor at a plan median of 0.7 / 4.3 ms. The long threatened searches are the price of the
+  terrain masking: a host runs them time-sliced over frames. Full `cwtool bake` of MP_005 with
   the air layer, 4 threads: 37.6 s, 317 MB.
 - **SVO decision: not needed.** `measure_overhangs_scene` counts, over the finest ground rasterisation (the scene
   rasterised again tile by tile, the spans the pre-CW5 tile cache held for every tile; the numbers below were taken

@@ -2,5 +2,6 @@
 # The air layer of each air scene and fixed helicopter / aeroplane plans on it; recorded on x86_64, checked on i686.
 # One-way ratchet: any change fails the tests until re-recorded with CAUSEWAY_BLESS_REASON="<why>".
 # change: CW8: first record of the air layer (flight fields, spots, lanes, drops) and helicopter / aeroplane plans
-air_open airf=ab5b664d7bbe6880efc82908ab1120c0 airf_bytes=597472 classes=2 spots=29 lanes=2 drops=8 tiles=44 | plans=7 ok=7 points=524 hash=5d7db88dedc2c2b205a57caec1ef70bf
-air_valley airf=914290db41ed42017402fa8820e47ce9 airf_bytes=597696 classes=2 spots=33 lanes=4 drops=8 tiles=44 | plans=7 ok=7 points=506 hash=8a07be5f5b94482e9db2a8f5e64f7437
+# change: CW8 follow-up: threatened flight uses 5 m levels near the floor and heuristic weight 1.1, transit flies at DICE's EvasiveAltitude (50 m), point times include the tail rotor's yaw authority
+air_open airf=ab5b664d7bbe6880efc82908ab1120c0 airf_bytes=597472 classes=2 spots=29 lanes=2 drops=8 tiles=44 | plans=7 ok=7 points=537 hash=5fc54c5e21b66bb02f6b1f94e8af5c11
+air_valley airf=914290db41ed42017402fa8820e47ce9 airf_bytes=597696 classes=2 spots=33 lanes=4 drops=8 tiles=44 | plans=7 ok=7 points=539 hash=c9a5a43738e57bc55bffcb8977f657ee

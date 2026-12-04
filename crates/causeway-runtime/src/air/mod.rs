@@ -13,7 +13,7 @@ pub mod links;
 pub mod plane;
 
 pub use field::AirField;
-pub use heli::{HeliLayer, HeliPlan, HeliPlanner, HeliSpec, Threat};
+pub use heli::{Exposure, HeliLayer, HeliPlan, HeliPlanner, HeliSpec, MaskedThreats, Threat, ThreatSite, attack_point};
 pub use links::{ParachuteLink, PickupPoint, parachute_at, parachute_links, pickup_points};
 pub use plane::{PlaneLayer, PlanePath, PlaneSpec};
 

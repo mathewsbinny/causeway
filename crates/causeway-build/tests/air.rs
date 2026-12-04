@@ -20,8 +20,8 @@ use causeway_format::nav::LinkKind;
 use causeway_format::scene::SceneView;
 use causeway_runtime::air::dubins3::{Pose3, tan};
 use causeway_runtime::air::{
-    AirField, AirPoint, AirPointKind, HeliLayer, HeliPlan, HeliPlanner, HeliSpec, PlaneLayer, PlaneSpec, Threat,
-    parachute_at, parachute_links, pickup_points,
+    AirField, AirPoint, AirPointKind, Exposure, HeliLayer, HeliPlan, HeliPlanner, HeliSpec, MaskedThreats, PlaneLayer,
+    PlaneSpec, Threat, ThreatSite, parachute_at, parachute_links, pickup_points,
 };
 use causeway_runtime::vehicle::fmath::{HALF_PI, PI};
 use causeway_runtime::{AgentClassId, WaypointKind, World};
@@ -141,6 +141,43 @@ fn helicopter_follows_terrain_through_the_pass_when_threatened() {
     assert_flyable(&f, &low.points);
     assert_flyable(&f, &high.points);
     assert!(mean_agl(&low) + 4.0 < mean_agl(&high), "{} vs {}", mean_agl(&low), mean_agl(&high));
+}
+
+#[test]
+fn threatened_helicopter_takes_the_ridge_s_cover() {
+    let nav = baked("air_valley");
+    let v = NavView::open(&nav).unwrap();
+    let f = AirField::new(&v, HELI).unwrap();
+    let spec = HeliSpec::default();
+    let layer = HeliLayer::new(&f, &spec);
+    // A launcher east of the ridge; the route runs north along the ridge's east foot, in its sight, unless it
+    // takes the ridge's cover on the west side.
+    let threat =
+        ThreatSite { pos: [470.0, 170.0, acorpus::ground(470.0, 170.0) as f64 + 3.0], range_m: 600.0, cost: 4000 };
+    let seen = MaskedThreats { field: &f, threats: vec![threat] };
+    let at = |x: f64, y: f64| [x, y, f.floor_z(x, y)];
+    let (a, b) = (at(360.0, 70.0), at(360.0, 280.0));
+    let plain = HeliPlanner::new(&layer, a, b, Threat::Threatened, spec).unwrap().run(&layer).unwrap();
+    let masked =
+        HeliPlanner::new(&layer, a, b, Threat::Threatened, spec).unwrap().with_exposure(&seen).run(&layer).unwrap();
+    assert_flyable(&f, &plain.points);
+    assert_flyable(&f, &masked.points);
+    let exposed = |p: &HeliPlan| {
+        p.points.iter().filter(|q| seen.cost_per_mille(q.pos) > 0).count() as f64 / p.points.len() as f64
+    };
+    let mean_z = |p: &HeliPlan| p.points.iter().map(|q| q.pos[2]).sum::<f64>() / p.points.len() as f64;
+    // The masked route is longer and flies higher (it climbs round the ridge's ends) but stays out of sight.
+    assert!(mean_z(&masked) > mean_z(&plain));
+    assert!(exposed(&plain) > 0.7, "{}", exposed(&plain));
+    assert!(exposed(&masked) < 0.3, "{}", exposed(&masked));
+    assert!(masked.length() > plain.length());
+    // Under threat the levels are 5 m apart near the floor; DICE's attack height sets the attack hover.
+    assert_eq!(&spec.levels(Threat::Threatened)[..6], &[0.0, 5.0, 10.0, 15.0, 20.0, 30.0]);
+    assert_eq!(&spec.levels(Threat::Transit)[..3], &[0.0, 10.0, 20.0]);
+    let tgt = [200.0, 200.0, acorpus::ground(200.0, 200.0) as f64];
+    let hover = causeway_runtime::air::attack_point(&f, tgt, &spec);
+    assert!((hover[2] - (tgt[2] + 55.0)).abs() < 1e-9);
+    assert!((spec.yaw_rate_at(0.0) - 1.0).abs() < 1e-12 && (spec.yaw_rate_at(40.0) - 0.3).abs() < 1e-12);
 }
 
 #[test]

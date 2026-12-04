@@ -1,18 +1,23 @@
-//! Helicopter planning (docs/03-techniques.md 3.7.1): A* over (cell, altitude band) on a coarse copy of the flight
-//! floor, bands every 10 m above the floor; string-pulled against the fine floor and smoothed into a centripetal
-//! Catmull-Rom spline whose samples stay on or above the floor.
+//! Helicopter planning (docs/03-techniques.md 3.7.1): A* over (cell, altitude level) on a coarse copy of the flight
+//! floor; string-pulled against the fine floor and smoothed into a centripetal Catmull-Rom spline whose samples stay
+//! on or above the floor.
 //!
 //! - **Grid:** blocks of the field's cells about `plan_cell_m` across (8 m), each with the highest floor of its
 //!   cells, so a plan clear of the coarse floor is clear of the fine one.
-//! - **Moves:** up or down one band in place; to each of the 8 neighbours at the band below, the same band, the band
-//!   above, or the band that holds the current altitude. A move is allowed when the height at its middle (where it
-//!   crosses into the next block) clears the floors of the blocks it touches (both side blocks too on diagonals),
-//!   so the helicopter climbs before a wall and descends after it.
-//! - **Costs** (integer millimetre-equivalents): plan distance x (1000 + band cost x |band - preferred band|) /
-//!   1000, plus climbing x `climb_cost` / 1000 and descending x `descend_cost` / 1000. The preferred band is the
-//!   tactical knob: [`Threat::Threatened`] prefers band 0 (terrain following, 10 m bands over a floor that already
-//!   holds the clearances), [`Threat::Transit`] the cruise band (40 m) with a weaker pull.
-//! - **Heuristic:** plan distance plus the climb or descent still needed (admissible: the factors are at least 1).
+//! - **Levels:** heights over the block floor. In transit every 10 m; under threat every 5 m up to 20 m (nap of the
+//!   earth, where a few metres decide whether a ridge masks the aircraft), then every 10 m.
+//! - **Moves:** up or down one level in place; to each of the 8 neighbours at the level below, the same level, the
+//!   level above, or the lowest level that holds the current altitude. A move is allowed when the height at its
+//!   middle (where it crosses into the next block) clears the floors of the blocks it touches (both side blocks too
+//!   on diagonals), so the helicopter climbs before a wall and descends after it.
+//! - **Costs** (integer millimetre-equivalents): plan distance x (1000 + band cost x |height - preferred height| /
+//!   10 m + exposure) / 1000, plus climbing x `climb_cost` / 1000 and descending x `descend_cost` / 1000. The
+//!   preferred height is the tactical knob: [`Threat::Threatened`] prefers the floor (terrain following over a floor
+//!   that already holds the clearances), [`Threat::Transit`] DICE's evasive altitude (50 m) with a weaker pull. The
+//!   optional [`Exposure`] adds a cost per metre flown where known threats see the aircraft ([`MaskedThreats`]: a
+//!   line of sight over the flight field's terrain).
+//! - **Heuristic:** plan distance plus the climb or descent still needed (admissible: the factors are at least 1),
+//!   weighted: 1.5 in transit, 1.1 under threat (closer to the optimum, so the route really uses the cover).
 //! - **Time-sliced:** [`HeliPlanner::step`] runs at most a budget of expansions; any split gives the same plan.
 
 use std::cmp::Reverse;
@@ -22,24 +27,31 @@ use causeway_format::air::AirSpot;
 
 use super::field::AirField;
 use super::{AirError, AirPoint, AirPointKind, FnvMap, dist2d};
-use crate::vehicle::fmath::atan2;
+use crate::vehicle::fmath::{PI, TWO_PI, atan2};
 
-/// Helicopter planning parameters ([E] estimates: BFBC2's helicopter flight data are not in the scene).
+/// Helicopter planning parameters. [D] DICE's values (BFBC2's AI pilot settings, `HelicopterControlConstantData`,
+/// and the helicopters' tail-rotor engines, round CW-RE2); [E] estimates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeliSpec {
     /// Planning block size, metres (8).
     pub plan_cell_m: f64,
     /// Band height, metres (10).
     pub band_m: f64,
-    /// Number of bands (24: up to 230 m over the floor).
+    /// Number of 10 m bands (24: up to 230 m over the floor).
     pub bands: u8,
-    /// The transit band (4: 40 m over the floor).
-    pub cruise_band: u8,
+    /// Under threat: the fine level spacing near the floor, metres (5 [E]).
+    pub fine_band_m: f64,
+    /// Under threat: fine levels up to this height over the floor, metres (20 [E]); 10 m levels above.
+    pub fine_top_m: f64,
+    /// Transit height over the floor, metres (50 [D]: DICE's `EvasiveAltitude`).
+    pub cruise_m: f64,
+    /// Hover height over a target for an attack, metres (55 [D]: DICE's `AttackHeight`), see [`attack_point`].
+    pub attack_height_m: f64,
     /// Cost per metre climbed, per mille of a horizontal metre (2000).
     pub climb_cost: u32,
     /// Cost per metre descended (500).
     pub descend_cost: u32,
-    /// Per band away from the preferred band, per mille added to a horizontal metre: threatened (250).
+    /// Per 10 m away from the preferred height, per mille added to a horizontal metre: threatened (250).
     pub threat_band_cost: u32,
     /// The same in transit (60).
     pub transit_band_cost: u32,
@@ -47,12 +59,22 @@ pub struct HeliSpec {
     pub speed: f64,
     /// Climb / descent rate, m/s (6 [E]).
     pub vrate: f64,
-    /// Expansion cap (200,000).
+    /// Yaw rate with full tail-rotor authority, rad/s (1.0 [E]).
+    pub yaw_rate: f64,
+    /// Speed at which the tail rotor's yaw authority has faded to `yaw_authority_fast`, m/s (95 km/h [D]).
+    pub yaw_fade_speed: f64,
+    /// Tail-rotor yaw authority left at and above `yaw_fade_speed` (0.3 [D]: `HorisontalMinEffectMod`).
+    pub yaw_authority_fast: f64,
+    /// Expansion cap in transit (200,000).
     pub max_expansions: u32,
-    /// Heuristic weight, per mille (1500: a plan costs at most 1.5 times the optimum; on MP_005 this cut the
-    /// median plan from 13 ms to 0.4 ms and kept threatened routes about half as high over the floor as transit
-    /// ones; 1000 is admissible and optimal).
+    /// Expansion cap under threat (800,000: the fine levels and the low weight search far more states on long
+    /// routes; the search is time-sliced, so a host spreads it over frames).
+    pub threat_max_expansions: u32,
+    /// Heuristic weight in transit, per mille (1500: a plan costs at most 1.5 times the optimum; on MP_005 this
+    /// cut the median plan from 13 ms to 0.4 ms; 1000 is admissible and optimal).
     pub weight: u32,
+    /// Heuristic weight under threat, per mille (1100: close to the optimum, so the route takes the cover).
+    pub threat_weight: u32,
     /// Spline sample spacing, metres (4).
     pub sample_m: f64,
     /// String pulling looks at most this many points ahead (48).
@@ -65,28 +87,124 @@ impl Default for HeliSpec {
             plan_cell_m: 8.0,
             band_m: 10.0,
             bands: 24,
-            cruise_band: 4,
+            fine_band_m: 5.0,
+            fine_top_m: 20.0,
+            cruise_m: 50.0,
+            attack_height_m: 55.0,
             climb_cost: 2000,
             descend_cost: 500,
             threat_band_cost: 250,
             transit_band_cost: 60,
             speed: 40.0,
             vrate: 6.0,
+            yaw_rate: 1.0,
+            yaw_fade_speed: 95.0 / 3.6,
+            yaw_authority_fast: 0.3,
             max_expansions: 200_000,
+            threat_max_expansions: 800_000,
             weight: 1500,
+            threat_weight: 1100,
             sample_m: 4.0,
             lookahead: 48,
         }
     }
 }
 
+impl HeliSpec {
+    /// The altitude levels over the floor of a search, metres, ascending from 0.
+    pub fn levels(&self, threat: Threat) -> Vec<f64> {
+        let top = (self.bands.max(1) - 1) as f64 * self.band_m;
+        let mut out = Vec::new();
+        if threat == Threat::Threatened && self.fine_band_m > 0.0 {
+            let mut k = 0u32;
+            while k as f64 * self.fine_band_m <= self.fine_top_m.min(top) + 1e-9 {
+                out.push(k as f64 * self.fine_band_m);
+                k += 1;
+            }
+        }
+        let start = out.last().copied();
+        for b in 0..self.bands as u32 {
+            let h = b as f64 * self.band_m;
+            if start.is_none_or(|s| h > s + 1e-9) {
+                out.push(h);
+            }
+        }
+        out
+    }
+
+    /// Yaw rate available at a speed, rad/s: the tail rotor's authority fades linearly to `yaw_authority_fast` at
+    /// `yaw_fade_speed` (DICE's formula, round CW-RE2).
+    pub fn yaw_rate_at(&self, speed: f64) -> f64 {
+        let f = if self.yaw_fade_speed > 0.0 { (speed / self.yaw_fade_speed).min(1.0) } else { 1.0 };
+        self.yaw_rate * (1.0 - (1.0 - self.yaw_authority_fast) * f)
+    }
+}
+
 /// The tactical knob: how the planner weighs altitude.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Threat {
-    /// Under threat: hug the terrain (prefer band 0).
+    /// Under threat: hug the terrain (prefer the floor, fine levels, a heuristic weight near 1).
     Threatened,
-    /// In transit: prefer the cruise band.
+    /// In transit: prefer the cruise height.
     Transit,
+}
+
+/// Exposure to known threats: the hook for the tactical layer (CW9 / CW11) to charge for being seen, not only for
+/// height. Must be deterministic (the same answer for the same point on every platform).
+pub trait Exposure {
+    /// Extra cost while at `p` (world metres), per mille of a horizontal metre flown there; 0 when unseen.
+    fn cost_per_mille(&self, p: [f64; 3]) -> u32;
+}
+
+/// A known threat (an AA gun, a launcher, a tank) for [`MaskedThreats`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThreatSite {
+    /// Its eye point, world metres.
+    pub pos: [f64; 3],
+    /// Range, metres (no cost beyond it).
+    pub range_m: f64,
+    /// Cost per metre flown in its sight, per mille.
+    pub cost: u32,
+}
+
+/// The simple exposure model: a threat sees a point within its range when the straight line between them clears
+/// the flight field's solid tops (terrain masking), sampled every field cell.
+#[derive(Clone, Debug)]
+pub struct MaskedThreats<'f, 'a> {
+    /// The field whose tops mask.
+    pub field: &'f AirField<'a>,
+    /// The threats.
+    pub threats: Vec<ThreatSite>,
+}
+
+impl MaskedThreats<'_, '_> {
+    /// Whether `t` sees `p` (within range, the line of sight over every solid top in between).
+    pub fn sees(&self, t: &ThreatSite, p: [f64; 3]) -> bool {
+        let d = dist2d(t.pos, p);
+        if d > t.range_m || super::dist3(t.pos, p) > t.range_m {
+            return false;
+        }
+        let n = (d / self.field.cell()).ceil() as usize;
+        (1..n).all(|k| {
+            let u = k as f64 / n as f64;
+            let q = [t.pos[0] + (p[0] - t.pos[0]) * u, t.pos[1] + (p[1] - t.pos[1]) * u];
+            let z = t.pos[2] + (p[2] - t.pos[2]) * u;
+            self.field.top_z(q[0], q[1]).is_none_or(|top| z > top)
+        })
+    }
+}
+
+impl Exposure for MaskedThreats<'_, '_> {
+    fn cost_per_mille(&self, p: [f64; 3]) -> u32 {
+        self.threats.iter().filter(|t| self.sees(t, p)).map(|t| t.cost).fold(0u32, u32::saturating_add)
+    }
+}
+
+/// Where to hover to attack a ground target: DICE's attack height over it, never below the flight floor nor above
+/// the ceiling.
+pub fn attack_point(field: &AirField<'_>, target: [f64; 3], spec: &HeliSpec) -> [f64; 3] {
+    let z = (target[2] + spec.attack_height_m).max(field.floor_z(target[0], target[1])).min(field.ceiling());
+    [target[0], target[1], z]
 }
 
 /// The coarse planning grid of one helicopter class.
@@ -163,15 +281,21 @@ impl HeliPlan {
     }
 }
 
-/// A time-sliced helicopter search.
-#[derive(Clone, Debug)]
-pub struct HeliPlanner {
+/// A time-sliced helicopter search (borrows an optional [`Exposure`] for its lifetime).
+#[derive(Clone)]
+pub struct HeliPlanner<'e> {
     spec: HeliSpec,
+    threat: Threat,
     from: [f64; 3],
     to: [f64; 3],
     goal: u32,
-    pref: i64,
+    levels: Vec<f64>,
+    pref_m: f64,
     band_cost: u64,
+    weight: u64,
+    exposure: Option<&'e dyn Exposure>,
+    /// state -> exposure cost (per mille), memoised.
+    seen: FnvMap<u32, u32>,
     open: BinaryHeap<Reverse<(u64, u64, u32)>>,
     /// state -> (g, parent, closed)
     g: FnvMap<u32, (u64, u32, bool)>,
@@ -180,9 +304,21 @@ pub struct HeliPlanner {
     result: Option<Result<HeliPlan, AirError>>,
 }
 
+impl std::fmt::Debug for HeliPlanner<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeliPlanner")
+            .field("threat", &self.threat)
+            .field("from", &self.from)
+            .field("to", &self.to)
+            .field("exposure", &self.exposure.is_some())
+            .field("expansions", &self.expansions)
+            .finish_non_exhaustive()
+    }
+}
+
 const NO_PARENT: u32 = u32::MAX;
 
-impl HeliPlanner {
+impl<'e> HeliPlanner<'e> {
     /// A search from `from` to `to` (world points; below the floor at either end means a vertical take-off from /
     /// landing onto that point).
     pub fn new(
@@ -192,19 +328,25 @@ impl HeliPlanner {
         threat: Threat,
         spec: HeliSpec,
     ) -> Result<Self, AirError> {
-        let s = Self::state_at(layer, &spec, from).ok_or(AirError::OutOfField)?;
-        let t = Self::state_at(layer, &spec, to).ok_or(AirError::OutOfField)?;
-        let (pref, band_cost) = match threat {
-            Threat::Threatened => (0, spec.threat_band_cost as u64),
-            Threat::Transit => (spec.cruise_band as i64, spec.transit_band_cost as u64),
+        let levels = spec.levels(threat);
+        let s = Self::state_at(layer, &levels, from).ok_or(AirError::OutOfField)?;
+        let t = Self::state_at(layer, &levels, to).ok_or(AirError::OutOfField)?;
+        let (pref_m, band_cost, weight) = match threat {
+            Threat::Threatened => (0.0, spec.threat_band_cost as u64, spec.threat_weight as u64),
+            Threat::Transit => (spec.cruise_m, spec.transit_band_cost as u64, spec.weight as u64),
         };
         let mut p = Self {
             spec,
+            threat,
             from,
             to,
             goal: t,
-            pref,
+            levels,
+            pref_m,
             band_cost,
+            weight,
+            exposure: None,
+            seen: FnvMap::default(),
             open: BinaryHeap::new(),
             g: FnvMap::default(),
             seq: 0,
@@ -228,27 +370,49 @@ impl HeliPlanner {
         Self::new(layer, from, spot.pos.map(|v| v as f64 / 1000.0), threat, spec)
     }
 
-    fn state_at(layer: &HeliLayer<'_, '_>, spec: &HeliSpec, p: [f64; 3]) -> Option<u32> {
+    /// Charge for exposure to known threats (set before the first [`Self::step`]): every metre flown into a block
+    /// at a level costs the exposure there on top of the distance, and string pulling keeps no shortcut more exposed
+    /// than the route it replaces.
+    pub fn with_exposure(mut self, exposure: &'e dyn Exposure) -> Self {
+        self.exposure = Some(exposure);
+        self
+    }
+
+    fn state_at(layer: &HeliLayer<'_, '_>, levels: &[f64], p: [f64; 3]) -> Option<u32> {
         let (bx, by) = layer.block_of(p[0], p[1])?;
         if p[2] > layer.field.ceiling() {
             return None;
         }
         let f = layer.block_floor(bx, by);
-        let band = (((p[2] - f) / spec.band_m).round().max(0.0) as i64).min(spec.bands as i64 - 1);
-        if f + band as f64 * spec.band_m > layer.field.ceiling() + 1e-6 {
+        let h = (p[2] - f).max(0.0);
+        // The nearest level (the lower one on a tie).
+        let mut best = 0usize;
+        for (i, &l) in levels.iter().enumerate() {
+            if (l - h).abs() < (levels[best] - h).abs() {
+                best = i;
+            }
+        }
+        while best > 0 && f + levels[best] > layer.field.ceiling() + 1e-6 {
+            best -= 1;
+        }
+        if f + levels[best] > layer.field.ceiling() + 1e-6 {
             return None;
         }
-        Some(((by * layer.cw + bx) * spec.bands as usize + band as usize) as u32)
+        Some(((by * layer.cw + bx) * levels.len() + best) as u32)
     }
 
-    fn decode(&self, layer: &HeliLayer<'_, '_>, s: u32) -> (usize, usize, i64) {
-        let b = self.spec.bands as usize;
-        let c = s as usize / b;
-        (c % layer.cw, c / layer.cw, (s as usize % b) as i64)
+    fn decode(&self, layer: &HeliLayer<'_, '_>, s: u32) -> (usize, usize, usize) {
+        let n = self.levels.len();
+        let c = s as usize / n;
+        (c % layer.cw, c / layer.cw, s as usize % n)
     }
 
-    fn z(&self, layer: &HeliLayer<'_, '_>, bx: usize, by: usize, band: i64) -> f64 {
-        layer.block_floor(bx, by) + band as f64 * self.spec.band_m
+    fn id(&self, layer: &HeliLayer<'_, '_>, x: usize, y: usize, b: usize) -> u32 {
+        ((y * layer.cw + x) * self.levels.len() + b) as u32
+    }
+
+    fn z(&self, layer: &HeliLayer<'_, '_>, bx: usize, by: usize, level: usize) -> f64 {
+        layer.block_floor(bx, by) + self.levels[level]
     }
 
     fn heuristic(&self, layer: &HeliLayer<'_, '_>, s: u32) -> u64 {
@@ -263,7 +427,7 @@ impl HeliPlanner {
         } else {
             -dz * self.spec.descend_cost as f64 / 1000.0
         };
-        (plan + vert).floor().max(0.0) as u64 * self.spec.weight as u64 / 1000
+        (plan + vert).floor().max(0.0) as u64 * self.weight / 1000
     }
 
     fn vcost(&self, dz_m: f64) -> u64 {
@@ -284,18 +448,30 @@ impl HeliPlanner {
         }
     }
 
+    /// The exposure at a state (its block centre at its level), memoised.
+    fn exposure_at(&mut self, layer: &HeliLayer<'_, '_>, s: u32) -> u64 {
+        let Some(e) = self.exposure else { return 0 };
+        if let Some(&c) = self.seen.get(&s) {
+            return c as u64;
+        }
+        let (bx, by, b) = self.decode(layer, s);
+        let (x, y) = layer.block_centre(bx, by);
+        let c = e.cost_per_mille([x, y, self.z(layer, bx, by, b)]);
+        self.seen.insert(s, c);
+        c as u64
+    }
+
     fn expand(&mut self, layer: &HeliLayer<'_, '_>, s: u32, g: u64) {
         let (bx, by, band) = self.decode(layer, s);
-        let nb = self.spec.bands as i64;
+        let nl = self.levels.len();
         let z = self.z(layer, bx, by, band);
         let ceiling = layer.field.ceiling() + 1e-6;
-        let id = |x: usize, y: usize, b: i64| ((y * layer.cw + x) * nb as usize + b as usize) as u32;
         // Up and down in place.
-        for db in [-1i64, 1] {
-            let b2 = band + db;
-            if b2 >= 0 && b2 < nb && self.z(layer, bx, by, b2) <= ceiling {
-                let c = self.vcost(db as f64 * self.spec.band_m);
-                self.push(layer, id(bx, by, b2), g + c, s);
+        for b2 in [band.wrapping_sub(1), band + 1] {
+            if b2 < nl && self.z(layer, bx, by, b2) <= ceiling {
+                let c = self.vcost(self.levels[b2] - self.levels[band]);
+                let id = self.id(layer, bx, by, b2);
+                self.push(layer, id, g + c, s);
             }
         }
         let block_mm = (layer.k as f64 * layer.field.cell() * 1000.0).round() as u64;
@@ -311,28 +487,32 @@ impl HeliPlanner {
             if dx != 0 && dy != 0 {
                 need = need.max(layer.block_floor(nx, by)).max(layer.block_floor(bx, ny));
             }
-            let hold = ((z - fn_) / self.spec.band_m).ceil();
-            let mut cands = [band - 1, band, band + 1, if hold >= 0.0 { hold as i64 } else { 0 }];
+            // The lowest level holding the current altitude over the neighbour's floor.
+            let hold = self.levels.iter().position(|&l| fn_ + l >= z - 1e-9).unwrap_or(nl);
+            let mut cands = [band.wrapping_sub(1), band, band + 1, hold];
             cands.sort_unstable();
             let d = if dx != 0 && dy != 0 { diag_mm } else { block_mm };
-            let mut last = -1i64;
+            let mut last = usize::MAX;
             for b2 in cands {
-                if b2 == last || b2 < 0 || b2 >= nb {
+                if b2 == last || b2 >= nl {
                     continue;
                 }
                 last = b2;
-                let z2 = fn_ + b2 as f64 * self.spec.band_m;
+                let z2 = fn_ + self.levels[b2];
                 if z2 > ceiling || (z + z2) / 2.0 < need - 1e-9 {
                     continue;
                 }
-                let c = d * self.factor(b2) / 1000 + self.vcost(z2 - z);
-                self.push(layer, id(nx, ny, b2), g + c, s);
+                let id = self.id(layer, nx, ny, b2);
+                let ex = self.exposure_at(layer, id);
+                let c = d * (self.factor(b2) + ex) / 1000 + self.vcost(z2 - z);
+                self.push(layer, id, g + c, s);
             }
         }
     }
 
-    fn factor(&self, band: i64) -> u64 {
-        1000 + self.band_cost * (band - self.pref).unsigned_abs()
+    fn factor(&self, level: usize) -> u64 {
+        let dh = (self.levels[level] - self.pref_m).abs();
+        1000 + (self.band_cost as f64 * dh / self.spec.band_m).round() as u64
     }
 
     /// Run at most `budget` expansions; `Some` once the search is finished (the same result on every later call).
@@ -357,7 +537,12 @@ impl HeliPlanner {
             }
             self.expansions += 1;
             left -= 1;
-            if self.expansions > self.spec.max_expansions {
+            let cap = if self.threat == Threat::Threatened {
+                self.spec.threat_max_expansions
+            } else {
+                self.spec.max_expansions
+            };
+            if self.expansions > cap {
                 self.result = Some(Err(AirError::NoPath));
                 return self.result.clone();
             }
@@ -408,7 +593,8 @@ impl HeliPlanner {
         }
         raw.push(self.to);
         raw.dedup();
-        let waypoints = pull(layer.field, &raw, self.spec.lookahead, self.spec.band_m);
+        let slack = if self.threat == Threat::Threatened { self.spec.fine_band_m } else { self.spec.band_m };
+        let waypoints = pull(layer.field, &raw, self.spec.lookahead, slack, self.exposure, self.spec.plan_cell_m);
         let points = smooth(layer.field, &waypoints, &self.spec);
         HeliPlan { raw, waypoints, points, cost, expansions: self.expansions }
     }
@@ -416,23 +602,42 @@ impl HeliPlanner {
 
 /// String pulling: keep the start and the goal; from each kept point jump to the farthest later point (at most
 /// `look` ahead) the straight segment to which clears the fine floor and stays no higher over it than the search's
-/// own points in between (their highest height over the floor plus one band, `slack`), so a shortcut keeps the
-/// chosen altitude band: a threatened route still follows the terrain instead of bridging valleys. The first and
-/// last legs (vertical take-off and landing below the floor) are kept as they are.
-fn pull(f: &AirField<'_>, raw: &[[f64; 3]], look: usize, slack: f64) -> Vec<[f64; 3]> {
+/// own points in between (their highest height over the floor plus one level spacing, `slack`), so a shortcut keeps
+/// the chosen altitude: a threatened route still follows the terrain instead of bridging valleys. With an exposure
+/// the shortcut must also be no more exposed (sampled every `ex_step` metres) than the most exposed point it
+/// replaces. The first and last legs (vertical take-off and landing below the floor) are kept as they are.
+fn pull(
+    f: &AirField<'_>,
+    raw: &[[f64; 3]],
+    look: usize,
+    slack: f64,
+    exposure: Option<&dyn Exposure>,
+    ex_step: f64,
+) -> Vec<[f64; 3]> {
     if raw.len() <= 3 {
         return raw.to_vec();
     }
     let agl: Vec<f64> = raw.iter().map(|p| p[2] - f.floor_z(p[0], p[1])).collect();
+    let ex: Vec<u32> = match exposure {
+        Some(e) => raw.iter().map(|&p| e.cost_per_mille(p)).collect(),
+        None => Vec::new(),
+    };
     let last = raw.len() - 2; // the last state point; raw[last + 1] is the goal
     let mut out = vec![raw[0], raw[1]];
     let mut i = 1;
     while i < last {
         let mut j = (i + look).min(last);
-        while j > i + 1
-            && !(f.segment_clear(raw[i], raw[j])
-                && under(f, raw[i], raw[j], agl[i..=j].iter().copied().fold(f64::NEG_INFINITY, f64::max) + slack))
-        {
+        while j > i + 1 {
+            let cap = agl[i..=j].iter().copied().fold(f64::NEG_INFINITY, f64::max) + slack;
+            let ok = f.segment_clear(raw[i], raw[j])
+                && under(f, raw[i], raw[j], cap)
+                && exposure.is_none_or(|e| {
+                    let worst = ex[i..=j].iter().copied().max().unwrap_or(0);
+                    no_more_exposed(e, raw[i], raw[j], worst, ex_step)
+                });
+            if ok {
+                break;
+            }
             j -= 1;
         }
         out.push(raw[j]);
@@ -450,6 +655,12 @@ fn under(f: &AirField<'_>, a: [f64; 3], b: [f64; 3], cap: f64) -> bool {
         let q = lerp(a, b, k as f64 / n as f64);
         q[2] - f.floor_z(q[0], q[1]) <= cap + 1e-9
     })
+}
+
+/// The segment a-b is nowhere more exposed than `worst` (samples every `step` metres).
+fn no_more_exposed(e: &dyn Exposure, a: [f64; 3], b: [f64; 3], worst: u32, step: f64) -> bool {
+    let n = ((dist2d(a, b) / step.max(1.0)).ceil() as usize).max(1);
+    (1..n).all(|k| e.cost_per_mille(lerp(a, b, k as f64 / n as f64)) <= worst)
 }
 
 fn lerp(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
@@ -533,7 +744,13 @@ fn finish_points(pts: Vec<([f64; 3], AirPointKind)>, spec: &HeliSpec) -> Vec<Air
             yaw = atan2(q[1] - p[1], q[0] - p[0]);
         }
         if let Some(prev) = out.last() {
-            t += (dist2d(prev.pos, p) / spec.speed).max((p[2] - prev.pos[2]).abs() / spec.vrate);
+            // Flying time, climb time, and the yaw change at the tail rotor's authority at cruise speed (DICE's fade).
+            let mut dyaw = (yaw - prev.yaw).abs() % TWO_PI;
+            if dyaw > PI {
+                dyaw = TWO_PI - dyaw;
+            }
+            let yaw_t = dyaw / spec.yaw_rate_at(spec.speed).max(1e-6);
+            t += (dist2d(prev.pos, p) / spec.speed).max((p[2] - prev.pos[2]).abs() / spec.vrate).max(yaw_t);
         }
         out.push(AirPoint { pos: p, yaw, kind, t });
     }

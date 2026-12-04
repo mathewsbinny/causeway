@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! cwabench [<file.cwscene>] [--overhangs] [--add-plane] [--pairs N] [--seed S] [--threads N]
+//!          [--weight W] [--threat-weight W] [--plan-cell M] [--threat-cost C]
 //! ```
 //!
 //! Bakes the air layer of the scene alone (`causeway_build::air::bake_air`; time, `AIRF` bytes, tiles, cells,
@@ -111,11 +112,15 @@ fn run(args: &[String]) -> Result<(), String> {
         );
         let (mut times, mut exps, mut lens) = (Vec::new(), Vec::new(), Vec::new());
         let (mut agl_low, mut agl_high) = (Vec::new(), Vec::new());
+        let (mut t_low, mut t_high) = (Vec::new(), Vec::new());
         let mut fails = 0;
         if c.domain == Domain::RotaryWing as u8 {
             let mut spec = HeliSpec::default();
             if let Some(w) = opt("--weight") {
                 spec.weight = w.parse().map_err(|e| format!("{e}"))?;
+            }
+            if let Some(w) = opt("--threat-weight") {
+                spec.threat_weight = w.parse().map_err(|e| format!("{e}"))?;
             }
             if let Some(w) = opt("--plan-cell") {
                 spec.plan_cell_m = w.parse().map_err(|e| format!("{e}"))?;
@@ -134,7 +139,13 @@ fn run(args: &[String]) -> Result<(), String> {
                 let t = Instant::now();
                 match HeliPlanner::new(&layer, a, g, threat, spec).and_then(|mut s| s.run(&layer)) {
                     Ok(plan) => {
-                        times.push(t.elapsed().as_secs_f64() * 1000.0);
+                        let ms = t.elapsed().as_secs_f64() * 1000.0;
+                        times.push(ms);
+                        if threat == Threat::Threatened {
+                            t_low.push(ms)
+                        } else {
+                            t_high.push(ms)
+                        }
                         exps.push(plan.expansions as f64);
                         lens.push(plan.length());
                         let agl = plan.points.iter().map(|q| q.pos[2] - f.floor_z(q.pos[0], q.pos[1])).sum::<f64>()
@@ -183,6 +194,8 @@ fn run(args: &[String]) -> Result<(), String> {
         stats("  plan time", "ms", &mut times);
         stats(if c.domain == Domain::RotaryWing as u8 { "  expansions" } else { "  samples" }, "", &mut exps);
         stats("  length", "m", &mut lens);
+        stats("  plan time, threatened", "ms", &mut t_low);
+        stats("  plan time, transit", "ms", &mut t_high);
         stats("  mean height over the floor, threatened", "m", &mut agl_low);
         stats("  mean height over the floor, transit", "m", &mut agl_high);
     }
