@@ -360,6 +360,46 @@ the solid heightfield, stored as sparse bit sets per tile pair within 300 m (com
 tags); exact rays at run time through the same structure (`visible()`). **Vantage / exposure** for nemesis's perches
 and flanking derive from those sets.
 
+### 3.10.1 Route diversity and vantage points (added 2026-12-03, the user's request)
+
+Goal: bots do not mob together, take varied routes, and use the map's high ground by role (snipers in towers).
+Split as everywhere else: causeway bakes and answers geometry; nemesis decides.
+
+**Lanes (CW11, baked).** Per spawn -> objective pair and per class, k = 3-4 distinct corridors over the abstract
+graph: find the best route, add a penalty to its portals, search again, keep a route only if its overlap with the
+kept ones stays under a threshold. Stored in `TACT`, tagged by the parts they pass so destruction can open or close a
+lane.
+
+**Vantage points (CW11, baked).** Perch candidates are mesh polygons with height advantage over their surroundings:
+towers, rooftops, upper-floor windows, ridgelines, reachable on the mesh (ladder links included). Each is scored per
+role from the visibility sets:
+
+| Role | Scored on |
+|---|---|
+| Sniper | Sightline length ~100-300 m onto objectives, lanes and enemy approaches; height advantage; cover at the perch; low exposure (few clusters see it back); an escape route |
+| MG overwatch | Shorter range, wide arc over an objective or lane |
+| AT ambush | View onto vehicle-class roads, cover, short retreat |
+
+Each perch is tagged with the part it stands on, so a collapsed tower removes it in the same rebuild (CW5).
+Run-time query: `vantage_points(area, role, team)`, scores reweighted by the current front (the Rush stage, the
+contested flags).
+
+**Anti-mobbing (CW12, nemesis side, on causeway's cost overlays).**
+- Objective approach slots per squad (flank left, flank right, direct, overwatch), using nemesis's squad roles and
+  influence-map flanking; squads are dealt across the baked lanes. Diversity is per squad; members of a squad stay
+  together.
+- A decaying crowding overlay: ground on teammates' planned routes costs more for a while, so the next plan picks
+  another street or doorway.
+- A small per-bot cost jitter from a seeded RNG (replays stay deterministic).
+- Death-zone costs from nemesis's learning.
+- Local spacing in shared corridors is CW10's ORCA.
+
+**Perch use (CW12).** A sniper / MG / AT bot queries vantage points near the front, reserves one (one bot per perch),
+routes there, holds, and relocates after a few kills or when spotted. The baked perches seed nemesis's `PerchRecord`
+learning, which then adjusts each map's scores from results.
+
+**Gates (CW14).** Squads sent to one objective use at least 2 distinct lanes; a sniper bot reaches and holds a perch.
+
 ## 3.11 Determinism and the 32-bit host
 
 Integer quantisation of all baked geometry (cells), fixed iteration orders, no float-dependent sort keys, no
