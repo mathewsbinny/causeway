@@ -4,7 +4,8 @@
 //! (since 1.1, round CW3), `AIRF` (since 1.3, round CW8: the air layer, written only when the scene has air
 //! classes), `WATR` (since 1.4, round CW7: the water layer's description and transitions, written only when the
 //! scene has boat classes), `TACT` (since 1.5, round CW11: the tactical layer, written when the scene has a foot
-//! class), `META`. Readers skip chunks they do not know (the later rounds' `XLNK`); a different file major version
+//! class), `CONC` (round BOT-17: the concealment grid, written only when the scene has ground cover; an additive
+//! optional chunk, so the minor version stays), `META`. Readers skip chunks they do not know (the later rounds' `XLNK`); a different file major version
 //! is refused. Every chunk after `CLAS` is optional, so a reader takes files with any combination of `AIRF`,
 //! `WATR` and `TACT`.
 //!
@@ -19,6 +20,7 @@ use crate::common::{
     AgentClass, CLAS, DestructionGraph, DestructionView, META, PART, check_classes, decode_meta, encode_array,
     encode_meta, record_array,
 };
+use crate::conc::{CONC, ConcData, ConcView};
 use crate::container::ChunkId;
 use crate::container::{Container, ContainerWriter, FormatError, malformed};
 use crate::hpa::{HPA0, HpaData, HpaView};
@@ -660,6 +662,8 @@ pub struct NavData {
     pub water: WaterData,
     /// The tactical layer (`TACT`, written when not empty; round CW11).
     pub tact: TactData,
+    /// The concealment layer (`CONC`, written when not empty; round BOT-17).
+    pub conc: ConcData,
     /// Provenance.
     pub meta: Vec<(String, String)>,
 }
@@ -689,6 +693,9 @@ impl NavData {
         }
         if !self.tact.is_empty() {
             w.add(TACT, 1, 0, self.tact.encode());
+        }
+        if !self.conc.is_empty() {
+            w.add(CONC, 1, 0, self.conc.encode());
         }
         w.add(META, 1, 0, encode_meta(&self.meta));
         w.finish()
@@ -720,6 +727,8 @@ pub struct NavView<'a> {
     pub water: Option<WaterView<'a>>,
     /// The tactical layer, if the file has one (round CW11).
     pub tact: Option<TactView<'a>>,
+    /// The concealment layer, if the file has one (round BOT-17).
+    pub conc: Option<ConcView<'a>>,
 }
 
 impl<'a> NavView<'a> {
@@ -795,7 +804,11 @@ impl<'a> NavView<'a> {
             }
             None => None,
         };
-        let v = Self { container, classes, parts, tiles, cache, hpa, part_tiles, breach, air, water, tact };
+        let conc = match container.chunk(CONC) {
+            Some(c) => Some(ConcView::parse(c)?),
+            None => None,
+        };
+        let v = Self { container, classes, parts, tiles, cache, hpa, part_tiles, breach, air, water, tact, conc };
         if let Some(a) = &v.air {
             for k in a.classes.iter() {
                 if !v.classes.iter().any(|c| c.id == k.class && c.layer == k.layer && c.domain == k.domain) {
@@ -856,6 +869,7 @@ impl<'a> NavView<'a> {
             air: self.air.map(|a| a.to_owned_data()).unwrap_or_default(),
             water: self.water.map(|w| w.to_owned_data()).unwrap_or_default(),
             tact: self.tact.map(|t| t.to_owned_data()).unwrap_or_default(),
+            conc: self.conc.and_then(|c| c.to_owned_data().ok()).unwrap_or_default(),
             meta: self.meta(),
         }
     }

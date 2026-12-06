@@ -162,6 +162,7 @@ fn sample_nav() -> NavData {
         tact: sample_tact(),
         water: WaterData::default(),
         air: Default::default(),
+        conc: Default::default(),
         meta: vec![("baker".into(), "test".into()), ("note".into(), "a=b is fine in values".into())],
     }
 }

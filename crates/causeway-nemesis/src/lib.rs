@@ -22,7 +22,12 @@
 //! The world borrows `'static` bytes (a host loads the `.cwnav` once per level and keeps it; tests leak it):
 //! nemesis's manager holds its navigation world as a `Box<dyn NavWorld>`.
 //!
+//! - **Concealment** (round BOT-17): [`concealment::concealment_grid`] hands a `.cwnav`'s `CONC` layer (ground cover
+//!   and foliage volumes) to nemesis's perception (`TacticalAgentManager::set_concealment`).
+//!
 //! [`Bridge`] (since CW1) keeps the single-domain `NavBackend` shape for hosts that only need points.
+
+pub mod concealment;
 
 use std::collections::BTreeMap;
 

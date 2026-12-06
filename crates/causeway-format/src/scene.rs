@@ -1,12 +1,14 @@
 //! `.cwscene`: the source scene an engine adapter writes and the baker reads (docs/06-format.md, section 2).
 //!
 //! Z-up metres, float coordinates exactly as the adapter wrote them. Chunks (canonical order): `CLAS`, `VERT`,
-//! `TRIS`, `PIEC`, `HFLD`, `WATR`, `LINK`, `XSIT`, `SEED`, `PART`, `META`.
+//! `TRIS`, `PIEC`, `HFLD`, `WATR`, `LINK`, `XSIT`, `SEED`, `PART`, `GCOV` (round BOT-17: ground cover, written only
+//! when not empty, [`crate::conc`]), `META`.
 
 use crate::common::{
     AgentClass, CLAS, DestructionGraph, DestructionView, META, NONE_U32, PART, check_classes, decode_meta,
     encode_array, encode_meta, record_array,
 };
+use crate::conc::{GCOV, GroundCoverInput, GroundCoverView};
 use crate::container::{ChunkId, Container, ContainerWriter, FormatError, malformed};
 use crate::le::{Record, Records, get_at};
 use crate::nav::LinkKind;
@@ -334,6 +336,8 @@ pub struct Scene {
     pub seeds: Vec<Seed>,
     /// Destruction graph.
     pub parts: DestructionGraph,
+    /// Ground cover (`GCOV`, round BOT-17; written when not empty).
+    pub ground_cover: GroundCoverInput,
     /// Provenance.
     pub meta: Vec<(String, String)>,
 }
@@ -376,6 +380,9 @@ impl Scene {
         );
         w.add(SEED, 1, 0, encode_array(&self.seeds));
         w.add(PART, 1, 0, self.parts.encode());
+        if !self.ground_cover.is_empty() {
+            w.add(GCOV, 1, 0, self.ground_cover.encode());
+        }
         w.add(META, 1, 0, encode_meta(&self.meta));
         w.finish()
     }
@@ -417,6 +424,8 @@ pub struct SceneView<'a> {
     pub seeds: Records<'a, Seed>,
     /// Destruction graph.
     pub parts: DestructionView<'a>,
+    /// Ground cover (empty when the scene has none).
+    pub ground_cover: GroundCoverView<'a>,
 }
 
 fn sectioned<'a>(
@@ -498,6 +507,10 @@ impl<'a> SceneView<'a> {
             seats: view(xs[2], XSIT)?,
             seeds: array!(SEED, Seed),
             parts,
+            ground_cover: match container.chunk(GCOV) {
+                Some(c) => GroundCoverView::parse(c)?,
+                None => GroundCoverView::empty(),
+            },
             container,
         };
         if let Some(m) = v.container.chunk(META) {
@@ -597,6 +610,7 @@ impl<'a> SceneView<'a> {
             seats: self.seats.to_vec(),
             seeds: self.seeds.to_vec(),
             parts: self.parts.to_owned_graph(),
+            ground_cover: self.ground_cover.to_owned_input(),
             meta: self.meta(),
         }
     }

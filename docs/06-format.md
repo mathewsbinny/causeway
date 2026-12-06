@@ -92,6 +92,7 @@ Chunks, canonical order. Every array chunk's length must be a whole number of re
 | `XSIT` | sectioned: sites (48 B), points (`[f32; 3]`), seats (32 B) | transition sites |
 | `SEED` | array of `Seed` (32 B) | spawns and objectives |
 | `PART` | 6.4.2 | destruction graph |
+| `GCOV` | sectioned: layers (16 B), regions (32 B), cells (u16), volumes (32 B) | ground cover (round BOT-17; written only when not empty) |
 | `META` | 6.4.3 | provenance |
 
 **`Piece`** (24 B): `tri_first u32, tri_count u32, kind u8, body u8, material u16, part u32, state u8, flags u8,
@@ -119,8 +120,19 @@ id u32, pos [f32; 3], yaw f32, point_first u32, point_count u32, seat_first u32,
 **`Seed`** (32 B): `kind u8 (0 soldier spawn, 1 vehicle spawn, 2 objective), team u8, reserved u16, id u32,
 pos [f32; 3], yaw f32, reserved [u32; 2]`.
 
+**`GCOV`** (round BOT-17): what the adapter knows about ground cover. **`CoverLayer`** (16 B): `height f32` (grass
+top above the ground, m), `density f32` (coverage at full density, 0-1), `view_distance f32` (the layer's draw
+`ViewDistance` at scale 1.0, m; 0 unknown), `reserved u32`. **`CoverRegion`** (32 B): `origin [f32; 2], cell f32,
+width u32, height u32, cell_first u32, reserved [u32; 2]`, a raster over the ground whose cells are `u16`: low byte
+the layer (`0xFF` none), high byte its weight (0-255). **`FoliageRec`** (32 B): `base [f32; 3], radius f32,
+height f32, density f32` (optical density per metre), `flags u32` (1 = opaque: blocks sight, as DICE's AI vision
+ray stops at physics materials without SeeThrough), `reserved u32`; a vertical cylinder of foliage without
+collision. BFBC2 source: the terrain's undergrowth meshes in `Terrains/<T>/<T>.Visual.res` (height = mesh height x
+scale, `ViewDistance`); the grass mask shader is not decoded, so an adapter rasterises per patch-shader cell.
+
 Validation at open: every index and range in bounds, coordinates finite, known kinds, destructible pieces' part
-and state exist, reserved fields zero.
+and state exist, reserved fields zero; `GCOV` layers finite with density in 0-1, rasters within the cells, cell
+layers in range, volumes finite with positive size and known flags.
 
 ## 6.3 `.cwnav`: the navigation world
 
@@ -136,6 +148,7 @@ and state exist, reserved fields zero.
 | `AIRF` | 6.3.7 | air layer: flight fields, landing spots, lanes, drop zones (written when the scene has air classes; after `HPA0`, before `WATR`) | CW8 (file 1.3) |
 | `WATR` | 6.3.8 | the water layer's settings per boat class, the water bodies, the water transition links (written when the scene has water or boat classes; after `AIRF`, before `TACT`) | CW7 (file 1.4) |
 | `TACT` | 6.3.9 | tactical layer: cover, observer clusters and visibility, perches, lanes, chokes, visibility field (written when the scene has a foot class; after `WATR`, before `META`) | CW11 (file 1.5) |
+| `CONC` | 6.3.10 | concealment grid: 1 m cells of ground height, grass height, coverage and grass view distance; foliage volumes (written when the scene has `GCOV`; after `TACT`, before `META`; optional and additive, so the file stays 1.5) | BOT-17 |
 | `META` | 6.4.3 | provenance, no clocks | CW1 |
 | `XLNK` | reserved id | multimodal transitions (CW9 needed none: it builds its transition points per request from `WATR`, `AIRF` and the live meshes, doc 03 3.8.1) | CW9 |
 
@@ -235,7 +248,9 @@ CW3: `hpa-1`; CW5: `cache-2`; CW7: `navmesh-2` (fine-height climb test, boat lay
 water blockers), `water-1` (`WATR`)). The scene bytes hold the classes and bake settings,
 so the hash covers scene + settings + baker. The algorithm tag is bumped whenever the baker's output bytes change.
 A scene with air classes (CW8) adds the air tag after the baker version (`... || len64 || "air-1" || len64 || scene
-bytes`); ground-only scenes hash as before, so their goldens did not change.
+bytes`); ground-only scenes hash as before, so their goldens did not change. A scene with ground cover (BOT-17)
+then chains the concealment tag: `FNV-1a-128("causeway-conc " || previous hash || len64 || "conc-1")`; scenes
+without ground cover hash (and bake) as before.
 
 ### 6.3.4 Abstract graph (`HPA0`, chunk version 1.0, since file 1.1)
 
@@ -364,6 +379,21 @@ perches, sight bytes, lanes, lane points, lane refs, chokes, field bytes, three 
 Validated at open: canonical layout, tiles sorted, every range and stream offset in bounds, record references
 (clusters, points, tiles, lanes, chokes) in range, kinds known, reserved fields zero, field blocks of version 1 under
 layer 0. The streams are decoded lazily (`tact::vis_entries`, `dyn_entries`, `sight_entries`).
+
+### 6.3.10 Concealment layer (`CONC`, chunk version 1.0, round BOT-17)
+
+Baked from the scene's `GCOV` by `causeway_build::conc`; read by `causeway_format::conc::ConcView` and handed to
+nemesis by `causeway_nemesis::concealment::concealment_grid` (in the bake's frame or mirrored in y). Per 1 m cell
+(centre sampled) every raster with grass offers its layer (height, density x weight / 255, view distance); the cell
+keeps the most cover (height x density), the earlier raster on ties. Ground height is the first heightfield (scene
+order) under the centre, bilinear; cells with no heightfield (or a hole) are dropped (grass grows on terrain).
+
+Payload: a 16-byte header (`grid_count` = 1, `tile_count`, `volume_count`, `blob_bytes`), then four sections:
+`ConcGrid` (32 B: `origin [f32; 2], cell f32, tile_cells u32` (32), `cells u32` (with ground cover), `reserved
+[u32; 3]`), `ConcTile` (16 B: `tx i32, ty i32, offset u32, len u32`, sorted by (ty, tx)), `FoliageRec` (as in
+`GCOV`), and the blob. A tile is 32 x 32 cells of 8 bytes, row-major: `ground_z f32, height_cm u8, density u8`
+(/255), `view_distance_m u8, flags u8` (bit 0: has ground cover), compressed with `CWLZ1`. The meta key
+`conc_report` holds the counts (`conc_cells, conc_tiles, conc_volumes, conc_opaque, conc_no_ground, conc_bytes`).
 
 ## 6.4 Shared layouts
 

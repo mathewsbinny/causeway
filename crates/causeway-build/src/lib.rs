@@ -16,6 +16,7 @@
 pub mod acorpus;
 pub mod air;
 pub mod bake;
+pub mod conc;
 pub mod corpus;
 pub mod golden;
 pub mod inspect;

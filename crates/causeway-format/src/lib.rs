@@ -19,6 +19,7 @@
 pub mod air;
 pub mod brch;
 pub mod common;
+pub mod conc;
 pub mod container;
 pub mod debug;
 pub mod hash;

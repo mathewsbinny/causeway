@@ -14,11 +14,12 @@ causeway-runtime.workspace = true
 causeway-steer.workspace = true
 nemesis-proto.workspace = true
 nemesis-nav.workspace = true
+# The concealment grid (round BOT-17).
+nemesis-ai.workspace = true
 
 [dev-dependencies]
 causeway-build.workspace = true
 nemesis-core.workspace = true
-nemesis-ai.workspace = true
 nemesis-sim.workspace = true
 
 [lints]
