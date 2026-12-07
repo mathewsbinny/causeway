@@ -754,6 +754,13 @@ impl NavWorld for CausewayNav {
         self.tact.as_ref().map(|t| t.visible(&self.world, v3(from), v3(to)))
     }
 
+    /// The highest solid (ground, roofs, trees, the sea surface) at a point from the air layer's flight field (round
+    /// BOT-15): the true top, not the flight floor (that one is raised by the class's clearance, and a pilot keeps
+    /// its own). The first air class's field that covers the point answers; none without an `AIRF` chunk.
+    fn air_floor(&self, x: f32, y: f32) -> Option<f32> {
+        self.air.fields.iter().find_map(|(_, f)| f.top_z(f64::from(x), f64::from(y))).map(|z| z as f32)
+    }
+
     fn exposure(&self, p: NVec3) -> Option<f32> {
         let t = self.tact.as_ref()?;
         let e = t.exposure_at(v3(p), CROUCH)?;

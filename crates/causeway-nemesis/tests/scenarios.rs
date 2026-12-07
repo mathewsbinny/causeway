@@ -771,3 +771,16 @@ fn sniper_reaches_reserves_and_holds_a_perch() {
         ),
     );
 }
+
+/// Round BOT-15: nemesis's pilots read the air floor (the highest solid under a point) from the bake's air fields;
+/// it follows the valley's ground and rises over the ridge.
+#[test]
+fn air_floor_follows_the_ground_and_the_ridge() {
+    use nemesis_nav::NavWorld;
+    let nav = CausewayNav::new(valley(), BridgeOptions::default()).expect("bridge");
+    let open = nav.air_floor(100.0, 150.0).expect("a floor over the valley");
+    let g = acorpus::ground(100.0, 150.0);
+    assert!((open - g).abs() < 3.0, "floor {open} vs ground {g}");
+    let ridge = nav.air_floor(320.0, 120.0).expect("a floor over the ridge");
+    assert!(ridge > open + 5.0, "ridge {ridge} vs valley {open}");
+}
