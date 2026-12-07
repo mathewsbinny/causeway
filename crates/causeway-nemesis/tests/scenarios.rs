@@ -784,3 +784,101 @@ fn air_floor_follows_the_ground_and_the_ridge() {
     let ridge = nav.air_floor(320.0, 120.0).expect("a floor over the ridge");
     assert!(ridge > open + 5.0, "ridge {ridge} vs valley {open}");
 }
+
+// --- Round BOT-44: dynamic cover under fire, dropped when its wall breaks ---------------------------------------
+
+/// The enemy in the open field north of the destructible wall (x 150-156, y 30, 2 m: full cover).
+const COVER_ENEMY: Vec3 = Vec3 { x: 153.0, y: 62.0, z: 0.0 };
+
+fn cover_scenario(breach_at: Option<u64>) -> Scenario {
+    let mut arena = Arena::new(tactics(), INF);
+    let a = arena.soldier(TEAM, Vec3::new(146.0, 42.0, 0.0));
+    let b = arena.soldier(TEAM, Vec3::new(160.0, 42.0, 0.0));
+    let enemy = arena.dummy(FactionId(2), COVER_ENEMY);
+    for (k, t) in [20u64, 35, 50].into_iter().enumerate() {
+        for v in [a, b] {
+            arena.schedule(
+                t + k as u64,
+                WorldEvent::DamageTaken { victim: v, attacker: Some(enemy), amount: 22.0, impact_pos: COVER_ENEMY },
+            );
+        }
+    }
+    // The enemy keeps firing at them (light hits) until the wall comes down.
+    for t in (80..breach_at.unwrap_or(600)).step_by(30) {
+        for v in [a, b] {
+            arena.schedule(
+                t,
+                WorldEvent::DamageTaken { victim: v, attacker: Some(enemy), amount: 1.0, impact_pos: COVER_ENEMY },
+            );
+        }
+    }
+    if let Some(t) = breach_at {
+        arena.schedule(t, NavEvent::PartState { object: tcorpus::WALL_OBJECT, part: 0, state: 1 }.to_world_event());
+    }
+    let mut mgr =
+        manager(tactics(), Aabb::new(Vec3::new(-5.0, -5.0, -5.0), Vec3::new(245.0, 85.0, 30.0)), true, &arena, &[]);
+    for e in [a, b] {
+        mgr.set_objective(e.index(), T_OBJECTIVE);
+    }
+    Scenario { arena, mgr, bots: vec![a, b], vehicles: vec![] }
+}
+
+/// Two hurt bots under fire in the open take the wall's baked cover (different spots), hide behind it out of the
+/// enemy's sight; when the wall breaks, the spot is dropped as destroyed.
+#[test]
+fn hurt_bots_take_cover_and_drop_it_when_the_wall_breaks() {
+    use nemesis_ai::{CoverPhase, CoverSource};
+    use nemesis_nav::NavWorld;
+    const BREACH: u64 = 600;
+    let mut sc = cover_scenario(Some(BREACH));
+    let bots = sc.bots.clone();
+    let probe = CausewayNav::new(tactics(), BridgeOptions::default()).expect("bridge");
+    let eye = COVER_ENEMY + Vec3::new(0.0, 0.0, 1.6);
+    let mut arrived: [Option<(u64, Vec3)>; 2] = [None, None];
+    let mut hidden_unseen = [0u32; 2];
+    let mut hidden_ticks = [0u32; 2];
+    let mut dropped_at = None;
+    let out = run(&mut sc, 900, 44_01, |arena, m, t| {
+        for (i, &e) in bots.iter().enumerate() {
+            let Some(c) = m.cover_status(agent(e)) else { continue };
+            if c.phase.in_cover() && arrived[i].is_none() {
+                arrived[i] = c.spot.map(|s| (t, s.pos));
+                if let Some(s) = c.spot {
+                    assert_eq!(s.source, CoverSource::Baked, "{s:?}");
+                    assert!(s.full && s.destructible, "{s:?}");
+                }
+            }
+            if c.phase == CoverPhase::Hidden && t < BREACH {
+                hidden_ticks[i] += 1;
+                let p = arena.body(e).pos + Vec3::new(0.0, 0.0, 1.6);
+                if probe.visible(eye, p) == Some(false) {
+                    hidden_unseen[i] += 1;
+                }
+            }
+            if t >= BREACH && c.stats.dropped_destroyed > 0 && dropped_at.is_none() {
+                dropped_at = Some(t);
+            }
+        }
+        dropped_at.is_some()
+    });
+    let events = sc.mgr.take_cover_events();
+    let (Some((ta, pa)), Some((tb, pb))) = (arrived[0], arrived[1]) else {
+        panic!(
+            "a bot never reached cover: {arrived:?} {:?} {:?} events {events:?}",
+            sc.mgr.cover_status(agent(bots[0])),
+            sc.mgr.cover_status(agent(bots[1]))
+        )
+    };
+    assert!(ta < BREACH && tb < BREACH, "too slow: {ta} {tb}");
+    assert!(flat(pa, pb) >= 2.0, "stacked on one spot: {pa:?} {pb:?}");
+    for i in 0..2 {
+        assert!(hidden_ticks[i] > 30, "bot {i} hidden {} ticks", hidden_ticks[i]);
+        assert!(
+            hidden_unseen[i] * 10 >= hidden_ticks[i] * 9,
+            "bot {i} seen while hidden: {hidden_unseen:?} / {hidden_ticks:?}"
+        );
+    }
+    let Some(td) = dropped_at else { panic!("cover kept after the breach") };
+    assert!(td <= BREACH + 30, "dropped at {td}");
+    verify(&out, cover_scenario(Some(BREACH)).mgr);
+}
