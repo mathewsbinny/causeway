@@ -321,6 +321,11 @@ pub struct MmOptions {
     pub jump_agl: f64,
     /// Refinement.
     pub refine: Refine,
+    /// What a vehicle class is worth over walking (round BOT-45): time aboard a vehicle of the class counts at this
+    /// share, per mille (clamped 100..=1000; a class not listed counts 1000). A tank's armour and gun or a
+    /// transport's seats make the same minutes worth more than on foot, so a plan takes them when they cost a little
+    /// more time. Reported times and ETAs stay true times.
+    pub class_time_permille: Vec<(AgentClassId, u32)>,
 }
 
 impl Default for MmOptions {
@@ -348,6 +353,7 @@ impl Default for MmOptions {
             pickup_reach: 25.0,
             jump_agl: 40.0,
             refine: Refine::First,
+            class_time_permille: Vec::new(),
         }
     }
 }

@@ -188,6 +188,35 @@ fn walk_drive_dismount_walk() {
     assert_eq!(p.meets.len(), 1);
 }
 
+/// Round BOT-45: a vehicle class's value over walking (`MmOptions::class_time_permille`) makes a detour to a vehicle worth
+/// taking that walking beats on time alone; the plan's times stay true times.
+#[test]
+fn a_valued_vehicle_class_is_worth_a_detour() {
+    // 120 m to walk, or 70 m back to the jeep and 190 m of road.
+    let goal = [GOAL_X, 150.0, 2.0];
+    let start = Start::Foot([100.0, 150.0, 2.0]);
+    let walk = plan(coast(), request(start, goal, vec![jeep(1, [30.0, 150.0, 2.0], 0.0)], false));
+    assert_eq!(modes(&walk), ["foot"], "{}", show(&walk));
+    let mut req = request(start, goal, vec![jeep(1, [30.0, 150.0, 2.0], 0.0)], false);
+    req.options.class_time_permille = vec![(AgentClassId(1), 300)];
+    let ride = plan(coast(), req);
+    assert_eq!(modes(&ride), ["foot", "ground", "foot"], "{}", show(&ride));
+    // True times: the ride takes longer than the walk, its cost is lower.
+    assert!(
+        ride.eta >= walk.eta && ride.cost < walk.cost,
+        "{}
+{}",
+        show(&walk),
+        show(&ride)
+    );
+    // Other classes are untouched.
+    let mut req = request(start, goal, vec![jeep(1, [30.0, 150.0, 2.0], 0.0)], false);
+    req.options.class_time_permille = vec![(AgentClassId(2), 300)];
+    assert_eq!(modes(&plan(coast(), req)), ["foot"]);
+}
+
+const GOAL_X: f64 = 220.0;
+
 #[test]
 fn danger_takes_the_sea_flank_and_no_danger_the_road() {
     let danger = exposed_road();

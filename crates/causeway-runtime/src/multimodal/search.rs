@@ -112,6 +112,8 @@ struct Hop {
 #[derive(Clone, Debug)]
 struct Veh {
     v: Vehicle,
+    /// Its class's time weight, per mille ([`MmOptions::class_time_permille`]).
+    w: u64,
     mode: Mode,
     layer: Option<u8>,
     /// Cruise speed, m/s.
@@ -141,6 +143,8 @@ enum Via {
 struct Rec {
     g: u64,
     time: u64,
+    /// Time weighted by the vehicles' value ([`MmOptions::class_time_permille`]); the cost's time term.
+    wt: u64,
     danger: u64,
     parent: u64,
     via: Via,
@@ -428,8 +432,11 @@ impl<'e> MmPlanner<'e> {
                 continue;
             }
             vmax = vmax.max(cruise.max(v.kind.top_speed()));
+            let w = o.class_time_permille.iter().find(|(c, _)| *c == v.class).map_or(1000, |&(_, w)| w.clamp(100, 1000))
+                as u64;
             self.vehs.push(Veh {
                 v: v.clone(),
+                w,
                 mode,
                 layer,
                 cruise: cruise.max(0.5),
@@ -480,7 +487,8 @@ impl<'e> MmPlanner<'e> {
             let k = key(mode, PT | i);
             let g = self.cost_of(t, d);
             if self.recs.get(&k).is_none_or(|r| g < r.g) {
-                self.recs.insert(k, Rec { g, time: t, danger: d, parent: NO_KEY, via: Via::Start, closed: false });
+                self.recs
+                    .insert(k, Rec { g, time: t, wt: t, danger: d, parent: NO_KEY, via: Via::Start, closed: false });
                 let h = self.h(self.pts[i as usize].pos);
                 self.open.push(Reverse((g + h, g, k)));
             }
@@ -970,7 +978,9 @@ impl<'e> MmPlanner<'e> {
 
     fn h(&self, p: P3) -> u64 {
         let o = self.opts();
-        let t = mm(dist(p, self.goal)) as f64 / self.vmax.max(0.1);
+        // The cheapest time per metre: the fastest mode at the smallest weight (admissible).
+        let wmin = self.vehs.iter().map(|v| v.w).min().unwrap_or(1000).min(1000) as f64 / 1000.0;
+        let t = mm(dist(p, self.goal)) as f64 / self.vmax.max(0.1) * wmin;
         (t * o.time_weight as f64 / 1000.0 * o.heuristic_weight as f64 / 1000.0) as u64
     }
 
@@ -1125,16 +1135,17 @@ impl<'e> MmPlanner<'e> {
     // ---------------------------------------------------------------- search
 
     #[allow(clippy::too_many_arguments)]
-    fn relax(&mut self, from: u64, rec: Rec, to: u64, dt: u64, dd: u64, via: Via, pos: P3) {
+    fn relax(&mut self, from: u64, rec: Rec, to: u64, (dt, w): (u64, u64), dd: u64, via: Via, pos: P3) {
         let time = rec.time + dt;
+        let wt = rec.wt + dt * w / 1000;
         let danger = rec.danger + dd;
-        let g = self.cost_of(time, danger);
+        let g = self.cost_of(wt, danger);
         if let Some(r) = self.recs.get(&to)
             && (r.closed || g >= r.g)
         {
             return;
         }
-        self.recs.insert(to, Rec { g, time, danger, parent: from, via, closed: false });
+        self.recs.insert(to, Rec { g, time, wt, danger, parent: from, via, closed: false });
         let h = self.h(pos);
         self.open.push(Reverse((g + h, g, to)));
     }
@@ -1163,7 +1174,8 @@ impl<'e> MmPlanner<'e> {
                 per * t / 1000
             }
         };
-        self.relax(from, rec, key(mode, to_node), t, d, Via::Move, to_pos);
+        let w = if mode == FOOT { 1000 } else { self.vehs[((mode - 1) / 2) as usize].w };
+        self.relax(from, rec, key(mode, to_node), (t, w), d, Via::Move, to_pos);
     }
 
     fn expand(&mut self, world: &World<'_>, k: u64, rec: Rec) {
@@ -1232,7 +1244,7 @@ impl<'e> MmPlanner<'e> {
                     self.trans.push(TransRec { action: a, hop: None, seat: Some((seat, role)) });
                     let ti = (self.trans.len() - 1) as u32;
                     let to = self.pts[at as usize].pos;
-                    self.relax(k, rec, key(m2, PT | at), t, d, Via::Trans(ti), to);
+                    self.relax(k, rec, key(m2, PT | at), (t, 1000), d, Via::Trans(ti), to);
                 }
             }
         }
@@ -1258,7 +1270,7 @@ impl<'e> MmPlanner<'e> {
                 self.trans.push(TransRec { action: a, hop: None, seat: None });
                 let ti = (self.trans.len() - 1) as u32;
                 let to = self.pts[fp as usize].pos;
-                self.relax(k, rec, key(FOOT, PT | fp), t, d, Via::Trans(ti), to);
+                self.relax(k, rec, key(FOOT, PT | fp), (t, 1000), d, Via::Trans(ti), to);
             }
             // Flights.
             if self.pts[i as usize].at == Some(vi as u16) {
@@ -1266,7 +1278,7 @@ impl<'e> MmPlanner<'e> {
                     self.trans.push(TransRec { action: h.exit, hop: Some((vi as u16, hi as u32)), seat: None });
                     let ti = (self.trans.len() - 1) as u32;
                     let to = self.pts[h.foot as usize].pos;
-                    self.relax(k, rec, key(FOOT, PT | h.foot), h.time, h.danger, Via::Trans(ti), to);
+                    self.relax(k, rec, key(FOOT, PT | h.foot), (h.time, 1000), h.danger, Via::Trans(ti), to);
                 }
             }
         }
