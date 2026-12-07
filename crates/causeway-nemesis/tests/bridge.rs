@@ -319,3 +319,22 @@ fn a_goal_metres_above_the_ground_plans_to_the_walkable_point_below() {
     // Out of reach (40 m up) it still fails.
     assert!(nav.plan(&request(ME, start, Vec3::new(60.0, 150.0, 42.0)), &NoOverlay).is_err());
 }
+
+#[test]
+fn seat_roles_and_vehicle_values_reach_the_planner() {
+    let start = Vec3::new(20.0, 150.0, 2.0);
+    let goal = Vec3::new(220.0, 150.0, 2.0);
+    let mut nav = coast_bridge();
+    // Unknown vehicles are refused; the driver's seat keeps its role.
+    assert!(!nav.set_seat_roles(EntityId::new(77, 0), &[(1, SeatRole::Gunner)]));
+    assert!(nav.set_seat_roles(JEEP, &[(0, SeatRole::Gunner), (1, SeatRole::Gunner)]));
+    let p = nav.plan(&request(ME, start, goal), &NoOverlay).expect("plan");
+    assert_eq!(modes(&p), [LegMode::Foot, LegMode::Ground, LegMode::Foot]);
+    assert!(p.legs.iter().any(|l| l.vehicle == Some(JEEP) && l.seat == Some(0)), "{p:?}");
+    nav.release_plan(p.id, ME);
+    // A vehicle the team needs is worth more than its class: the plan's cost drops, the route stays.
+    nav.set_vehicle_values(&[(JEEP, 100)]);
+    let q = nav.plan(&request(ME, start, goal), &NoOverlay).expect("plan");
+    assert_eq!(modes(&q), modes(&p));
+    assert!(q.cost < p.cost, "{} vs {}", q.cost, p.cost);
+}

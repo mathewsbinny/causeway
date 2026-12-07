@@ -426,14 +426,21 @@ impl<'e> MmPlanner<'e> {
                 .filter(|s| s.role != SeatRole::Driver && free(s.index))
                 .map(|s| (s.index, s.role))
                 .collect();
-            ride.sort_by_key(|&(i, r)| (r != SeatRole::Passenger, i));
+            // A gunner's seat first (round BOT-45b: a rider takes the gun, as a player does), then passengers.
+            ride.sort_by_key(|&(i, r)| (r != SeatRole::Gunner, i));
             let ride_seat = if driver_ready.is_some() { ride.first().copied() } else { None };
             if seated.is_none() && drive_seat.is_none() && ride_seat.is_none() {
                 continue;
             }
             vmax = vmax.max(cruise.max(v.kind.top_speed()));
-            let w = o.class_time_permille.iter().find(|(c, _)| *c == v.class).map_or(1000, |&(_, w)| w.clamp(100, 1000))
-                as u64;
+            // The vehicle's own value (the host's team need, round BOT-45b), else its class's.
+            let w = o
+                .vehicle_time_permille
+                .iter()
+                .find(|(id, _)| *id == v.id)
+                .map(|&(_, w)| w)
+                .or_else(|| o.class_time_permille.iter().find(|(c, _)| *c == v.class).map(|&(_, w)| w))
+                .map_or(1000, |w| w.clamp(100, 1000)) as u64;
             self.vehs.push(Veh {
                 v: v.clone(),
                 w,

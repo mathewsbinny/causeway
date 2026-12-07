@@ -265,6 +265,27 @@ impl CausewayNav {
         self.vehicles.insert(entity.index(), VehicleEntry { entity, template, state: None, gone: false });
     }
 
+    /// Sets the roles of a registered vehicle's seats (round BOT-45b): the host reads which seats have a gun of
+    /// their own (a gunner's ring) after the vehicle is first seen. Seats not listed keep their role; the driver's
+    /// seat is never changed. `false` when the vehicle is not registered.
+    pub fn set_seat_roles(&mut self, entity: EntityId, roles: &[(u8, CwSeatRole)]) -> bool {
+        let Some(e) = self.vehicles.get_mut(&entity.index()) else { return false };
+        for &(index, role) in roles {
+            if let Some(s) = e.template.seats.iter_mut().find(|s| s.index == index && s.role != CwSeatRole::Driver)
+                && role != CwSeatRole::Driver
+            {
+                s.role = role;
+            }
+        }
+        true
+    }
+
+    /// Each vehicle's value over walking, per mille, by entity (round BOT-45b; `MmOptions::vehicle_time_permille`):
+    /// the host's team need. Replaces the previous list.
+    pub fn set_vehicle_values(&mut self, values: &[(EntityId, u32)]) {
+        self.opts.mm.vehicle_time_permille = values.iter().map(|&(e, w)| (e.index(), w)).collect();
+    }
+
     /// The causeway world.
     pub fn world(&self) -> &World<'static> {
         &self.world
@@ -617,6 +638,10 @@ impl NavWorld for CausewayNav {
                 }
                 Replan::VehicleMoved(v, m) => {
                     ReplanReason::VehicleMoved { vehicle: self.entity_of(v), metres: m as f32 }
+                }
+                // Round BOT-45b: the ride's driver is gone; nemesis sees the driver's seat lost to the ride.
+                Replan::NoDriver { vehicle, seat } => {
+                    ReplanReason::ReservationLost { vehicle: self.entity_of(vehicle), seat }
                 }
             })
     }
