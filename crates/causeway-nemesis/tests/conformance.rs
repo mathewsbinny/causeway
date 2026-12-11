@@ -70,7 +70,22 @@ fn the_wall_world_conforms_with_immediate_and_budgeted_rebuilds() {
     let site = wall_site();
     let r = check(&|| wall_world(None), &site);
     r.assert_ok();
-    for rule in ["NW-PATH-1", "NW-PATH-2", "NW-NEAR-1", "NW-NEAR-2", "NW-PLAN-1", "NW-PLAN-3", "NW-PLAN-4", "NW-EV-2"] {
+    for rule in [
+        "NW-PATH-1",
+        "NW-PATH-2",
+        "NW-NEAR-1",
+        "NW-NEAR-2",
+        "NW-PLAN-1",
+        "NW-PLAN-3",
+        "NW-PLAN-4",
+        "NW-PLAN-5",
+        "NW-RAY-1",
+        "NW-ADAPT-1",
+        "NW-EV-2",
+        "NW-EV-4",
+        "NW-EV-5",
+        "NW-EV-6",
+    ] {
         assert!(r.rules().contains(&rule), "{rule} not checked");
     }
     // A game host's budgeted rebuilds: the events queue tiles, `observe` swaps them in later; the rules still hold.
