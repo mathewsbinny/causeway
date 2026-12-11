@@ -1,0 +1,11 @@
+# causeway .cwnav contract (tests/format_contract.rs): <scene> file=<magic>.<major>.<minor> chunks=<id>:<major>.<minor>,... meta=<keys>
+# One-way ratchet: any contract change fails the tests until re-recorded with a reason.
+# change: BOT-CONTRACT1: first record of the .cwnav contract (causeway fda5bf7)
+@baker tags=navmesh-2 hpa-1 cache-3 water-1 tact-1
+@reader nav=1.5
+air_valley file=CWNV.1.5 chunks=CLAS:1.0,PART:1.0,TILE:1.0,TCAC:1.0,HPA0:1.0,AIRF:1.0,WATR:1.0,TACT:1.0,META:1.0 meta=baker,scene_hash,scene_source_hash,raster_class,scene,report,air_report,tact_report
+destructible_wall file=CWNV.1.5 chunks=CLAS:1.0,PART:1.0,TILE:1.0,TCAC:1.0,PTIL:1.0,BRCH:1.0,HPA0:1.0,WATR:1.0,TACT:1.0,META:1.0 meta=baker,scene_hash,scene_source_hash,raster_class,scene,report,tact_report
+meadow file=CWNV.1.5 chunks=CLAS:1.0,PART:1.0,TILE:1.0,TCAC:1.0,HPA0:1.0,WATR:1.0,TACT:1.0,CONC:1.0,META:1.0 meta=baker,scene_hash,scene_source_hash,raster_class,scene,report,tact_report,conc_report
+mm_coast file=CWNV.1.5 chunks=CLAS:1.0,PART:1.0,TILE:1.0,TCAC:1.0,HPA0:1.0,WATR:1.0,TACT:1.0,META:1.0 meta=baker,scene_hash,scene_source_hash,raster_class,scene,report,tact_report
+pier file=CWNV.1.5 chunks=CLAS:1.0,PART:1.0,TILE:1.0,TCAC:1.0,HPA0:1.0,WATR:1.0,TACT:1.0,META:1.0 meta=baker,scene_hash,scene_source_hash,raster_class,scene,report,tact_report
+tactics file=CWNV.1.5 chunks=CLAS:1.0,PART:1.0,TILE:1.0,TCAC:1.0,PTIL:1.0,BRCH:1.0,HPA0:1.0,WATR:1.0,TACT:1.0,META:1.0 meta=baker,scene_hash,scene_source_hash,raster_class,scene,report,tact_report

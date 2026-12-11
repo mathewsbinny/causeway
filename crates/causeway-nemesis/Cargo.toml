@@ -18,6 +18,8 @@ nemesis-nav.workspace = true
 nemesis-ai.workspace = true
 
 [dev-dependencies]
+# nemesis's NavWorld conformance suite (round BOT-CONTRACT1: tests/conformance.rs).
+nemesis-nav = { workspace = true, features = ["conformance"] }
 causeway-build.workspace = true
 nemesis-core.workspace = true
 nemesis-sim.workspace = true
