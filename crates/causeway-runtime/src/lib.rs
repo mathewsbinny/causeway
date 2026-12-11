@@ -261,8 +261,15 @@ impl<'a> World<'a> {
 
     /// Like [`Self::load`] but ignoring any `HPA0` chunk and computing no abstract graph (plans use plain A*):
     /// what the baker uses to compute `HPA0`.
+    ///
+    /// Both refuse a stale bake ([`FormatError::Stale`], round CONC-ALL): a file without the concealment layer
+    /// (`CONC`, in every bake since `.cwnav` 1.6), whose missing ground cover could not be told from a level without
+    /// any ([`NavView::stale_reason`]).
     pub fn load_without_hpa(bytes: &'a [u8]) -> Result<Self, FormatError> {
         let view = NavView::open(bytes)?;
+        if let Some(what) = view.stale_reason() {
+            return Err(FormatError::Stale { what });
+        }
         let mut meshes: Vec<ClassMesh<'a>> = view.classes.iter().map(ClassMesh::new).collect();
         for r in view.tiles.iter() {
             let Some(t) = NavTileView::parse_trusted(r.stored) else { continue };
