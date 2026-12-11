@@ -33,6 +33,13 @@ nemesis-sim = { git = "https://github.com/mathewsbinny/nemesis.git", rev = "fed8
 # behind its `parallel` feature, producing the same bytes as the single-threaded path.
 rayon = "=1.12.0"
 
+# Tests optimised (round CI-FAST1): the bakes, plans and 2000-tick scenarios ran unoptimised in every test run. Debug
+# assertions and overflow checks stay on; the goldens guard the bytes, so an optimiser-made difference fails them.
+[profile.test]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

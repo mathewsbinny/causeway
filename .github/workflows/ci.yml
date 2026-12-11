@@ -1,5 +1,6 @@
 # causeway's checks on every push and pull request: the committed Cargo.lock resolves without any local patch,
-# then scripts/ci.ps1 (fmt, clippy -D warnings, tests on x86_64 and i686, the parallel bake, the goldens).
+# then scripts/ci.ps1 (fmt, clippy -D warnings, tests on x86_64 and i686, the parallel bake, the goldens), with the
+# toolchain rust-toolchain.toml pins.
 name: ci
 
 on:
@@ -34,12 +35,14 @@ jobs:
           if (Test-Path .cargo/config.toml) { Write-Error ".cargo/config.toml is committed"; exit 1 }
           if (Test-Path .cargo/config) { Write-Error ".cargo/config is committed"; exit 1 }
 
-      - name: Rust toolchain
+      - name: Rust toolchain (rust-toolchain.toml)
+        # pinned to the release battlefield-opfor builds causeway's run-time crates with (round CI-FAST1)
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt --component clippy `
+          $channel = (Select-String -Path rust-toolchain.toml -Pattern '^channel = "(.+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $channel --profile minimal --component rustfmt --component clippy `
             --target x86_64-pc-windows-msvc --target i686-pc-windows-msvc
-          rustup default stable
           cargo --version
+          rustc --version
 
       - name: Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0   # v2.9.3
