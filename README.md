@@ -30,7 +30,9 @@ NavKit from the MP path (CW15).
 | `causeway-steer` | steering: infantry follower, ORCA crowd with navmesh walls, ground and aircraft trackers, `SteerOutput` (CW10) | `causeway-format`, `causeway-runtime` |
 | `causeway-nemesis` | the bridge to nemesis (CW12): `CausewayNav` implements nemesis's `NavWorld` (multimodal plans with nemesis's threat costs as the danger term, seat reservations, vehicle registry, nav events with rebuilds, cover / sight / exposure / perches / lanes, avoidance); `Bridge` the single-domain `NavBackend`; headless bot scenarios (`tests/scenarios.rs`, goldens in `goldens/nemesis.txt`) | `causeway-format`, `causeway-runtime`, `causeway-steer`, nemesis's `nemesis-proto` and `nemesis-nav` (by git revision, pinned in the workspace `Cargo.toml`); tests add `causeway-build`, `nemesis-core`, `-ai`, `-sim` |
 
-Checks: `powershell -File scripts\ci.ps1` (fmt, clippy `-D warnings`, tests on x86_64 and i686). nemesis comes by git
+Checks: `powershell -File scripts\ci.ps1` (fmt, clippy `-D warnings`, tests on x86_64 and i686, `--locked`; the
+toolchain is `rust-toolchain.toml`'s, Rust 1.100.0 as in battlefield-opfor; tests build optimised, `[profile.test]`
+opt-level 2 with debug assertions). nemesis comes by git
 revision (since CW13), so a clean clone builds alone. To work against a sibling `../nemesis` checkout, add a gitignored
 `.cargo/config.toml` with `[patch."https://github.com/mathewsbinny/nemesis.git"]` entries (`nemesis-proto`, `-core`,
 `-nav`, `-ai`, `-sim` = `{ path = "../nemesis/crates/<name>" }`); never commit it, nor a `Cargo.lock` written under it
