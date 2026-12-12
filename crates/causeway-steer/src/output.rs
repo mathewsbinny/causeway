@@ -1,5 +1,5 @@
 //! The per-tick steering output: what an agent should press this tick, in BFBC2's input terms
-//! (docs/03-techniques.md 3.9.1, for rounds CW12 / CW13).
+//! (docs/explanation/techniques.md 3.9.1, for rounds CW12 / CW13).
 //!
 //! BFBC2 drives every seat through one `EntryInputState`: analog axes indexed by the `EntryInputAction` enum and
 //! digital actions by the same enum (indices verified in battlefield-opfor's host from the game's type info, build

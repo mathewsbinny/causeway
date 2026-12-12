@@ -1,4 +1,4 @@
-//! Contours (docs/03-techniques.md 3.2 step 5): each region's boundary walked span edge by span edge (Recast's
+//! Contours (docs/explanation/techniques.md 3.2 step 5): each region's boundary walked span edge by span edge (Recast's
 //! walk), simplified to within 1.3 cells along walls, kept straight between the points where the neighbouring
 //! region changes (so two regions get the same shared edge), long wall edges split at 12 m, holes (a pillar inside
 //! a region) spliced into their outline. Output contours run counter-clockwise seen from above (+z).

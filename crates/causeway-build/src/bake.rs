@@ -3,7 +3,8 @@
 //! Ground classes (foot and ground vehicles) form **rasterisation groups**: the finest class rasterises the scene
 //! into the tile cache ([`crate::raster`]); a class whose cell and cell height are whole multiples of the
 //! leader's (and whose origin is the same) joins its group and reads the leader's cache tiles at its own coarser
-//! cells ([`crate::pipeline::field::downsample`]), so the expensive rasterisation runs once (docs/03-techniques.md
+//! cells ([`crate::pipeline::field::downsample`]), so the expensive rasterisation runs once
+//! (docs/explanation/techniques.md
 //! 3.1). Every class then builds its navmesh tiles with [`crate::pipeline::tile_from_cache`] and gets its links
 //! ([`crate::links`]). Boat classes join a group the same way and bake their water layer
 //! ([`crate::pipeline::field::water`], round CW7); [`crate::water`] then writes `WATR` (the water settings, bodies

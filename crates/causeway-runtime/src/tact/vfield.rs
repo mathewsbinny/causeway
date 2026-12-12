@@ -1,5 +1,5 @@
 //! The visibility field at run time: exact line-of-sight rays through the part-tagged solid columns of `TACT`
-//! (docs/03-techniques.md 3.10.2).
+//! (docs/explanation/techniques.md 3.10.2).
 //!
 //! The field is a grid of 0.6 m columns, each split into 3 x 3 sub-cells of the tactical class's 0.2 m cell; a
 //! column holds solid intervals (bottom, top in the class's cell heights) with the mask of sub-cells that hold

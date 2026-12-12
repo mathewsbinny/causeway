@@ -1,6 +1,6 @@
-//! Links between the air layer and the ground mesh (docs/03-techniques.md 3.7.1, 3.8): parachute drops (from the
-//! baked drop zones, or from any point in flight with a drift cone) and helicopter pickup / drop-off points (landing
-//! spots within walking reach of the foot class's mesh).
+//! Links between the air layer and the ground mesh (docs/explanation/techniques.md 3.7.1, 3.8): parachute drops (from
+//! the baked drop zones, or from any point in flight with a drift cone) and helicopter pickup / drop-off points
+//! (landing spots within walking reach of the foot class's mesh).
 //!
 //! A parachute link behaves like an off-mesh link of kind [`LinkKind::Parachute`]: [`ParachuteLink::waypoints`]
 //! gives the `LinkStart` (the exit point in the air) and `LinkEnd` (the landing point on the ground mesh) waypoints a

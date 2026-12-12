@@ -1,5 +1,5 @@
-//! causeway's offline baker: reads a `.cwscene`, writes a `.cwnav` (docs/02-integration.md 2.5,
-//! docs/03-techniques.md).
+//! causeway's offline baker: reads a `.cwscene`, writes a `.cwnav` (docs/explanation/integration.md 2.5,
+//! docs/explanation/techniques.md).
 //!
 //! The bake driver ([`bake`]), the tile-cache rasterisation ([`raster`]), the ground pipeline after it
 //! ([`pipeline`]: filters, compact heightfield, erosion, watershed regions, contours, polygons, detail, BV trees;

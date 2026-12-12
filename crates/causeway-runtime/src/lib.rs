@@ -176,7 +176,7 @@ impl Path {
     }
 }
 
-/// A world change reported by the host (docs/02-integration.md 2.6).
+/// A world change reported by the host (docs/explanation/integration.md 2.6).
 #[derive(Clone, Debug, PartialEq)]
 pub enum NavEvent {
     /// A destructible part changed state.
@@ -635,8 +635,8 @@ impl<'a> World<'a> {
         out
     }
 
-    /// Report a world change (docs/02-integration.md 2.6): a part's state (breach links of a part above state 0
-    /// become usable), an object's collapse (every part, the ruin included, at its last state), a door, a blocker.
+    /// Report a world change (docs/explanation/integration.md 2.6): a part's state (breach links of a part above state
+    /// 0 become usable), an object's collapse (every part, the ruin included, at its last state), a door, a blocker.
     /// The tiles whose cache records hold the changed parts or lie under the blocker are queued for
     /// [`Self::rebuild`] and returned, with the tiles whose links changed.
     pub fn apply(&mut self, ev: &NavEvent) -> Invalidation {

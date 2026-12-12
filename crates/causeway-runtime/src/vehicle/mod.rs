@@ -1,5 +1,5 @@
 //! Ground vehicles (round CW6): heading-aware planning inside the class navmesh's corridor
-//! (docs/03-techniques.md 3.6).
+//! (docs/explanation/techniques.md 3.6).
 //!
 //! - [`classes`]: the lattice kinds (the user's BF1943 `rsnvhybrid` table: car, tracked, boat) and vehicle specs
 //!   with DICE's BFBC2 data where the blueprints have it.

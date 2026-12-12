@@ -2,8 +2,8 @@
 //! so the record's `CWLZ1` compression finds long runs (version 1 stored the 8-byte span records as they are and
 //! compressed about 3.5 : 1 on BFBC2 levels).
 //!
-//! Layout (docs/06-format.md 6.3.2): the 32-byte [`CacheTileHeader`] (counts filled in), five stream lengths
-//! (`u32` each), the overflow tags ([`SpanPart`], 8 bytes each), then the streams back to back:
+//! Layout (docs/reference/file-formats.md 6.3.2): the 32-byte [`CacheTileHeader`] (counts filled in), five stream
+//! lengths (`u32` each), the overflow tags ([`SpanPart`], 8 bytes each), then the streams back to back:
 //!
 //! 1. **counts**: spans per column minus the left column's (else the one above, else 0), zigzag LEB128,
 //!    columns row-major (x fastest);

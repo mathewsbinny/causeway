@@ -139,7 +139,7 @@ fn quantise(
     SpanField { n, border, tx, ty, origin_z: origin_z as i32, cols, spans }
 }
 
-/// The water layer of a boat class (round CW7, docs/03-techniques.md 3.6.2) from its span field: a column is
+/// The water layer of a boat class (round CW7, docs/explanation/techniques.md 3.6.2) from its span field: a column is
 /// navigable when it has a water surface (the highest marker, `W`) and no solid crosses the waterline band
 /// `(W - draft, W + above)` (terrain or a floor shallower than the draft, piles, hulls, a pier deck or a bridge lower
 /// than the band, water blockers); a solid above the band (a bridge with clearance) does not matter. A navigable

@@ -1,4 +1,4 @@
-//! The air layer at run time (round CW8, docs/03-techniques.md 3.7.1): the baked 2.5-D flight field
+//! The air layer at run time (round CW8, docs/explanation/techniques.md 3.7.1): the baked 2.5-D flight field
 //! ([`field::AirField`]), helicopter planning on altitude bands ([`heli`]), fixed-wing Dubins-airplane trajectories,
 //! lanes and loiters ([`plane`], [`dubins3`]), and the links between the air layer and the ground mesh: landing /
 //! pickup points and parachute drops ([`links`]).

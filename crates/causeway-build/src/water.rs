@@ -1,4 +1,5 @@
-//! The water layer's `WATR` data (round CW7, docs/03-techniques.md 3.6.2, docs/06-format.md 6.3.8).
+//! The water layer's `WATR` data (round CW7, docs/explanation/techniques.md 3.6.2, docs/reference/file-formats.md
+//! 6.3.8).
 //!
 //! The boat classes' navmeshes (the water layer proper) are baked by the ground pipeline
 //! ([`crate::pipeline::field::water`]). This module, run on the finished world, writes what `WATR` adds:

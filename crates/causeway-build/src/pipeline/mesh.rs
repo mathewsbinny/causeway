@@ -1,7 +1,7 @@
-//! Polygons (docs/03-techniques.md 3.2 step 5): each contour ear-clipped (shortest diagonal first, Recast's rule),
-//! the triangles merged greedily into convex polygons of up to six vertices (longest shared edge first), vertices
-//! shared across the tile (same x, y and a height within two cell heights), neighbours across shared edges, and
-//! portals on the tile's edges. Coordinates are tile-local cells (the border removed); polygons are
+//! Polygons (docs/explanation/techniques.md 3.2 step 5): each contour ear-clipped (shortest diagonal first, Recast's
+//! rule), the triangles merged greedily into convex polygons of up to six vertices (longest shared edge first),
+//! vertices shared across the tile (same x, y and a height within two cell heights), neighbours across shared edges,
+//! and portals on the tile's edges. Coordinates are tile-local cells (the border removed); polygons are
 //! counter-clockwise seen from above.
 
 use std::collections::BTreeMap;

@@ -1,5 +1,5 @@
 //! Optimal reciprocal collision avoidance (van den Berg, Guy, Lin, Manocha 2011) in plan, with navmesh boundary
-//! segments as static obstacles (Detour's crowd idea, docs/03-techniques.md 3.9).
+//! segments as static obstacles (Detour's crowd idea, docs/explanation/techniques.md 3.9).
 //!
 //! Each neighbour adds a half-plane of permitted velocities (an ORCA line); each wall segment near the agent adds
 //! one that keeps the agent from reaching the wall within the obstacle horizon. The new velocity is the one closest

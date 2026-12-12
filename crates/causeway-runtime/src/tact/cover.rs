@@ -1,6 +1,6 @@
-//! Cover points (docs/03-techniques.md 3.10.2): where a navmesh wall edge has solid beside it that rises to half
-//! cover (0.9 - 1.6 m above the floor) or full cover (1.6 m and above), with the direction towards the cover and the
-//! destructible part whose solid makes the cover's top.
+//! Cover points (docs/explanation/techniques.md 3.10.2): where a navmesh wall edge has solid beside it that rises to
+//! half cover (0.9 - 1.6 m above the floor) or full cover (1.6 m and above), with the direction towards the cover and
+//! the destructible part whose solid makes the cover's top.
 //!
 //! One function of a navmesh tile and the tactical class's rasterised spans of the same tile (a `TCAC` record:
 //! the tile plus its border) under a set of part states, so the bake and a run-time rebuild after destruction give
@@ -15,8 +15,8 @@ use causeway_format::tact::{COVER_FULL, COVER_HALF, CoverPoint};
 pub const COVER_SPACING_MM: i64 = 1000;
 /// Lowest cover, mm above the floor (half cover).
 pub const HALF_MIN_MM: i64 = 900;
-/// Lowest full cover, mm (below it: half cover; doc 03's half band is 0.9-1.4 m, and 1.4-1.6 m still hides only a
-/// crouched body, so it counts as half too).
+/// Lowest full cover, mm (below it: half cover; docs/explanation/techniques.md's half band is 0.9-1.4 m, and 1.4-1.6 m
+/// still hides only a crouched body, so it counts as half too).
 pub const FULL_MIN_MM: i64 = 1600;
 /// A solid counts as standing on the floor when its bottom is below floor + this (mm).
 const BASE_MM: i64 = 500;
