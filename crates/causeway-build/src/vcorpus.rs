@@ -98,7 +98,7 @@ pub fn kerbs() -> Scene {
 /// four 76.8 m vehicle tiles.
 pub fn long_road() -> Scene {
     let mut b = SceneBuilder::new("v_long_road");
-    let h = |x: f32, y: f32| 0.6 * (x * 0.021).sin() + 0.01 * y;
+    let h = |x: f32, y: f32| 0.6 * crate::corpus::sin32(x * 0.021) + 0.01 * y;
     b.add_heightfield([0.0, 0.0], 151, 21, 2.0, h);
     for k in 1..6 {
         let x = 50.0 * k as f32;
