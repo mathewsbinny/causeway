@@ -261,6 +261,9 @@ impl Arena {
                 velocity: b.vel,
                 health: b.health,
                 flags: EntityStateFlags(flags),
+                // nemesis protocol 0.5: the side and domain on every update (unchanged here: bodies keep both).
+                faction: Some(b.faction),
+                domain: Some(b.domain),
             });
         }
         input
