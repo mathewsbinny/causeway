@@ -14,7 +14,7 @@
 //!    ([`causeway_runtime::tact::lanes`]), and **chokes** of the tactical class with the lanes through them.
 //! 5. **Perches**: points 2.5 m or more above the ground around them, swept at the crouched eye; per role the
 //!    clusters seen in the role's range band, and the base score of docs/explanation/techniques.md 3.10.1 (height,
-//! cover, exposure, escape    routes, sightlines).
+//!    cover, exposure, escape routes, sightlines).
 //!
 //! Deterministic: integer counts, fixed orders, `f64` with `+ - * /` and `sqrt` only; the parallel map returns
 //! results in input order.
