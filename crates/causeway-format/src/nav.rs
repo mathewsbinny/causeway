@@ -4,8 +4,8 @@
 //! (since 1.1, round CW3), `AIRF` (since 1.3, round CW8: the air layer, written only when the scene has air
 //! classes), `WATR` (since 1.4, round CW7: the water layer's description and transitions, written only when the
 //! scene has boat classes), `TACT` (since 1.5, round CW11: the tactical layer, written when the scene has a foot
-//! class), `CONC` (round BOT-17: the concealment grid, written only when the scene has ground cover; an additive
-//! optional chunk, so the minor version stays), `META`. Readers skip chunks they do not know (the later rounds' `XLNK`); a different file major version
+//! class), `CONC` (round BOT-17: the concealment grid; since 1.6, round CONC-ALL, written for every bake, empty with its
+//! reason in `META` `conc_none` when the scene has no ground cover, so a file without it is a stale bake), `META`. Readers skip chunks they do not know (the later rounds' `XLNK`); a different file major version
 //! is refused. Every chunk after `CLAS` is optional, so a reader takes files with any combination of `AIRF`,
 //! `WATR` and `TACT`.
 //!
@@ -37,10 +37,14 @@ pub const MAGIC: [u8; 4] = *b"CWNV";
 pub const MAJOR: u16 = 1;
 /// Format minor version this crate writes (1: the `HPA0` abstract graph, round CW3; 2: `PTIL` and cache payload
 /// version 2, round CW5; 3: the `AIRF` air layer, round CW8; 4: the `WATR` chunk and coarse cache records in fine
-/// heights (`height_div`), round CW7; 5: the `TACT` tactical layer, round CW11). Every file is written at this
+/// heights (`height_div`), round CW7; 5: the `TACT` tactical layer, round CW11; 6: `CONC` in every file, round
+/// CONC-ALL: a 1.6 file without it is refused, an older one without it is stale, [`NavView::stale_reason`]). Every
+/// file is written at this
 /// version (since CW7: coarse cache records changed for every bake with vehicle classes, so ground-only files are not
 /// CW5's bytes anyway).
-pub const MINOR: u16 = 5;
+pub const MINOR: u16 = 6;
+/// The first minor version whose files always carry `CONC` (round CONC-ALL).
+pub const MINOR_CONC_ALWAYS: u16 = 6;
 /// `TILE`: navmesh tiles.
 pub const TILE: ChunkId = ChunkId(*b"TILE");
 /// `TCAC`: the tile cache.
@@ -662,7 +666,8 @@ pub struct NavData {
     pub water: WaterData,
     /// The tactical layer (`TACT`, written when not empty; round CW11).
     pub tact: TactData,
-    /// The concealment layer (`CONC`, written when not empty; round BOT-17).
+    /// The concealment layer (`CONC`, round BOT-17; written for every file since 1.6, round CONC-ALL: empty when the
+    /// scene has no ground cover, with the reason in `META` `conc_none`).
     pub conc: ConcData,
     /// Provenance.
     pub meta: Vec<(String, String)>,
@@ -694,9 +699,7 @@ impl NavData {
         if !self.tact.is_empty() {
             w.add(TACT, 1, 0, self.tact.encode());
         }
-        if !self.conc.is_empty() {
-            w.add(CONC, 1, 0, self.conc.encode());
-        }
+        w.add(CONC, 1, 0, self.conc.encode());
         w.add(META, 1, 0, encode_meta(&self.meta));
         w.finish()
     }
@@ -806,6 +809,8 @@ impl<'a> NavView<'a> {
         };
         let conc = match container.chunk(CONC) {
             Some(c) => Some(ConcView::parse(c)?),
+            // since 1.6 every bake writes `CONC` (round CONC-ALL): one without it lost it
+            None if container.header.minor >= MINOR_CONC_ALWAYS => return Err(FormatError::MissingChunk { id: CONC }),
             None => None,
         };
         let v = Self { container, classes, parts, tiles, cache, hpa, part_tiles, breach, air, water, tact, conc };
@@ -828,6 +833,19 @@ impl<'a> NavView<'a> {
             }
         }
         Ok(v)
+    }
+
+    /// Why this file is a stale bake, if it is (round CONC-ALL): it has no concealment layer (`CONC`), so it was
+    /// baked before every bake carried one (`.cwnav` 1.6) and an empty layer cannot be told from a lost one.
+    /// causeway-runtime's `World::load` refuses such a file; re-bake it from its scene.
+    pub fn stale_reason(&self) -> Option<String> {
+        self.conc.is_none().then(|| {
+            format!(
+                "stale bake: .cwnav {}.{} without the concealment layer (CONC); every bake since {MAJOR}.{MINOR_CONC_ALWAYS} \
+                 carries one (empty with a reason when the level has no ground cover); re-bake it",
+                self.container.header.major, self.container.header.minor
+            )
+        })
     }
 
     fn check_tile_key(&self, key: TileKey, h: &NavTileHeader) -> Result<(), FormatError> {

@@ -5,6 +5,7 @@
 # change: CW7 merge with CW8: every .cwnav is written at minor 1.4 (WATR + fine coarse records), so file hashes change; counts unchanged
 # change: CW11 merged with CW7/CW8/CW-RE2: every .cwnav is written at minor 1.5 and carries the TACT tactical layer (cover, observer clusters and visibility, perches, lanes, chokes, visibility field), BAKER_VERSION tag tact-1, META adds tact_report; navmesh tiles, cache, HPA0, AIRF and WATR unchanged
 # change: CW14: step climb rounded up (0.28 m read as 0.3 not 0.2), detail edge samples + Lawson flips + on-side samples (t_tactics mound 3.0 m -> 0.38 m), runtime portals also checked on detail heights
-beach links=beach:3,dock:0,seat:0 windows=1 points=128 hash=4cfa0c3697a693a738d13a88a3ccaf6c
-pier links=beach:0,dock:8,seat:2 windows=2 points=183 hash=f175c6be602de1303d949ab8f440ab30
-river links=beach:6,dock:0,seat:0 windows=1 points=115 hash=2ac82a3c649ff102c594b25bfff9c874
+# change: CONC-ALL: .cwnav 1.6, every bake writes CONC (empty with conc_none when the scene has no ground cover); the CONC source hash is always chained, so every .cwnav hash changes
+beach links=beach:3,dock:0,seat:0 windows=1 points=128 hash=e627ade45fa973f2eed6fb4420ae1aa9
+pier links=beach:0,dock:8,seat:2 windows=2 points=183 hash=0d04b7c55898573b8b3ed0fd45c2f8e4
+river links=beach:6,dock:0,seat:0 windows=1 points=115 hash=e841e67e5329def60082a359c5d54ff0

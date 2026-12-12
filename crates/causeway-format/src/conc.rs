@@ -14,7 +14,9 @@
 //! Payload: a 16-byte header (`layer_count`, `region_count`, `cell_count`, `volume_count`; u32 each), then four
 //! sections at 16-byte boundaries, padded to 16: layers, regions, cells (`u16`), volumes.
 //!
-//! **`CONC`** (in `.cwnav`, written only when not empty): the concealment grid, 1 m cells in sparse 32 x 32 tiles
+//! **`CONC`** (in `.cwnav`; written for every bake since `.cwnav` 1.6, round CONC-ALL, empty with the canonical
+//! empty grid frame (origin 0, 1 m cells, no tiles) and its reason in `META` `conc_none` when the scene has no ground
+//! cover; written only when not empty before): the concealment grid, 1 m cells in sparse 32 x 32 tiles
 //! (Z-up, the scene's frame), and the foliage volumes as given.
 //! - Payload: a 16-byte header (`grid_count` = 1, `tile_count`, `volume_count`, `blob_bytes`), then four sections:
 //!   [`ConcGrid`] (32 B), [`ConcTile`] (16 B) sorted by (ty, tx), [`FoliageRec`], the tile blob (`u8`).
@@ -367,9 +369,15 @@ impl ConcData {
             dir.push(ConcTile { tx: *tx, ty: *ty, offset: blob.len() as u32, len: z.len() as u32 });
             blob.extend_from_slice(&z);
         }
+        // an empty layer (round CONC-ALL: every `.cwnav` since 1.6 has one) gets the canonical empty grid frame
+        let grid = if self.tiles.is_empty() {
+            ConcGrid { origin: [0.0; 2], cell: 1.0, tile_cells: CONC_TILE_CELLS, cells: 0, reserved: [0; 3] }
+        } else {
+            self.grid
+        };
         sect::write(
             &header16(&[1, dir.len(), self.volumes.len(), blob.len()]),
-            &[&encode(&[self.grid]), &encode(&dir), &encode(&self.volumes), &blob],
+            &[&encode(&[grid]), &encode(&dir), &encode(&self.volumes), &blob],
         )
     }
 }

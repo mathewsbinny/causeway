@@ -8,7 +8,8 @@
 //! ([`crate::links`]). Boat classes join a group the same way and bake their water layer
 //! ([`crate::pipeline::field::water`], round CW7); [`crate::water`] then writes `WATR` (the water settings, bodies
 //! and transition links) from the finished world. Air classes get the air layer (`AIRF`, [`crate::air`], round CW8).
-//! Scenes with ground cover (`GCOV`) get the concealment layer (`CONC`, [`crate::conc`], round BOT-17).
+//! Every bake gets the concealment layer (`CONC`, [`crate::conc`], round BOT-17), from the scene's ground cover
+//! (`GCOV`); empty, with its reason in `META` `conc_none`, when the scene has none (since `.cwnav` 1.6, CONC-ALL).
 //!
 //! Deterministic: tiles are processed in (ty, tx) order and written sorted by (layer, ty, tx), all inputs are read
 //! in file order, no hash maps feed the output, and `META` holds no clocks. The parallel path (feature `parallel`)
@@ -541,13 +542,16 @@ pub fn bake_timed(
         meta.push(("tact_report".to_string(), trep.line()));
         times.tact_ms = t0.elapsed().as_secs_f64() * 1000.0;
     }
-    // The concealment layer (CONC, round BOT-17): only scenes with ground cover get it, and only their source hash
-    // carries its tag (the bake digest), so scenes without ground cover bake the same bytes as before.
+    // The concealment layer (CONC, round BOT-17): since `.cwnav` 1.6 (round CONC-ALL) every bake writes it and chains
+    // its tag into the source hash; a scene without ground cover gets an empty layer and `conc_none`, the reason, so
+    // a missing layer always means a stale bake and never "no grass".
     let (conc, conc_report) = crate::conc::bake_conc(&s);
-    if !conc.is_empty() {
-        nav.conc = conc;
-        nav.source_hash = crate::conc::source_hash(nav.source_hash);
-        meta.push(("conc_report".to_string(), conc_report.line()));
+    let none = conc.tiles.is_empty().then(|| crate::conc::empty_reason(&s, &conc_report));
+    nav.conc = conc;
+    nav.source_hash = crate::conc::source_hash(nav.source_hash);
+    meta.push(("conc_report".to_string(), conc_report.line()));
+    if let Some(why) = none {
+        meta.push(("conc_none".to_string(), why));
     }
     nav.meta = meta;
     let out = nav.to_bytes();
