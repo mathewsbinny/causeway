@@ -169,7 +169,8 @@ fn beach_landing_points() {
     }
     for (i, a) in beach.iter().enumerate() {
         for b in &beach[i + 1..] {
-            let d = ((a.water[0] - b.water[0]) as f64).hypot((a.water[1] - b.water[1]) as f64) / 1000.0;
+            let (dx, dy) = ((a.water[0] - b.water[0]) as f64, (a.water[1] - b.water[1]) as f64);
+            let d = (dx * dx + dy * dy).sqrt() / 1000.0;
             assert!(d >= 25.0, "beach points {d} m apart");
         }
     }
