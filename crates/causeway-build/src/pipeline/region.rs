@@ -1,6 +1,6 @@
-//! Regions: watershed partitioning on the distance field (docs/03-techniques.md 3.2 step 4), Recast's algorithm in
-//! our own code, with the layer rule built into the merge: two regions that hold spans of one column (stacked
-//! floors: a house's storeys, a deck over a channel) never merge, so no region overlaps itself in plan view.
+//! Regions: watershed partitioning on the distance field (docs/explanation/techniques.md 3.2 step 4), Recast's
+//! algorithm in our own code, with the layer rule built into the merge: two regions that hold spans of one column
+//! (stacked floors: a house's storeys, a deck over a channel) never merge, so no region overlaps itself in plan view.
 //!
 //! The tile border is painted first as four border regions ([`BORDER_REG`]), so only the tile's interior gets
 //! regions and the contours along the tile edge become portals. Regions never cross a change of key (area,

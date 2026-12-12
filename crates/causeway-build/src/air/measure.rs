@@ -1,5 +1,5 @@
-//! The measurement doc 03 (3.7) asks for before any sparse voxel octree: how much flyable space lies *under*
-//! solids, which the 2.5-D floor cannot represent (it always routes over them).
+//! The measurement docs/explanation/techniques.md (3.7) asks for before any sparse voxel octree: how much flyable space
+//! lies *under* solids, which the 2.5-D floor cannot represent (it always routes over them).
 //!
 //! From the finest ground rasterisation (0.2 m columns on BFBC2 levels; the scene rasterised again, or a
 //! `.cwnav`'s tile cache, which since round CW5 holds only the tiles that can change): per column the

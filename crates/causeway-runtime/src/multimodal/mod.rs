@@ -1,4 +1,4 @@
-//! The multimodal planner (round CW9, docs/03-techniques.md 3.8 and 3.8.1): one search over walking, driving,
+//! The multimodal planner (round CW9, docs/explanation/techniques.md 3.8 and 3.8.1): one search over walking, driving,
 //! boating, flying, parachuting and swimming, with time and a pluggable danger term as costs, seat reservations, and
 //! replanning from any mode and position.
 //!
@@ -170,7 +170,7 @@ impl VehicleKind {
     }
 }
 
-/// A vehicle the planner may use, as the host sees it now (docs/02-integration.md 2.6's `VehiclePose` and
+/// A vehicle the planner may use, as the host sees it now (docs/explanation/integration.md 2.6's `VehiclePose` and
 /// `SeatOccupancy`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Vehicle {
@@ -277,7 +277,7 @@ pub enum Refine {
 /// Planner options: times, weights, limits. [E] estimates until CW13 measures them in game.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MmOptions {
-    /// Time to get into a seat, s (2 [E]; docs/03 3.8).
+    /// Time to get into a seat, s (2 [E]; docs/explanation/techniques.md 3.8).
     pub mount_s: f64,
     /// Time to get out, s (1.5 [E]).
     pub dismount_s: f64,
@@ -466,7 +466,7 @@ pub enum Geometry {
     Points(Vec<[f64; 3]>),
 }
 
-/// One leg: one mode, one vehicle (or none), one controller (docs/02-integration.md 2.4).
+/// One leg: one mode, one vehicle (or none), one controller (docs/explanation/integration.md 2.4).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Leg {
     /// Mode.
@@ -521,8 +521,8 @@ pub struct SeatClaim {
 }
 
 /// A vehicle the plan boards, as the plan expects it: its pose at planning time moving at the planned velocity until
-/// the boarding time (the board point was placed there: docs/03 3.8, "constant-velocity prediction, replanned when
-/// it diverges").
+/// the boarding time (the board point was placed there: docs/explanation/techniques.md 3.8, "constant-velocity
+/// prediction, replanned when it diverges").
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Meet {
     /// Vehicle.

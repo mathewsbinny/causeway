@@ -1,7 +1,7 @@
-//! The bridge between causeway and the nemesis bot framework (round CW12, docs/02-integration.md 2.4).
+//! The bridge between causeway and the nemesis bot framework (round CW12, docs/explanation/integration.md 2.4).
 //!
-//! Dependencies run one way (docs/02-integration.md 2.1): this crate knows both causeway and nemesis; nemesis never
-//! depends on causeway. [`CausewayNav`] implements nemesis-nav's `NavWorld` over a causeway [`World`]:
+//! Dependencies run one way (docs/explanation/integration.md 2.1): this crate knows both causeway and nemesis; nemesis
+//! never depends on causeway. [`CausewayNav`] implements nemesis-nav's `NavWorld` over a causeway [`World`]:
 //!
 //! - **Plans** are CW9 multimodal plans ([`MmPlanner`]) turned into nemesis `NavLeg`s. The bridge keeps each plan
 //!   (its legs refine later with [`LegRefiner`], from the agent's position when it is off the planned start) and

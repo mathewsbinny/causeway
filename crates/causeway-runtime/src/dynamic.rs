@@ -1,5 +1,5 @@
-//! The dynamic layer (round CW5, docs/03-techniques.md 3.4, docs/02-integration.md 2.6): destruction and dynamic
-//! blockers change the navmesh at run time.
+//! The dynamic layer (round CW5, docs/explanation/techniques.md 3.4, docs/explanation/integration.md 2.6): destruction
+//! and dynamic blockers change the navmesh at run time.
 //!
 //! - **Events** ([`crate::NavEvent`]): a part's state, an object's collapse (every part, the ruin included, at
 //!   its last state), a blocker added or removed. Objects are found through an index sorted by object reference

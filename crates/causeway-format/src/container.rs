@@ -1,4 +1,4 @@
-//! The chunked container shared by `.cwscene` and `.cwnav` (docs/06-format.md, section 1).
+//! The chunked container shared by `.cwscene` and `.cwnav` (docs/reference/file-formats.md, section 1).
 //!
 //! Layout: a 64-byte header, a chunk table of 32-byte entries, then the chunk payloads, each starting at a
 //! 16-byte boundary and padded with zeros. Everything is little-endian. The layout is *canonical*: given the same

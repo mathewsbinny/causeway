@@ -21,16 +21,16 @@ causeway-steer = { path = "crates/causeway-steer" }
 causeway-build = { path = "crates/causeway-build" }
 # The nemesis bot framework (round CW12): by git revision (round CW13), so a git dependency on causeway (battlefield-opfor)
 # and a clean clone both resolve it. Dependencies run one way: causeway-nemesis uses nemesis, nemesis never uses
-# causeway (docs/02-integration.md 2.1). nemesis has no external dependencies. For local development against a sibling
-# `../nemesis` checkout, put a `[patch."https://github.com/mathewsbinny/nemesis.git"]` table in a gitignored
+# causeway (docs/explanation/integration.md 2.1). nemesis has no external dependencies. For local development against a
+# sibling `../nemesis` checkout, put a `[patch."https://github.com/mathewsbinny/nemesis.git"]` table in a gitignored
 # `.cargo/config.toml` (README); never commit the lock file written under such a patch.
 nemesis-proto = { git = "https://github.com/mathewsbinny/nemesis.git", rev = "a6ae413c629a7dd069ac55ef01349efe8f00fa53" }
 nemesis-core = { git = "https://github.com/mathewsbinny/nemesis.git", rev = "a6ae413c629a7dd069ac55ef01349efe8f00fa53" }
 nemesis-nav = { git = "https://github.com/mathewsbinny/nemesis.git", rev = "a6ae413c629a7dd069ac55ef01349efe8f00fa53" }
 nemesis-ai = { git = "https://github.com/mathewsbinny/nemesis.git", rev = "a6ae413c629a7dd069ac55ef01349efe8f00fa53" }
 nemesis-sim = { git = "https://github.com/mathewsbinny/nemesis.git", rev = "a6ae413c629a7dd069ac55ef01349efe8f00fa53" }
-# The only external dependency allowed in the workspace (docs/05-plan.md 5.6, decision 6): causeway-build only,
-# behind its `parallel` feature, producing the same bytes as the single-threaded path.
+# The only external dependency allowed in the workspace (docs/decisions/0002-engine-agnostic-scope.md): causeway-build
+# only, behind its `parallel` feature, producing the same bytes as the single-threaded path.
 rayon = "=1.12.0"
 
 # Tests optimised (round CI-FAST1): the bakes, plans and 2000-tick scenarios ran unoptimised in every test run. Debug

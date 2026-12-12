@@ -1,4 +1,5 @@
-//! Lazy leg refinement: turn a leg's abstract route into the geometry its controller follows (docs/03 3.8.1).
+//! Lazy leg refinement: turn a leg's abstract route into the geometry its controller follows
+//! (docs/explanation/techniques.md 3.8.1).
 //!
 //! - **Foot**: a CW3 polygon corridor searched inside the tiles the leg's abstract route crosses ([`Leg::tiles`]),
 //!   so the refined path keeps the route the multimodal search chose (a sheltered flank stays a flank); anywhere if

@@ -1,6 +1,6 @@
-//! `HPA0`: the abstract graph for hierarchical path planning over tile portals (docs/06-format.md 6.3.4,
-//! docs/03-techniques.md 3.3). Built by the baker from the navmesh tiles (`causeway_runtime::hpa`), read by the run
-//! time, recomputed there per tile when a tile is swapped or a link changes state.
+//! `HPA0`: the abstract graph for hierarchical path planning over tile portals (docs/reference/file-formats.md 6.3.4,
+//! docs/explanation/techniques.md 3.3). Built by the baker from the navmesh tiles (`causeway_runtime::hpa`), read by
+//! the run time, recomputed there per tile when a tile is swapped or a link changes state.
 //!
 //! Payload: a 16-byte header (`class_count`, `entrance_count`, `edge_count`, reserved, all u32), then three
 //! sections at 16-byte boundaries: [`HpaClass`] per class (sorted by class id), [`Entrance`] records and

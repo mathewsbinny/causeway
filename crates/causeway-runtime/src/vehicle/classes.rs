@@ -26,7 +26,8 @@
 //!   rolling resistance and tyre forces that was not derived, so speeds, accelerations, braking and the lateral limit
 //!   stay [E] (below the bounds) until CW13 measures them in game.
 //!
-//! [D]: DICE-derived (formula on DICE's data); [E]: estimate. docs/03-techniques.md 3.6.1 has the table with sources.
+//! [D]: DICE-derived (formula on DICE's data); [E]: estimate. docs/explanation/techniques.md 3.6.1 has the table with
+//! sources.
 
 /// How a vehicle turns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

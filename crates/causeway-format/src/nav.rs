@@ -1,4 +1,4 @@
-//! `.cwnav`: the baked navigation world (docs/06-format.md, section 3).
+//! `.cwnav`: the baked navigation world (docs/reference/file-formats.md, section 3).
 //!
 //! Chunks (canonical order): `CLAS`, `PART`, `TILE`, `TCAC`, `PTIL` and `BRCH` (since 1.2, round CW5), `HPA0`
 //! (since 1.1, round CW3), `AIRF` (since 1.3, round CW8: the air layer, written only when the scene has air

@@ -1,4 +1,4 @@
-//! Cost overlays: how a class (or one agent) weighs polygons and links (docs/02-integration.md 2.4,
+//! Cost overlays: how a class (or one agent) weighs polygons and links (docs/explanation/integration.md 2.4,
 //! `CostOverlay`). Costs are integers, millimetres times a per-mille factor, so searches are deterministic.
 
 use crate::PolyRef;

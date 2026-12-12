@@ -1,4 +1,4 @@
-//! The tactical bake (round CW11, docs/03-techniques.md 3.10.2): the `TACT` chunk from the finished world.
+//! The tactical bake (round CW11, docs/explanation/techniques.md 3.10.2): the `TACT` chunk from the finished world.
 //!
 //! 1. **Observer points** on the tactical class's mesh ([`causeway_runtime::tact::survey::tile_samples`]: a 6 x 6
 //!    grid per tile on every floor, plus the centroids of raised polygons the grid misses), grouped into
@@ -13,8 +13,8 @@
 //! 4. **Lanes** for every ground class, spawn group (per team, within 60 m) and objective
 //!    ([`causeway_runtime::tact::lanes`]), and **chokes** of the tactical class with the lanes through them.
 //! 5. **Perches**: points 2.5 m or more above the ground around them, swept at the crouched eye; per role the
-//!    clusters seen in the role's range band, and the base score of doc 03 3.10.1 (height, cover, exposure, escape
-//!    routes, sightlines).
+//!    clusters seen in the role's range band, and the base score of docs/explanation/techniques.md 3.10.1 (height,
+//! cover, exposure, escape    routes, sightlines).
 //!
 //! Deterministic: integer counts, fixed orders, `f64` with `+ - * /` and `sqrt` only; the parallel map returns
 //! results in input order.

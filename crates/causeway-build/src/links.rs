@@ -1,4 +1,4 @@
-//! Off-mesh links (docs/03-techniques.md 3.2 step 6, 3.4).
+//! Off-mesh links (docs/explanation/techniques.md 3.2 step 6, 3.4).
 //!
 //! - **Authored** links from the scene's `LINK` records (ladders, jumps, drops, doors) go to foot classes, stored in
 //!   the tile that holds their start `a`; ends in that tile's cells (they may lie outside it).

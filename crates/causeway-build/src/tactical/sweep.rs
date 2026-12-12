@@ -1,4 +1,4 @@
-//! The bake's visibility sweep (docs/03-techniques.md 3.10.2): from one observer, the line of sight to every
+//! The bake's visibility sweep (docs/explanation/techniques.md 3.10.2): from one observer, the line of sight to every
 //! target within range, at three eye heights at once.
 //!
 //! Targets are binned by direction onto the rays to a square ring of `8 R` cells around the observer (no
