@@ -1,9 +1,9 @@
-//! `BRCH`: the breach candidates of a bake (docs/06-format.md 6.3.6, round CW5).
+//! `BRCH`: the breach candidates of a bake (docs/reference/file-formats.md 6.3.6, round CW5).
 //!
 //! Each destructible part that is not a ruin, with the footprint of its intact pieces: where a breach link would
-//! cross it (docs/03-techniques.md 3.4). The baker places a tile's breach links from these and the tile's compact
-//! heightfields; the run time's rebuilds place them the same way for the current part states, so a rebuilt tile's
-//! breach links equal a fresh bake's. Written by the baker when there are any.
+//! cross it (docs/explanation/techniques.md 3.4). The baker places a tile's breach links from these and the tile's
+//! compact heightfields; the run time's rebuilds place them the same way for the current part states, so a rebuilt
+//! tile's breach links equal a fresh bake's. Written by the baker when there are any.
 //!
 //! Payload: a 16-byte header (`count`, three reserved u32), then `count` [`BreachRecord`]s (32 bytes) at a 16-byte
 //! boundary, strictly ascending by part.

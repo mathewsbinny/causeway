@@ -37,4 +37,11 @@ Invoke-Step 'test i686 (run-time crates, bake goldens)' {
     cargo test @locked --target i686-pc-windows-msvc -p causeway-format -p causeway-runtime -p causeway-steer `
         -p causeway-nemesis -p causeway-build
 }
+# The documentation standard (CONTRIBUTING.md, "Documentation"): battlefield-opfor's docs-check, which CI installs
+# at the pinned DOCS_CHECK_REV (.github/workflows/ci.yml). Locally it runs when docs-check is on PATH.
+if (Get-Command docs-check -ErrorAction SilentlyContinue) {
+    Invoke-Step 'docs-check' { docs-check --hygiene docs README.md CONTRIBUTING.md }
+} else {
+    Write-Host 'note: docs-check is not installed, so the docs step is skipped (CONTRIBUTING.md, "Documentation")'
+}
 Write-Host 'all checks passed'

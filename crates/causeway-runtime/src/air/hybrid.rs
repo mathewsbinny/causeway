@@ -1,4 +1,4 @@
-//! Hybrid helicopter flight (docs/03-techniques.md 3.7.1, round CW8b): transit height where it is safe,
+//! Hybrid helicopter flight (docs/explanation/techniques.md 3.7.1, round CW8b): transit height where it is safe,
 //! nap-of-the-earth only near threats, refined while flying.
 //!
 //! 1. **Threat zones:** each known threat ([`ThreatSite`]: eye point, weapon range, cost) covers what it can see within

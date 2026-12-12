@@ -1,4 +1,4 @@
-//! HPA* over tile portals (docs/03-techniques.md 3.3) and the time-sliced planner.
+//! HPA* over tile portals (docs/explanation/techniques.md 3.3) and the time-sliced planner.
 //!
 //! **The abstract graph** of a class: *entrances* are runs of matched portals on the border between two tiles
 //! (clustered where they touch along the border and lie within a step in height, a run longer than half a tile

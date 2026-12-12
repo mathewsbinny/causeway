@@ -24,7 +24,7 @@ use causeway_format::scene::{
 pub const NAMES: [&str; 7] =
     ["stairs", "house", "bridge", "destructible_wall", "ladder", "shore", "destructible_bridge"];
 
-/// The agent classes of docs/03-techniques.md 3.1 with their bake settings (estimates marked [E] there).
+/// The agent classes of docs/explanation/techniques.md 3.1 with their bake settings (estimates marked [E] there).
 pub fn default_classes() -> Vec<AgentClass> {
     #[allow(clippy::too_many_arguments)]
     fn c(

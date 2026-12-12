@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 # nemesis joins by git revision (the workspace pins it; round CW13); the NavWorld trait lives in nemesis-nav;
-# nemesis never depends on causeway (docs/02-integration.md 2.1).
+# nemesis never depends on causeway (docs/explanation/integration.md 2.1).
 [dependencies]
 causeway-format.workspace = true
 causeway-runtime.workspace = true

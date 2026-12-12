@@ -19,7 +19,7 @@ use crate::{AgentClassId, Path, QueryError, VersionStamp, World};
 /// Options of a vehicle plan.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VehiclePlanOptions {
-    /// Planning horizon along the corridor, metres (80; docs/03-techniques.md 3.6: 60-100 m).
+    /// Planning horizon along the corridor, metres (80; docs/explanation/techniques.md 3.6: 60-100 m).
     pub horizon_m: f64,
     /// A goal within the horizon plus this slack is planned to directly, metres (20).
     pub slack_m: f64,

@@ -1,4 +1,4 @@
-//! The multimodal planner (round CW9, docs/03-techniques.md 3.8 and 3.8.1): one search over walking, driving,
+//! The multimodal planner (round CW9, docs/explanation/techniques.md 3.8 and 3.8.1): one search over walking, driving,
 //! boating, flying, parachuting and swimming, with time and a pluggable danger term as costs, seat reservations, and
 //! replanning from any mode and position.
 //!
@@ -170,7 +170,7 @@ impl VehicleKind {
     }
 }
 
-/// A vehicle the planner may use, as the host sees it now (docs/02-integration.md 2.6's `VehiclePose` and
+/// A vehicle the planner may use, as the host sees it now (docs/explanation/integration.md 2.6's `VehiclePose` and
 /// `SeatOccupancy`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Vehicle {
@@ -277,7 +277,7 @@ pub enum Refine {
 /// Planner options: times, weights, limits. [E] estimates until CW13 measures them in game.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MmOptions {
-    /// Time to get into a seat, s (2 [E]; docs/03 3.8).
+    /// Time to get into a seat, s (2 [E]; docs/explanation/techniques.md 3.8).
     pub mount_s: f64,
     /// Time to get out, s (1.5 [E]).
     pub dismount_s: f64,
@@ -315,6 +315,17 @@ pub struct MmOptions {
     pub snap: [f64; 2],
     /// Swimmers look for the shore this far, metres (150).
     pub swim_reach: f64,
+    /// Island crossings (round FIX-T5-NAV): a foot start on an island cut off from the goal's larger island (a
+    /// carrier's deck, an islet) walks to its edge nearest that island and swims across, at most this far in plan,
+    /// metres (300: BF1943 Wake's carriers lie 170 - 180 m off the island; 0: no crossings). The same reach serves a
+    /// foot start off the mesh (in the water at a hull, under a quay, down a river bank): it swims to the nearest foot
+    /// point it can climb onto.
+    pub cross_reach: f64,
+    /// A crossing leaves its island at most this far above the water, metres (30: a carrier's deck, not a cliff top).
+    pub cross_drop: f64,
+    /// A crossing (or a swim out of the water) lands at most this far above the water's surface, metres (4: a shore,
+    /// not a quay wall).
+    pub cross_climb: f64,
     /// A helicopter flies to landing spots whose foot point is at most this far from the spot, metres (25).
     pub pickup_reach: f64,
     /// Jumps over the goal leave from this height over the flight floor, metres (40 [E]).
@@ -354,6 +365,9 @@ impl Default for MmOptions {
             max_wait_s: 45.0,
             snap: [4.0, 2.0],
             swim_reach: 150.0,
+            cross_reach: 300.0,
+            cross_drop: 30.0,
+            cross_climb: 4.0,
             pickup_reach: 25.0,
             jump_agl: 40.0,
             refine: Refine::First,
@@ -471,7 +485,7 @@ pub enum Geometry {
     Points(Vec<[f64; 3]>),
 }
 
-/// One leg: one mode, one vehicle (or none), one controller (docs/02-integration.md 2.4).
+/// One leg: one mode, one vehicle (or none), one controller (docs/explanation/integration.md 2.4).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Leg {
     /// Mode.
@@ -526,8 +540,8 @@ pub struct SeatClaim {
 }
 
 /// A vehicle the plan boards, as the plan expects it: its pose at planning time moving at the planned velocity until
-/// the boarding time (the board point was placed there: docs/03 3.8, "constant-velocity prediction, replanned when
-/// it diverges").
+/// the boarding time (the board point was placed there: docs/explanation/techniques.md 3.8, "constant-velocity
+/// prediction, replanned when it diverges").
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Meet {
     /// Vehicle.
