@@ -1,4 +1,4 @@
-//! Aircraft trajectory tracking (docs/03-techniques.md 3.9.1): a helicopter tracker (pitch / roll / yaw /
+//! Aircraft trajectory tracking (docs/explanation/techniques.md 3.9.1): a helicopter tracker (pitch / roll / yaw /
 //! collective) and a fixed-wing tracker (pitch / roll / throttle) following a timed 3-D path.
 //!
 //! The path is anything implementing [`AirTrajectory`]: a position, velocity and optional heading per time. CW8's

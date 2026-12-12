@@ -1,7 +1,7 @@
-//! The air layer bake (round CW8, docs/03-techniques.md 3.7.1): per air class (rotary or fixed wing) a 2.5-D
+//! The air layer bake (round CW8, docs/explanation/techniques.md 3.7.1): per air class (rotary or fixed wing) a 2.5-D
 //! flight field ([`field`]), landing spots, take-off / landing lanes or air entries and parachute drop zones
 //! ([`sites`]), written as the `.cwnav`'s `AIRF` chunk. [`measure`] counts the overhangs the 2.5-D field cannot
-//! represent (the measurement doc 03 asks for before any sparse voxel octree).
+//! represent (the measurement docs/explanation/techniques.md asks for before any sparse voxel octree).
 //!
 //! Class parameters: the clearances, margins, cruise height and lane rules are [E] estimates or the user's BF1943
 //! `airnav1943` values (marked [B]); see [`AirParams`].
@@ -38,7 +38,7 @@ pub struct AirParams {
     pub headroom_mm: u32,
     /// Cruise height over the floor, mm: aeroplanes 60 m [B: `cruise_agl`], helicopters 40 m [E].
     pub cruise_agl_mm: u32,
-    /// Landing spots on open ground: clear radius, mm (15 m, doc 03 3.7).
+    /// Landing spots on open ground: clear radius, mm (15 m, docs/explanation/techniques.md 3.7).
     pub land_radius_mm: u32,
     /// Landing spots: the tops within the radius stay within this of the centre's, mm (1 m [E]).
     pub land_flat_mm: u32,

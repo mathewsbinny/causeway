@@ -1,4 +1,4 @@
-//! `AIRF`: the air layer (docs/06-format.md 6.3.7, docs/03-techniques.md 3.7.1), round CW8.
+//! `AIRF`: the air layer (docs/reference/file-formats.md 6.3.7, docs/explanation/techniques.md 3.7.1), round CW8.
 //!
 //! Per air class (rotary or fixed wing) a **2.5-D flight field** on the class's own grid (`cell_mm`, tiles of
 //! `tile_cells`): per cell the highest solid top (terrain, collision, water surface) and the **flight floor** (that
@@ -8,7 +8,7 @@
 //!
 //! Payload: a 16-byte header (`class_count`, `spot_count`, `lane_count`, `drop_count`; u32), four record sections
 //! at 16-byte boundaries ([`AirClassRec`], [`AirSpot`], [`AirLane`], [`AirDrop`]), then a tile set (the layout of
-//! docs/06-format.md 6.4.0) of field tiles keyed by (class layer, tx, ty), raw, payload version
+//! docs/reference/file-formats.md 6.4.0) of field tiles keyed by (class layer, tx, ty), raw, payload version
 //! [`AIR_TILE_VERSION`]. A field tile is a 16-byte [`AirTileHeader`] and three sections: `top` (u16 per cell),
 //! `floor` (u16 per cell), `flags` (u8 per cell), cells row by row (x fastest). Heights are in `quantum_mm` steps
 //! above the class's `origin_mm[2]`; a `top` of 0 means no solid. A tile that is not stored has top 0 and floor

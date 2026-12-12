@@ -1,0 +1,16 @@
+# docs-check configuration (battlefield-opfor's tools/docs-check; CONTRIBUTING.md, "Documentation").
+# Run: docs-check --hygiene docs README.md CONTRIBUTING.md
+
+# Markdown that follows the standard: front matter, one H1 equal to the title, kebab-case names, no forbidden folders.
+standard = ["docs"]
+
+# Folders never allowed under docs/: plans and defects are tasks in the registry; research becomes reference or
+# explanation, or it is deleted.
+forbidden-dirs = ["research", "plans", "goals", "issues", "archive", "rounds", "procedures", "deliverables"]
+
+review-days = 180
+
+# Pages a later round brings under the standard. Until then the standard's rules skip them and their link
+# problems are warnings. Remove an entry when its round lands; an entry that names no file is an error.
+[pending]
+"docs/07-bfbc2-runtime-events.md" = "DOCS-STD1b"

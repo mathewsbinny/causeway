@@ -14,7 +14,8 @@ use causeway_format::conc::{CELL_PRESENT, CONC_TILE_CELLS, ConcCell, ConcData, C
 use causeway_format::hash::Hash128;
 use causeway_format::scene::{Heightfield, SceneView};
 
-/// The concealment layer's algorithm tag (part of the `.cwnav` source hash of a scene with ground cover).
+/// The concealment layer's algorithm tag (part of every `.cwnav` source hash since 1.6; before, only of scenes with
+/// ground cover).
 pub const CONC_VERSION: &str = "conc-1";
 /// Cell size, metres.
 pub const CONC_CELL_M: f32 = 1.0;
@@ -43,6 +44,25 @@ impl ConcReport {
             "conc_cells={} conc_tiles={} conc_volumes={} conc_opaque={} conc_no_ground={} conc_bytes={}",
             self.cells, self.tiles, self.volumes, self.opaque, self.no_ground, self.bytes
         )
+    }
+}
+
+/// Why a bake's concealment layer has no cell (round CONC-ALL, `META` `conc_none`): the engine adapter's reason when
+/// its scene says one (`META` `ground_cover` starting `none:`), else what the bake saw.
+pub fn empty_reason(s: &SceneView<'_>, report: &ConcReport) -> String {
+    let adapter = s
+        .meta()
+        .into_iter()
+        .find(|(k, _)| k == "ground_cover")
+        .and_then(|(_, v)| v.strip_prefix("none:").map(|r| r.trim().to_owned()));
+    if let Some(r) = adapter {
+        format!("scene: {r}")
+    } else if s.ground_cover.regions.is_empty() {
+        "the scene has no ground cover (no GCOV rasters)".to_owned()
+    } else if report.no_ground > 0 {
+        format!("the ground cover lies off every heightfield ({} cells dropped)", report.no_ground)
+    } else {
+        "the scene's ground-cover rasters hold no cell with grass".to_owned()
     }
 }
 
@@ -158,9 +178,7 @@ pub fn bake_conc(s: &SceneView<'_>) -> (ConcData, ConcReport) {
         data.grid = ConcGrid { cell: CONC_CELL_M, tile_cells: CONC_TILE_CELLS, ..ConcGrid::default() };
     }
     report.tiles = data.tiles.len() as u32;
-    if !data.is_empty() {
-        report.bytes = data.encode().len() as u64;
-    }
+    report.bytes = data.encode().len() as u64;
     (data, report)
 }
 

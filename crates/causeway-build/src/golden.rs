@@ -1,7 +1,7 @@
-//! The golden ratchet (docs/05-plan.md 5.2): per corpus scene, the scene file hash, the `.cwnav` hash and the bake
-//! report, plus per class the polygons, walkable area, islands and links per kind ([`crate::inspect::summary`]).
-//! A bake whose bytes differ from its golden fails the tests; re-recording needs a stated reason, which is
-//! appended to the file's change log, so goldens never change silently.
+//! The golden ratchet (docs/reference/validation-gates.md): per corpus scene, the scene file hash, the `.cwnav` hash
+//! and the bake report, plus per class the polygons, walkable area, islands and links per kind
+//! ([`crate::inspect::summary`]). A bake whose bytes differ from its golden fails the tests; re-recording needs a
+//! stated reason, which is appended to the file's change log, so goldens never change silently.
 //!
 //! Re-record: `CAUSEWAY_BLESS_REASON="why the bytes changed" cargo test -p causeway-build --test goldens`.
 

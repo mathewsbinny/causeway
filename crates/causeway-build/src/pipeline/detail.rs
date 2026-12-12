@@ -1,4 +1,4 @@
-//! Detail meshes and BV trees (docs/03-techniques.md 3.2 steps 5-6).
+//! Detail meshes and BV trees (docs/explanation/techniques.md 3.2 steps 5-6).
 //!
 //! Detail: per polygon, a fan over its vertices, refined first along its edges, then inside; every insertion is
 //! followed by Lawson flips (round CW14), so the triangles stay near Delaunay rather than fanning into slivers.

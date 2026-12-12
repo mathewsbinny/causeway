@@ -1,4 +1,4 @@
-//! The ground pipeline after rasterisation (docs/03-techniques.md 3.2 steps 2-6): span field -> filters and
+//! The ground pipeline after rasterisation (docs/explanation/techniques.md 3.2 steps 2-6): span field -> filters and
 //! compact heightfield -> erosion -> distance field and watershed regions -> contours -> polygons -> detail mesh
 //! -> BV tree -> a `.cwnav` navmesh tile.
 //!

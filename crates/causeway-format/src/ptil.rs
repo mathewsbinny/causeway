@@ -1,4 +1,5 @@
-//! `PTIL`: which tile-cache records hold each destructible part's spans (docs/06-format.md 6.3.5, round CW5).
+//! `PTIL`: which tile-cache records hold each destructible part's spans (docs/reference/file-formats.md 6.3.5, round
+//! CW5).
 //!
 //! The run time's dynamic layer looks a part up here when its state changes: every listed `TCAC` record's tile is
 //! rebuilt (a wall's spans carry no polygons, so polygon tags alone miss tiles). Written by the baker with the

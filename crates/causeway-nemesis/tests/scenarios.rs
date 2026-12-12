@@ -1,6 +1,6 @@
-//! Round CW12: nemesis bots on causeway worlds, headless (docs/05-plan.md 5.3, CW12). Each scenario runs nemesis's
-//! `TacticalAgentManager` with a [`CausewayNav`] bridge against the kinematic host in `arena`, records a replay,
-//! sends it through the binary format and verifies it against a fresh manager and bridge (the replay alone must
+//! Round CW12: nemesis bots on causeway worlds, headless (docs/reference/validation-gates.md). Each scenario runs
+//! nemesis's `TacticalAgentManager` with a [`CausewayNav`] bridge against the kinematic host in `arena`, records a
+//! replay, sends it through the binary format and verifies it against a fresh manager and bridge (the replay alone must
 //! reproduce the run: navigation events and seat changes travel in it), and checks the final state hash and the
 //! measured numbers against goldens/nemesis.txt (re-record with `CAUSEWAY_BLESS_REASON`).
 //!

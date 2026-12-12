@@ -1,4 +1,4 @@
-//! The visibility field (docs/03-techniques.md 3.10.2): the tactical class's rasterised spans regrouped into
+//! The visibility field (docs/explanation/techniques.md 3.10.2): the tactical class's rasterised spans regrouped into
 //! 0.6 m columns of 3 x 3 sub-cells, each column a short list of part-tagged solid intervals with the mask of
 //! sub-cells that hold them. Spans of one source (part, state) in the nine sub-cells merge when they overlap and
 //! their tops lie within 0.3 m (terrain on a slope, a wall's length), so a column holds a few intervals, and a ray

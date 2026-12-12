@@ -1,4 +1,4 @@
-//! Ground vehicle path tracking (docs/03-techniques.md 3.9.1): CW6's [`VehiclePlan`] trajectories (poses with
+//! Ground vehicle path tracking (docs/explanation/techniques.md 3.9.1): CW6's [`VehiclePlan`] trajectories (poses with
 //! direction, motion kind, speed profile) followed with pure pursuit or Stanley, split at cusps and pivots, with a
 //! speed loop on the profile, a stop at every cusp, pivot or goal, and a slow-or-stop check against other movers
 //! (never a swerve off the planned poses: car-like ORCA is unstable).
@@ -13,7 +13,7 @@
 //! turn rate; tracked pivots steer on the spot with no throttle.
 //!
 //! **Gains and the input model are estimates [E]**: how BFBC2 maps throttle to speed and steer to turn radius is
-//! identified in game in CW13 (docs/05-plan.md risk table); the presets below are conservative, sized against the
+//! identified in game by the host; the presets below are conservative, sized against the
 //! CW6 class presets (turn radius 4.5 m, speeds, accelerations).
 
 use causeway_runtime::vehicle::{Motion, TrajPoint, VehiclePlan, VehicleSpec};
