@@ -21,7 +21,145 @@ use crate::hpa::{side_gid, tile_key};
 use crate::query::{NodePool, PolySearch, Tiles, poly_rec};
 use crate::vehicle::VehicleSpec;
 use crate::vehicle::fmath::{TWO_PI, sin_cos};
-use crate::{AgentClassId, World, to32, water};
+use crate::{AgentClassId, PolyRef, World, to32, water};
+
+/// Polygons of the start island tried when looking for its crossing (a stride over the rest).
+const CROSS_SAMPLES: usize = 3000;
+/// Exits whose swim line is checked for a third island's ground, nearest first.
+const CROSS_LINE_CHECKS: usize = 64;
+
+/// The swim from island `from` to island `to` of a foot class (round FIX-T5-NAV): the pair of polygon centres, one
+/// on each, nearest in plan within [`MmOptions::cross_reach`], over a water body of the file's `WATR` whose surface
+/// lies below the exit by at most [`MmOptions::cross_drop`] and below the landing by at most
+/// [`MmOptions::cross_climb`]. Only out of a smaller island (fewer polygons) into a larger one: nobody plans onto an
+/// islet or a deck by swimming. `None` without water, or when no pair qualifies. Deterministic (polygon id order,
+/// ties to the first pair).
+pub(crate) fn island_crossing(
+    world: &World<'_>,
+    foot: AgentClassId,
+    from: u32,
+    to: u32,
+    o: &MmOptions,
+) -> Option<(P3, P3)> {
+    let bodies: Vec<(f64, [f64; 2], [f64; 2])> = water::view(world)?
+        .bodies
+        .iter()
+        .map(|b| {
+            let m = |v: i32| v as f64 / 1000.0;
+            (m(b.surface_mm), [m(b.min_mm[0]), m(b.min_mm[1])], [m(b.max_mm[0]), m(b.max_mm[1])])
+        })
+        .collect();
+    if bodies.is_empty() {
+        return None;
+    }
+    let polys = world.polys(foot);
+    let mut a = Vec::new();
+    let mut size: BTreeMap<u32, usize> = BTreeMap::new();
+    for &p in &polys {
+        if let Some(i) = world.island(p) {
+            *size.entry(i).or_default() += 1;
+            if i == from {
+                a.push(p);
+            }
+        }
+    }
+    let nb = size.get(&to).copied().unwrap_or(0);
+    if a.is_empty() || a.len() >= nb {
+        return None;
+    }
+    let center = |p: PolyRef| world.poly_center(p).map(|c| [c[0] as f64, c[1] as f64, c[2] as f64]);
+    let stride = (a.len() / CROSS_SAMPLES).max(1);
+    let ac: Vec<P3> = a.iter().step_by(stride).filter_map(|&p| center(p)).collect();
+    let r = o.cross_reach;
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for c in &ac {
+        for k in 0..2 {
+            lo[k] = lo[k].min(c[k] - r);
+            hi[k] = hi[k].max(c[k] + r);
+        }
+    }
+    let bc: Vec<P3> = polys
+        .iter()
+        .filter(|&&p| world.island(p) == Some(to))
+        .filter_map(|&p| center(p))
+        .filter(|c| (0..2).all(|k| lo[k] <= c[k] && c[k] <= hi[k]))
+        .collect();
+    // The surface of the body the swim is in (its plan bounds hold the midpoint; the exit above it, the landing near).
+    let surface = |e: P3, l: P3| {
+        let mid = [(e[0] + l[0]) / 2.0, (e[1] + l[1]) / 2.0];
+        bodies
+            .iter()
+            .find(|&&(z, bl, bh)| {
+                (0..2).all(|k| bl[k] <= mid[k] && mid[k] <= bh[k])
+                    && e[2] >= z - 0.5
+                    && e[2] - z <= o.cross_drop
+                    && l[2] - z <= o.cross_climb
+            })
+            .map(|b| b.0)
+    };
+    // A swim crosses no walkable ground of a third island at least as large as the start (a quay, a bank, a street
+    // between two rivers; a rock, a buoy or a boat in the water is swum round): samples every 2 m along it, 3 m clear
+    // of its ends, find no such foot point at or above the surface.
+    let clear = |e: P3, l: P3, z: f64| {
+        let len = d2(e, l);
+        let n = (len / 2.0) as usize;
+        (1..n).all(|k| {
+            let s = k as f64 * 2.0;
+            if s < 3.0 || len - s < 3.0 {
+                return true;
+            }
+            let t = s / len;
+            let q = [e[0] + (l[0] - e[0]) * t, e[1] + (l[1] - e[1]) * t, z + 20.0];
+            match world.nearest_in(foot, p32(q), [0.5, 0.5, 21.0]) {
+                Ok(np) => match world.island(np.poly) {
+                    Some(i) if i != from && i != to && np.pos[2] as f64 >= z - 1.0 => {
+                        size.get(&i).copied().unwrap_or(0) < a.len()
+                    }
+                    _ => true,
+                },
+                Err(_) => true,
+            }
+        })
+    };
+    // Each exit's nearest landing over water, nearest first; the first with a clear line.
+    let mut cands: Vec<(f64, usize, P3, P3, f64)> = Vec::new();
+    for (i, &e) in ac.iter().enumerate() {
+        let mut best: Option<(f64, P3, f64)> = None;
+        for &l in &bc {
+            let d = d2(e, l);
+            if d <= r
+                && best.is_none_or(|b| d < b.0)
+                && let Some(z) = surface(e, l)
+            {
+                best = Some((d, l, z));
+            }
+        }
+        if let Some((d, l, z)) = best {
+            cands.push((d, i, e, l, z));
+        }
+    }
+    cands.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    // None clear (a dock or a hull larger than the start lies on every line): the nearest still, a swim round it
+    // being better than a stranded agent.
+    let (mut e, l) =
+        cands.iter().take(CROSS_LINE_CHECKS).find(|c| clear(c.2, c.3, c.4)).or(cands.first()).map(|c| (c.2, c.3))?;
+    // From the polygon's centre out to the island's edge towards the landing, in 0.5 m steps on the same island.
+    let len = d2(e, l);
+    for k in 1..(len / 0.5) as usize {
+        let t = (k as f64 * 0.5) / len;
+        let q = [e[0] + (l[0] - e[0]) * t, e[1] + (l[1] - e[1]) * t, e[2]];
+        match world.nearest_in(foot, p32(q), [0.3, 0.3, 1.0]) {
+            Ok(np) if world.island(np.poly) == Some(from) => {}
+            _ => {
+                // the last step still on the island
+                let t = ((k - 1) as f64 * 0.5) / len;
+                e = [e[0] + (l[0] - e[0]) * t, e[1] + (l[1] - e[1]) * t, e[2]];
+                break;
+            }
+        }
+    }
+    Some((e, l))
+}
 
 const PT: u32 = 1 << 31;
 const NO_KEY: u64 = u64::MAX;
@@ -513,10 +651,16 @@ impl<'e> MmPlanner<'e> {
     fn place_start(&mut self, world: &World<'_>) -> Result<(), MmError> {
         let o = self.opts().clone();
         match self.req.start {
-            Start::Foot(p) => {
-                let s = self.snap(world, 0, p, o.snap).ok_or(MmError::OffMesh)?;
-                self.mark_start(s, FOOT, 0, 0, Vec::new());
-            }
+            Start::Foot(p) => match self.snap(world, 0, p, o.snap) {
+                Some(s) => {
+                    self.mark_start(s, FOOT, 0, 0, Vec::new());
+                    self.place_crossing(world, s);
+                }
+                // Off the foot mesh (in the water at a hull or a quay, down a bank): swim to a foot point it can climb
+                // onto (round FIX-T5-NAV; a snap 4 m up would put it back on the deck above it).
+                None if o.cross_reach > 0.0 => self.place_climb_out(world, p)?,
+                None => return Err(MmError::OffMesh),
+            },
             Start::Swimming(p) => self.place_swim(world, p, Vec::new(), 0, 0)?,
             Start::Falling { pos, parachute } => self.place_fall(world, pos, parachute, None)?,
             Start::InVehicle { vehicle, seat, pos } => {
@@ -567,9 +711,23 @@ impl<'e> MmPlanner<'e> {
     /// Start points reached by swimming from `p`: the nearest foot mesh point and the water layer's beach and dock
     /// land points within reach.
     fn place_swim(&mut self, world: &World<'_>, p: P3, pre: Vec<PreLeg>, t0: u64, d0: u64) -> Result<(), MmError> {
+        let reach = self.opts().swim_reach;
+        self.place_swim_within(world, p, reach, pre, t0, d0)
+    }
+
+    /// [`Self::place_swim`] with the shore looked for within `reach` metres in plan.
+    fn place_swim_within(
+        &mut self,
+        world: &World<'_>,
+        p: P3,
+        reach: f64,
+        pre: Vec<PreLeg>,
+        t0: u64,
+        d0: u64,
+    ) -> Result<(), MmError> {
         let o = self.opts().clone();
         let mut cands: Vec<P3> = Vec::new();
-        let r = o.swim_reach as f32;
+        let r = reach as f32;
         if let Ok(np) = world.nearest_in(self.agent().foot, p32(p), [r, r, 6.0]) {
             cands.push([np.pos[0] as f64, np.pos[1] as f64, np.pos[2] as f64]);
         }
@@ -579,7 +737,7 @@ impl<'e> MmPlanner<'e> {
                     continue;
                 }
                 let land = water::mm(l.land);
-                if d2(land, p) <= o.swim_reach {
+                if d2(land, p) <= reach {
                     cands.push(land);
                 }
             }
@@ -604,6 +762,62 @@ impl<'e> MmPlanner<'e> {
             any = true;
         }
         if any { Ok(()) } else { Err(MmError::OffMesh) }
+    }
+
+    /// A foot start off the foot mesh (round FIX-T5-NAV): a soldier that dropped off a deck into the sea, or down a
+    /// river bank, has no foot point within the start snap (4 m across, 2 m up or down) and none it can climb back
+    /// to; it swims (moves straight) to the nearest foot point within [`MmOptions::cross_reach`] at about its own
+    /// height, or to a beach or dock landing point, and walks on from there.
+    fn place_climb_out(&mut self, world: &World<'_>, p: P3) -> Result<(), MmError> {
+        let reach = self.opts().cross_reach;
+        self.place_swim_within(world, p, reach, Vec::new(), 0, 0)
+    }
+
+    /// Island crossings (round FIX-T5-NAV): a foot start `s` on an island the goal's island cannot be walked to
+    /// from (a carrier's flight deck, an islet), when the goal's island is the larger, gets a second start: walk to
+    /// the start island's point nearest the goal's island, swim across, walk on (BOT-39's crossing on DICE's
+    /// pathdata graph, here on the navmesh). The search takes it when no walk or ride is cheaper.
+    fn place_crossing(&mut self, world: &World<'_>, s: u32) {
+        let o = self.opts().clone();
+        if o.cross_reach <= 0.0 {
+            return;
+        }
+        let ci = self.layers[0].ci as u16;
+        let from = world.island(PolyRef { class: ci, id: self.pts[s as usize].gid });
+        let to = world.island(PolyRef { class: ci, id: self.pts[self.goal_pt as usize].gid });
+        let (Some(from), Some(to)) = (from, to) else { return };
+        if from == to {
+            return;
+        }
+        let Some((exit, land)) = island_crossing(world, self.agent().foot, from, to, &o) else { return };
+        let Some(l) = self.snap(world, 0, land, [3.0, 3.0]) else { return };
+        let land = self.pts[l as usize].pos;
+        let at = self.pts[s as usize].pos;
+        // The walk to the edge at the foot speed in a straight line (a lower bound: its refined corridor is longer).
+        let walk = ms(dist(at, exit) / self.foot_mps);
+        let swim = ms(d2(exit, land) / o.swim_speed.max(0.1));
+        let (dw, ds) = (self.seg_danger(Mode::Foot, at, exit, walk), self.seg_danger(Mode::Swim, exit, land, swim));
+        let pre = vec![
+            PreLeg {
+                mode: Mode::Foot,
+                from: at,
+                to: exit,
+                time: walk,
+                danger: dw,
+                enter: Action::None,
+                exit: Action::Swim,
+            },
+            PreLeg {
+                mode: Mode::Swim,
+                from: exit,
+                to: land,
+                time: swim,
+                danger: ds,
+                enter: Action::Swim,
+                exit: Action::Swim,
+            },
+        ];
+        self.mark_start(l, FOOT, walk + swim, dw + ds, pre);
     }
 
     /// Start points reached by falling from `p`: a parachute onto the foot mesh (CW8's drift cone), else the ground
@@ -1445,16 +1659,14 @@ impl<'e> MmPlanner<'e> {
         let (mut t_acc, mut d_acc, mut enter) = (0u64, 0u64, Action::None);
         if let Some((_, _, _, pre)) = &sp.start {
             for pl in pre {
-                legs.push(Self::point_leg(
-                    pl.mode,
-                    pl.from,
-                    pl.to,
-                    pl.enter,
-                    pl.exit,
-                    t_acc,
-                    t_acc + pl.time,
-                    pl.danger,
-                ));
+                let mut leg =
+                    Self::point_leg(pl.mode, pl.from, pl.to, pl.enter, pl.exit, t_acc, t_acc + pl.time, pl.danger);
+                if pl.mode == Mode::Foot {
+                    // A crossing's walk to its island's edge: refined on the foot mesh like any foot leg.
+                    leg.class = Some(self.agent().foot);
+                    leg.geometry = Geometry::Lazy;
+                }
+                legs.push(leg);
                 t_acc += pl.time;
                 d_acc += pl.danger;
                 enter = pl.exit;
