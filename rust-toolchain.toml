@@ -1,0 +1,7 @@
+# The toolchain causeway is built and tested with: the same release battlefield-opfor builds causeway's run-time crates
+# with (round CI-FAST1). i686 for the 32-bit game host's crates (scripts/ci.ps1).
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-pc-windows-msvc", "i686-pc-windows-msvc"]
+profile = "minimal"
