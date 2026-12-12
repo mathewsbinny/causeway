@@ -1,4 +1,4 @@
-//! The chunked container shared by `.cwscene` and `.cwnav` (docs/06-format.md, section 1).
+//! The chunked container shared by `.cwscene` and `.cwnav` (docs/reference/file-formats.md, section 1).
 //!
 //! Layout: a 64-byte header, a chunk table of 32-byte entries, then the chunk payloads, each starting at a
 //! 16-byte boundary and padded with zeros. Everything is little-endian. The layout is *canonical*: given the same
@@ -136,6 +136,12 @@ pub enum FormatError {
         /// What is wrong.
         what: String,
     },
+    /// A valid file from an older bake that this reader no longer runs on (round CONC-ALL: a `.cwnav` without the
+    /// concealment layer); re-bake it.
+    Stale {
+        /// Why.
+        what: String,
+    },
     /// A compressed record does not decode.
     Codec {
         /// The chunk.
@@ -174,6 +180,7 @@ impl core::fmt::Display for FormatError {
             }
             MissingChunk { id } => write!(f, "required chunk {id} is missing"),
             Malformed { id, what } => write!(f, "chunk {id} is malformed: {what}"),
+            Stale { what } => f.write_str(what),
             Codec { id, err } => write!(f, "chunk {id}: {err}"),
         }
     }

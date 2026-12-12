@@ -1,4 +1,4 @@
-//! Boats on the water layer (round CW7, docs/03-techniques.md 3.6.2).
+//! Boats on the water layer (round CW7, docs/explanation/techniques.md 3.6.2).
 //!
 //! A boat class's navmesh is its water layer: polygons at the water surface where the water is at least the draft
 //! deep and no solid crosses the waterline band, eroded by the class radius (the shore buffer). Corridors, HPA* and

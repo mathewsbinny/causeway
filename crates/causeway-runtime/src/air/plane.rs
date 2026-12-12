@@ -1,4 +1,4 @@
-//! Fixed-wing planning (docs/03-techniques.md 3.7.1): a coarse route graph on the cruise surface, then
+//! Fixed-wing planning (docs/explanation/techniques.md 3.7.1): a coarse route graph on the cruise surface, then
 //! Dubins-airplane curves between its waypoints checked against the flight floor; take-off and landing on the
 //! baked lanes, air entries, attack runs and loiter patterns.
 //!

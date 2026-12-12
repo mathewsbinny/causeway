@@ -1,16 +1,25 @@
-# 6. On-disk formats, as built (round CW1)
+---
+title: File formats
+type: reference
+audience: developer
+status: current
+owner: nav
+last-reviewed: 2026-12-12
+---
+# File formats
 
-Round CW1, 2026-12-03. The code is `crates/causeway-format`; this page is the spec it implements. Both files are
-little-endian, Z-up, metres. Format version **1.0** for `.cwscene`, **1.5** for `.cwnav` (1.1, round CW3: the `HPA0`
+The code is `crates/causeway-format`; this page is the spec it implements. Both files are
+little-endian, Z-up, metres. Format version **1.0** for `.cwscene`, **1.6** for `.cwnav` (1.1, round CW3: the `HPA0`
 abstract graph, 6.3.4; 1.2, round CW5: the `PTIL` and `BRCH` chunks, 6.3.5 / 6.3.6, and tile-cache payload
 version 2, 6.3.2; 1.3, round CW8: the `AIRF` chunk, 6.3.7, written only for scenes with air classes; 1.4, round
 CW7: the `WATR` chunk, 6.3.8, written only for scenes with boat classes, and coarse cache records in fine heights,
-6.3.2; 1.5, round CW11: the `TACT` tactical layer, 6.3.9, written for scenes with a foot class). Every file is
-written at 1.5; all chunks after `CLAS` are optional, so a reader takes files with any combination of `AIRF`, `WATR`
+6.3.2; 1.5, round CW11: the `TACT` tactical layer, 6.3.9, written for scenes with a foot class; 1.6, round CONC-ALL:
+the `CONC` concealment layer, 6.3.10, in every file, empty with its reason when the scene has no ground cover). Every
+file is written at 1.6; all chunks after `CLAS` are optional, so a reader takes files with any combination of `AIRF`, `WATR`
 and `TACT`. Older readers skip the chunks they do not know, and refuse a 1.4 coarse record's `height_div` as a
 reserved field instead of misreading it.
 
-Design rules (the user's refinements of 2026-12-03):
+Design rules:
 
 1. **Zero-copy loading.** Chunks start at 16-byte boundaries; every record has a fixed little-endian layout with
    no implicit padding, read in place from the (memory-mapped) file. Opening a file validates bounds, checksums and
@@ -148,9 +157,9 @@ layers in range, volumes finite with positive size and known flags.
 | `AIRF` | 6.3.7 | air layer: flight fields, landing spots, lanes, drop zones (written when the scene has air classes; after `HPA0`, before `WATR`) | CW8 (file 1.3) |
 | `WATR` | 6.3.8 | the water layer's settings per boat class, the water bodies, the water transition links (written when the scene has water or boat classes; after `AIRF`, before `TACT`) | CW7 (file 1.4) |
 | `TACT` | 6.3.9 | tactical layer: cover, observer clusters and visibility, perches, lanes, chokes, visibility field (written when the scene has a foot class; after `WATR`, before `META`) | CW11 (file 1.5) |
-| `CONC` | 6.3.10 | concealment grid: 1 m cells of ground height, grass height, coverage and grass view distance; foliage volumes (written when the scene has `GCOV`; after `TACT`, before `META`; optional and additive, so the file stays 1.5) | BOT-17 |
+| `CONC` | 6.3.10 | concealment grid: 1 m cells of ground height, grass height, coverage and grass view distance; foliage volumes (after `TACT`, before `META`; written when the scene has `GCOV` since BOT-17, in every file since 1.6, empty with its reason when the scene has none) | BOT-17, CONC-ALL (file 1.6) |
 | `META` | 6.4.3 | provenance, no clocks | CW1 |
-| `XLNK` | reserved id | multimodal transitions (CW9 needed none: it builds its transition points per request from `WATR`, `AIRF` and the live meshes, doc 03 3.8.1) | CW9 |
+| `XLNK` | reserved id | multimodal transitions (CW9 needed none: it builds its transition points per request from `WATR`, `AIRF` and the live meshes, [techniques](../explanation/techniques.md) 3.8.1) | CW9 |
 
 ### 6.3.1 Navmesh tile payload (`TILE` record, payload version 1)
 
@@ -227,7 +236,7 @@ CW7: a `WaterBlocker` piece, solid for boat classes only, never merged with othe
   Static tiles have no record. **Since file 1.4 (round CW7)** a coarse record keeps the fine heights: `origin_z`
   and the spans are in the rasterising class's cell heights (header `height_div` = the ratio), exact fine duplicates
   dropped; the rebuild quantises them outward exactly as the bake's downsampling, and the climb test and the water
-  layer read the fine heights (docs/03-techniques.md 3.6.2). A boat class's tiles touching a destructible span get
+  layer read the fine heights ([techniques](../explanation/techniques.md) 3.6.2). A boat class's tiles touching a destructible span get
   coarse records the same way (a destroyed pier or bridge changes its water layer).
 - *Payload version 2* (entry version 2; version 1 is still read): the 32-byte header (counts filled in), five u32
   stream lengths, the overflow `SpanPart`s, then five LEB128 streams: (1) counts: spans per column minus the left
@@ -249,8 +258,9 @@ water blockers), `water-1` (`WATR`)). The scene bytes hold the classes and bake 
 so the hash covers scene + settings + baker. The algorithm tag is bumped whenever the baker's output bytes change.
 A scene with air classes (CW8) adds the air tag after the baker version (`... || len64 || "air-1" || len64 || scene
 bytes`); ground-only scenes hash as before, so their goldens did not change. A scene with ground cover (BOT-17)
-then chains the concealment tag: `FNV-1a-128("causeway-conc " || previous hash || len64 || "conc-1")`; scenes
-without ground cover hash (and bake) as before.
+then chains the concealment tag: `FNV-1a-128("causeway-conc\0" || previous hash || len64 || "conc-1")`; since file
+1.6 (round CONC-ALL) every bake chains it, so a 1.6 bake of a scene without ground cover never shares its hash
+with an older bake of it.
 
 ### 6.3.4 Abstract graph (`HPA0`, chunk version 1.0, since file 1.1)
 
@@ -325,7 +335,7 @@ round CW7 every file is written as 1.4 (6.3.8).
 
 The water layer itself is navmesh: each boat class (domain 2) bakes `TILE` records in its own layer, polygons at
 the water surface (area 1 open water, 3 shallow: less than twice the draft deep), so corridors, `HPA0`, the vehicle
-planner and run-time rebuilds treat it like any class (docs/03-techniques.md 3.6.2). `WATR` holds what the tiles do
+planner and run-time rebuilds treat it like any class ([techniques](../explanation/techniques.md) 3.6.2). `WATR` holds what the tiles do
 not. Payload: a 16-byte header (`class_count`, `body_count`, `link_count`, reserved; u32 each), then three sections
 at 16-byte boundaries, padded to 16:
 
@@ -351,7 +361,7 @@ current meshes after destruction (CW9).
 
 ### 6.3.9 Tactical layer (`TACT`, chunk version 1.0, since file 1.5, round CW11)
 
-Baked from the finished world by `causeway_build::tactical` (doc 03, 3.10.2); read in place by
+Baked from the finished world by `causeway_build::tactical` ([techniques](../explanation/techniques.md) 3.10.2); read in place by
 `causeway_runtime::tact::Tactical`. Positions are world millimetres; directions are unit plan vectors times 30000
 (i16).
 
@@ -380,7 +390,7 @@ Validated at open: canonical layout, tiles sorted, every range and stream offset
 (clusters, points, tiles, lanes, chokes) in range, kinds known, reserved fields zero, field blocks of version 1 under
 layer 0. The streams are decoded lazily (`tact::vis_entries`, `dyn_entries`, `sight_entries`).
 
-### 6.3.10 Concealment layer (`CONC`, chunk version 1.0, round BOT-17)
+### 6.3.10 Concealment layer (`CONC`, chunk version 1.0, round BOT-17; in every file since 1.6, round CONC-ALL)
 
 Baked from the scene's `GCOV` by `causeway_build::conc`; read by `causeway_format::conc::ConcView` and handed to
 nemesis by `causeway_nemesis::concealment::concealment_grid` (in the bake's frame or mirrored in y). Per 1 m cell
@@ -394,6 +404,13 @@ Payload: a 16-byte header (`grid_count` = 1, `tile_count`, `volume_count`, `blob
 `GCOV`), and the blob. A tile is 32 x 32 cells of 8 bytes, row-major: `ground_z f32, height_cm u8, density u8`
 (/255), `view_distance_m u8, flags u8` (bit 0: has ground cover), compressed with `CWLZ1`. The meta key
 `conc_report` holds the counts (`conc_cells, conc_tiles, conc_volumes, conc_opaque, conc_no_ground, conc_bytes`).
+
+**Every bake writes it** (since file 1.6, round CONC-ALL). A scene with no ground cover gets an empty layer: the
+canonical empty grid (origin 0, 1 m cells, `cells` 0, no tiles) and the meta key `conc_none`, why: the engine
+adapter's reason when the scene's `META` `ground_cover` starts `none:` (`scene: <reason>`), else what the bake saw
+(no `GCOV` rasters, grass off every heightfield, or rasters with no grass cell). So a missing `CONC` always means a
+stale bake, never "no grass": a 1.6 file without it is refused (`MissingChunk`); an older one opens
+(`NavView::stale_reason`) but `causeway_runtime::World::load` refuses it with `FormatError::Stale`. Re-bake it.
 
 ## 6.4 Shared layouts
 

@@ -1,4 +1,4 @@
-//! causeway's steering (round CW10; docs/03-techniques.md 3.9 and 3.9.1).
+//! causeway's steering (round CW10; docs/explanation/techniques.md 3.9 and 3.9.1).
 //!
 //! - **Infantry** ([`infantry`], [`crowd`]): CW3 paths followed with visibility shortcuts (surface raycasts),
 //!   link traversals by waypoint kind (ladder: hold forward; jump: press jump; breach / door: wait), arrival,

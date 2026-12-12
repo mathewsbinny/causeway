@@ -1,6 +1,6 @@
-//! Helicopter planning (docs/03-techniques.md 3.7.1): A* over (cell, altitude level) on a coarse copy of the flight
-//! floor; string-pulled against the fine floor and smoothed into a centripetal Catmull-Rom spline whose samples stay
-//! on or above the floor.
+//! Helicopter planning (docs/explanation/techniques.md 3.7.1): A* over (cell, altitude level) on a coarse copy of the
+//! flight floor; string-pulled against the fine floor and smoothed into a centripetal Catmull-Rom spline whose samples
+//! stay on or above the floor.
 //!
 //! - **Grid:** blocks of the field's cells about `plan_cell_m` across (8 m), each with the highest floor of its
 //!   cells, so a plan clear of the coarse floor is clear of the fine one.

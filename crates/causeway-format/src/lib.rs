@@ -1,5 +1,5 @@
 //! causeway's on-disk formats: the `.cwscene` source scene (what an engine adapter writes) and the `.cwnav`
-//! navigation world (what the baker writes and the run time loads). The on-disk spec is docs/06-format.md.
+//! navigation world (what the baker writes and the run time loads). The on-disk spec is docs/reference/file-formats.md.
 //!
 //! Properties (round CW1, the user's 2026-12-03 refinements):
 //!

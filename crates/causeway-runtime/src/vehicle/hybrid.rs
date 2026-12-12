@@ -9,10 +9,11 @@
 //! within `htol` headings. At the expansion cap the plan ends at the closed state nearest the goal (least heuristic,
 //! then the earliest). Costs are integers in 1/16 m.
 //!
-//! Added to rsnvhybrid (docs/03-techniques.md 3.6): every `shot_every` expansions within `shot_range` of the goal,
-//! an analytic curve to the exact goal pose (Reeds-Shepp, Dubins for kinds that may not reverse, the pivot curve for
-//! kinds that turn on the spot) is tried; it is accepted when every sample (each quarter cell, plus the body's reach
-//! ahead and behind) has ground within DY of the previous sample, and the plan then ends exactly on the goal pose.
+//! Added to rsnvhybrid (docs/explanation/techniques.md 3.6): every `shot_every` expansions within `shot_range` of the
+//! goal, an analytic curve to the exact goal pose (Reeds-Shepp, Dubins for kinds that may not reverse, the pivot curve
+//! for kinds that turn on the spot) is tried; it is accepted when every sample (each quarter cell, plus the body's
+//! reach ahead and behind) has ground within DY of the previous sample, and the plan then ends exactly on the goal
+//! pose.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};

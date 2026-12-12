@@ -1,4 +1,4 @@
-//! Infantry path following (docs/03-techniques.md 3.9.1): a CW3 [`Path`] followed corner by corner with
+//! Infantry path following (docs/explanation/techniques.md 3.9.1): a CW3 [`Path`] followed corner by corner with
 //! visibility-based shortcuts, link traversals by waypoint kind, arrival, posture from the polygon flags, and
 //! re-plan triggers (stamp, stuck, off path, blocked). Local avoidance is [`crate::orca`]; [`crate::crowd`] runs
 //! both for many agents.
