@@ -1,5 +1,5 @@
-//! The golden ratchet over the corpus bakes (docs/05-plan.md 5.2). Any byte change fails until re-recorded with
-//! `CAUSEWAY_BLESS_REASON="<why>" cargo test -p causeway-build --test goldens`.
+//! The golden ratchet over the corpus bakes (docs/reference/validation-gates.md). Any byte change fails until
+//! re-recorded with `CAUSEWAY_BLESS_REASON="<why>" cargo test -p causeway-build --test goldens`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

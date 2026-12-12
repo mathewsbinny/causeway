@@ -1,5 +1,5 @@
-//! Rasterisation into the tile cache: the first stage of the ground pipeline (docs/03-techniques.md 3.2 step 1,
-//! 3.4). The later stages ([`crate::pipeline`]) read only the cache tiles this writes.
+//! Rasterisation into the tile cache: the first stage of the ground pipeline (docs/explanation/techniques.md 3.2 step
+//! 1, 3.4). The later stages ([`crate::pipeline`]) read only the cache tiles this writes.
 //!
 //! Per tile (with a border of `ceil(r / cs) + 3` cells), every solid triangle is clipped to each cell it covers;
 //! the clipped polygon's height range becomes a span tagged with the destructible part and state that produced it.

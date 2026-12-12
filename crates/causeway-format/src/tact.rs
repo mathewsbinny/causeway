@@ -1,4 +1,5 @@
-//! `TACT`: the tactical layer of a bake (docs/06-format.md 6.3.9, round CW11; docs/03-techniques.md 3.10).
+//! `TACT`: the tactical layer of a bake (docs/reference/file-formats.md 6.3.9, round CW11;
+//! docs/explanation/techniques.md 3.10).
 //!
 //! One chunk for the tactical class (the first foot class): cover points along the navmesh boundary, observer
 //! points (4 m samples and polygon centroids) grouped into clusters, cluster-pair visibility as sparse sets with
@@ -10,8 +11,9 @@
 //! boundaries (offsets computed from the counts, payload padded to 16): tiles ([`TactTile`]), cover points
 //! ([`CoverPoint`]), observer points ([`ObsPoint`]), clusters ([`Cluster`]), the visibility byte stream, the
 //! part-blocked byte stream, perches ([`Perch`]), the sight byte stream, lanes ([`Lane`]), lane points
-//! ([`LanePoint`]), lane references (`u32`), chokes ([`Choke`]) and the visibility field (a tile set, docs/06 6.4.0,
-//! whose records are [`VisBlock`] payloads compressed with `CWLZ1`, keyed by block (layer 0, bx, by)).
+//! ([`LanePoint`]), lane references (`u32`), chokes ([`Choke`]) and the visibility field (a tile set,
+//! docs/reference/file-formats.md 6.4.0, whose records are [`VisBlock`] payloads compressed with `CWLZ1`, keyed by
+//! block (layer 0, bx, by)).
 //!
 //! Byte streams are LEB128 ([`put_uv`], [`Leb`]); their entry layouts are in the docs of [`Cluster`] and [`Perch`].
 
@@ -26,7 +28,8 @@ pub const TACT: ChunkId = ChunkId(*b"TACT");
 pub const VIS_BLOCK_VERSION: u8 = 1;
 /// Cover kind: half cover (0.9 - 1.4 m above the floor).
 pub const COVER_HALF: u8 = 1;
-/// Cover kind: full cover (above 1.4 m; docs/03 3.10 says >= 1.6 m, the 1.4 - 1.6 m band is counted full).
+/// Cover kind: full cover (above 1.4 m; docs/explanation/techniques.md 3.10 says >= 1.6 m, the 1.4 - 1.6 m band is
+/// counted full).
 pub const COVER_FULL: u8 = 2;
 /// Role: sniper.
 pub const ROLE_SNIPER: u8 = 0;

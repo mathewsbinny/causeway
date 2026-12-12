@@ -1,4 +1,4 @@
-//! Lanes and chokes (docs/03-techniques.md 3.10.1, round CW11).
+//! Lanes and chokes (docs/explanation/techniques.md 3.10.1, round CW11).
 //!
 //! **Lanes**: k distinct corridors between two points for one class, by the penalty method over the HPA abstract
 //! graph: find the cheapest abstract route, refine it to polygons and a straight path, then raise the cost of

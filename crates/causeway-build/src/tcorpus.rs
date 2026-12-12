@@ -5,7 +5,7 @@
 //!
 //! | Feature | Where | What it exercises |
 //! |---|---|---|
-//! | ladder tower, 6 x 6 m platform at 10 m with a 0.9 m parapet on two sides | x 17-23, y 64-70 | the sniper perch that must rank first (doc 03 3.10.1) |
+//! | ladder tower, 6 x 6 m platform at 10 m with a 0.9 m parapet on two sides | x 17-23, y 64-70 | the sniper perch that must rank first (docs/explanation/techniques.md 3.10.1) |
 //! | mound, 6 m high, radius 18 m | (110, 64) | a lower perch that must rank below the tower |
 //! | static wall, 2.2 m | x 60-70, y 20 | full cover, a blocked line of sight |
 //! | destructible wall, 2 m (object 500, part 0; state 1 rubble 0.3 m) | x 150-156, y 30 | cover that disappears when breached |

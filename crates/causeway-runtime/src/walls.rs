@@ -1,6 +1,6 @@
 //! Navmesh boundary queries for local steering (round CW10): the wall segments near a point (polygon edges, or parts
-//! of edges, with no connection a mover may take: ORCA's static obstacles, docs/03-techniques.md 3.9), a polygon's
-//! area / flags (posture: crouch-only and prone-only polygons), and the state of breach parts.
+//! of edges, with no connection a mover may take: ORCA's static obstacles, docs/explanation/techniques.md 3.9), a
+//! polygon's area / flags (posture: crouch-only and prone-only polygons), and the state of breach parts.
 //!
 //! Additive to the CW3 queries: nothing here changes a search. Deterministic (candidate order, then edge order).
 

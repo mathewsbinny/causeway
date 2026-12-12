@@ -35,7 +35,9 @@ fn conc_reaches_nemesis_in_both_frames() {
     assert!(prone(-10.0) > 0.85, "{}", prone(-10.0));
     // Past the tall grass, on the short grass at 40 m: its layer draws to 32 m, so nothing hides the target there.
     assert!(prone(10.0) < 0.3, "{}", prone(10.0));
-    // No CONC chunk: no grid.
+    // No ground cover: an empty grid (every bake writes CONC since .cwnav 1.6, round CONC-ALL).
     let (plain, _) = bake(&causeway_build::corpus::stairs().to_bytes(), BakeOptions::default()).expect("bake");
-    assert!(concealment_grid(&plain, ConcFrame::Causeway).expect("open").is_none());
+    let empty = concealment_grid(&plain, ConcFrame::Causeway).expect("open").expect("grid");
+    assert_eq!(empty.cell_count(), 0);
+    assert!(empty.volumes().is_empty());
 }

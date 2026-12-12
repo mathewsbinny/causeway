@@ -1,4 +1,4 @@
-//! Walkable filters, the compact heightfield and erosion (docs/03-techniques.md 3.2 steps 2-3).
+//! Walkable filters, the compact heightfield and erosion (docs/explanation/techniques.md 3.2 steps 2-3).
 //!
 //! Per column the active solid spans are merged (overlapping or touching spans join; the higher top decides the
 //! area and the part, tops within a step keep the more walkable area). Each solid's top is a candidate floor up to
