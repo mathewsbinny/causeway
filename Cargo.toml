@@ -24,11 +24,11 @@ causeway-build = { path = "crates/causeway-build" }
 # causeway (docs/explanation/integration.md 2.1). nemesis has no external dependencies. For local development against a
 # sibling `../nemesis` checkout, put a `[patch."https://github.com/mathewsbinny/nemesis.git"]` table in a gitignored
 # `.cargo/config.toml` (README); never commit the lock file written under such a patch.
-nemesis-proto = { git = "https://github.com/mathewsbinny/nemesis.git", rev = "5ac6a054085a74bf7f5095cefeb4e26d8e3c8026" }
-nemesis-core = { git = "https://github.com/mathewsbinny/nemesis.git", rev = "5ac6a054085a74bf7f5095cefeb4e26d8e3c8026" }
-nemesis-nav = { git = "https://github.com/mathewsbinny/nemesis.git", rev = "5ac6a054085a74bf7f5095cefeb4e26d8e3c8026" }
-nemesis-ai = { git = "https://github.com/mathewsbinny/nemesis.git", rev = "5ac6a054085a74bf7f5095cefeb4e26d8e3c8026" }
-nemesis-sim = { git = "https://github.com/mathewsbinny/nemesis.git", rev = "5ac6a054085a74bf7f5095cefeb4e26d8e3c8026" }
+nemesis-proto = { git = "https://github.com/mathewsbinny/nemesis.git", rev = "134efedfbe1bb3f062101e31af30b4743bd5c54b" }
+nemesis-core = { git = "https://github.com/mathewsbinny/nemesis.git", rev = "134efedfbe1bb3f062101e31af30b4743bd5c54b" }
+nemesis-nav = { git = "https://github.com/mathewsbinny/nemesis.git", rev = "134efedfbe1bb3f062101e31af30b4743bd5c54b" }
+nemesis-ai = { git = "https://github.com/mathewsbinny/nemesis.git", rev = "134efedfbe1bb3f062101e31af30b4743bd5c54b" }
+nemesis-sim = { git = "https://github.com/mathewsbinny/nemesis.git", rev = "134efedfbe1bb3f062101e31af30b4743bd5c54b" }
 # The only external dependency allowed in the workspace (docs/05-plan.md 5.6, decision 6): causeway-build only,
 # behind its `parallel` feature, producing the same bytes as the single-threaded path.
 rayon = "=1.12.0"

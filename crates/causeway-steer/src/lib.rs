@@ -120,7 +120,7 @@ mod tests {
         let p = PurePursuit { lookahead: 5.0, wheelbase: 2.5 };
         assert_eq!(p.curvature([0.0, 0.0]), 0.0);
         assert!((p.curvature([3.0, 4.0]) - 0.32).abs() < 1e-6);
-        assert!((p.steer_angle([3.0, 4.0]) - 0.8f32.atan()).abs() < 1e-6);
+        assert!((p.steer_angle([3.0, 4.0]) - (causeway_runtime::vehicle::fmath::atan(0.8) as f32)).abs() < 1e-6);
         // A neighbour straight ahead, coming closer: the agent turns away.
         let other = AgentKinematics { pos: [1.5, 0.05, 0.0], vel: [-1.0, 0.0, 0.0], radius: 0.4, max_speed: 2.0 };
         let me = AgentKinematics { radius: 0.4, vel: [1.0, 0.0, 0.0], ..me };

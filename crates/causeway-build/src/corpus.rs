@@ -434,13 +434,24 @@ pub fn shore() -> Scene {
     b.scene
 }
 
+/// `sin x` for the synthetic terrains, from the deterministic [`causeway_runtime::vehicle::fmath`] (the platform's
+/// `f32::sin` rounds differently on i686 and x86_64, and a scene must be the same on both).
+pub fn sin32(x: f32) -> f32 {
+    causeway_runtime::vehicle::fmath::sin(f64::from(x)) as f32
+}
+
+/// `cos x`, as [`sin32`].
+pub fn cos32(x: f32) -> f32 {
+    causeway_runtime::vehicle::fmath::cos(f64::from(x)) as f32
+}
+
 /// A large synthetic field for benchmarks (not part of [`NAMES`]): `size` metres square of rolling terrain (2 m
 /// samples) with deterministic pseudo-random buildings (4-14 m boxes, 3-9 m tall, some hollow with a door gap)
 /// and long walls, from `seed`.
 pub fn grid_scene(size: f32, seed: u64) -> Scene {
     let mut b = SceneBuilder::new("grid");
     let n = (size / 2.0) as u32 + 1;
-    let h = |x: f32, y: f32| 1.5 * (x * 0.031).sin() * (y * 0.027).cos() + 0.004 * x;
+    let h = |x: f32, y: f32| 1.5 * sin32(x * 0.031) * cos32(y * 0.027) + 0.004 * x;
     b.add_heightfield([0.0, 0.0], n, n, 2.0, h);
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut rnd = move || {
