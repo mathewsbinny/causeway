@@ -1,6 +1,6 @@
 //! The flight field of one air class: the highest solid per cell (exact: every triangle clipped to the cell's
 //! square, the clipped polygon's highest corner), grown by the clearance radius and raised by the vertical
-//! clearance into the flight floor (docs/03-techniques.md 3.7.1).
+//! clearance into the flight floor (docs/explanation/techniques.md 3.7.1).
 //!
 //! Deterministic: every height is computed in f64 from the scene's f32 values with + - x / only and quantised up
 //! (`ceil`) to the class's height step; tiles are independent (computed in parallel, merged in tile order); the

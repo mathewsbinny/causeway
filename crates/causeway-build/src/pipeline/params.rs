@@ -1,13 +1,13 @@
-//! Per-class pipeline settings in cells, derived from an [`AgentClass`] (docs/03-techniques.md 3.1 / 3.2).
+//! Per-class pipeline settings in cells, derived from an [`AgentClass`] (docs/explanation/techniques.md 3.1 / 3.2).
 
 use causeway_format::common::{AgentClass, Domain};
 
 use crate::raster::det_cos;
 
-/// Prone clearance of foot classes, mm (docs/03-techniques.md 3.1: 0.6 m [E]). `AgentClass` has no prone field;
-/// a foot class with a crouch height gets prone areas too.
+/// Prone clearance of foot classes, mm (docs/explanation/techniques.md 3.1: 0.6 m [E]). `AgentClass` has no prone
+/// field; a foot class with a crouch height gets prone areas too.
 pub const PRONE_HEIGHT_MM: u32 = 600;
-/// Minimum island area of foot classes, mm^2 (docs/03-techniques.md 3.2: 8 m^2).
+/// Minimum island area of foot classes, mm^2 (docs/explanation/techniques.md 3.2: 8 m^2).
 pub const MIN_REGION_FOOT_MM2: u64 = 8_000_000;
 /// Minimum island area of vehicle classes, mm^2 (20 m^2).
 pub const MIN_REGION_VEHICLE_MM2: u64 = 20_000_000;
@@ -78,7 +78,7 @@ pub struct ClassParams {
 /// Waterline band above the surface when a boat class has no height, mm (BF1943 seanav's `BAND_ABOVE`, 2 m).
 pub const BAND_ABOVE_DEFAULT_MM: u32 = 2000;
 
-/// A boat class's water-layer settings, in the rasterising class's cell heights (docs/03-techniques.md 3.6.2).
+/// A boat class's water-layer settings, in the rasterising class's cell heights (docs/explanation/techniques.md 3.6.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WaterParams {
     /// Draft: water at least this deep is navigable (ceil).

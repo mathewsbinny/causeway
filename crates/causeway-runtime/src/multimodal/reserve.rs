@@ -1,5 +1,5 @@
-//! Seat reservations (docs/03-techniques.md 3.8): `reserve(vehicle, seat, agent, until)`; a plan through a seat
-//! another agent holds is not made, and deterministic arbitration decides who gets a contested seat.
+//! Seat reservations (docs/explanation/techniques.md 3.8): `reserve(vehicle, seat, agent, until)`; a plan through a
+//! seat another agent holds is not made, and deterministic arbitration decides who gets a contested seat.
 //!
 //! - Every seat is exclusive (the driver's or pilot's, gunners', passengers'); an agent holds at most one seat: a new
 //!   reservation releases its others.

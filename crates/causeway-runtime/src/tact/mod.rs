@@ -1,5 +1,5 @@
-//! The tactical layer at run time (round CW11, docs/03-techniques.md 3.10): what the baker stored in `TACT`, read
-//! in place, plus the queries nemesis's cover, perch, flank, targeting and support logic asks.
+//! The tactical layer at run time (round CW11, docs/explanation/techniques.md 3.10): what the baker stored in `TACT`,
+//! read in place, plus the queries nemesis's cover, perch, flank, targeting and support logic asks.
 //!
 //! - **Line of sight** ([`Tactical::visible`]): exact rays through the part-tagged visibility field
 //!   ([`vfield`]) under the world's current part states.

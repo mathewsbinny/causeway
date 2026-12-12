@@ -1,4 +1,5 @@
-//! `.cwscene`: the source scene an engine adapter writes and the baker reads (docs/06-format.md, section 2).
+//! `.cwscene`: the source scene an engine adapter writes and the baker reads (docs/reference/file-formats.md, section
+//! 2).
 //!
 //! Z-up metres, float coordinates exactly as the adapter wrote them. Chunks (canonical order): `CLAS`, `VERT`,
 //! `TRIS`, `PIEC`, `HFLD`, `WATR`, `LINK`, `XSIT`, `SEED`, `PART`, `GCOV` (round BOT-17: ground cover, written only

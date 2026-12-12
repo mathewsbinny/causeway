@@ -138,7 +138,8 @@ impl WorldDiff {
     }
 }
 
-/// Compare every navmesh tile of a world with a fresh bake (the destruction gate of docs/05-plan.md 5.2).
+/// Compare every navmesh tile of a world with a fresh bake (the destruction gate of
+/// docs/reference/validation-gates.md).
 pub fn compare_world(w: &causeway_runtime::World<'_>, fresh: &causeway_format::NavView<'_>) -> WorldDiff {
     use causeway_format::nav::LinkKind;
     use std::collections::BTreeSet;

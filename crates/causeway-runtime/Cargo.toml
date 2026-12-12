@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# Run-time crate: linked into the 32-bit game host; no external dependencies (docs/02-integration.md 2.3).
+# Run-time crate: linked into the 32-bit game host; no external dependencies (docs/explanation/integration.md 2.3).
 [dependencies]
 causeway-format.workspace = true
 
