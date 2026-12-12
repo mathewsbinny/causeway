@@ -156,6 +156,7 @@ pub fn wrap_2pi(a: f64) -> f64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "the tests compare against the platform functions")]
 mod tests {
     use super::*;
 
