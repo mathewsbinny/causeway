@@ -183,6 +183,30 @@ pub struct CausewayNav {
     events_applied: u64,
     tiles_rebuilt: u64,
     plans_made: u64,
+    /// Each agent's last plan that failed with `NoPath` or `OffMesh` (round BOT-PERF-0), by agent id, with its
+    /// request: the same request on the same world fails the same way, so it is answered from here.
+    failed: BTreeMap<u32, (FailKey, PlanError)>,
+    failures_reused: u64,
+}
+
+/// Everything whether a multimodal plan is found depends on (round BOT-PERF-0). The planner is deterministic, and
+/// whether it finds a path depends only on where the request starts and ends and what is reachable: the costs (time,
+/// the danger overlay) order the search but never close an edge. So a request equal in every field below on an
+/// unchanged world (epoch and version) ends in `NoPath` again after expanding every reachable node (MP_012GR: 10,661
+/// expansions, about 110 ms on i686, retried every second by each stuck bot), or in `OffMesh` again after the same
+/// snaps and swim searches. The clock is part of the key only while a seat is held: a holder's arrival time against
+/// `max_wait_s` can close a ride. `WorkLimit` is never kept.
+#[derive(Clone, Debug, PartialEq)]
+struct FailKey {
+    epoch: u64,
+    version: u64,
+    agent: Agent,
+    start: Start,
+    goal: [f64; 3],
+    vehicles: Vec<Vehicle>,
+    holders: Vec<(u32, u8, causeway_runtime::multimodal::reserve::Claim)>,
+    now_ms: Option<u64>,
+    options: MmOptions,
 }
 
 impl std::fmt::Debug for CausewayNav {
@@ -251,6 +275,8 @@ impl CausewayNav {
             events_applied: 0,
             tiles_rebuilt: 0,
             plans_made: 0,
+            failed: BTreeMap::new(),
+            failures_reused: 0,
         })
     }
 
@@ -310,6 +336,12 @@ impl CausewayNav {
             version: self.version,
             pending: self.world.pending_rebuilds(),
         }
+    }
+
+    /// Plans answered `NoPath` or `OffMesh` from the agent's earlier identical request (round BOT-PERF-0), without
+    /// a search.
+    pub fn failures_reused(&self) -> u64 {
+        self.failures_reused
     }
 
     fn ms(&self, t: Tick) -> u64 {
@@ -561,17 +593,55 @@ impl NavWorld for CausewayNav {
         {
             goal = [f64::from(n.pos[0]), f64::from(n.pos[1]), f64::from(n.pos[2])];
         }
-        let creq = PlanRequest { agent, start, goal, now_ms: self.now_ms, vehicles, options: self.opts.mm.clone() };
         // A new plan replaces the agent's earlier ones (and their seat claims).
         self.release_agent_plans(agent_id);
+        // The seats held by others as the planner will read them (after this agent's own claims went).
+        let mut holders = Vec::new();
+        for v in &vehicles {
+            for seat in &v.seats {
+                if let Some(c) = self.reservations.holder(v.id, seat.index, self.now_ms) {
+                    holders.push((v.id, seat.index, c));
+                }
+            }
+        }
+        let key = FailKey {
+            epoch: self.world.epoch(),
+            version: self.version,
+            agent,
+            start,
+            goal,
+            now_ms: (!holders.is_empty()).then_some(self.now_ms),
+            holders,
+            vehicles,
+            options: self.opts.mm.clone(),
+        };
+        if let Some((k, e)) = self.failed.get(&agent_id)
+            && *k == key
+        {
+            self.failures_reused += 1;
+            return Err(*e);
+        }
+        self.failed.remove(&agent_id);
+        let creq = PlanRequest {
+            agent,
+            start,
+            goal,
+            now_ms: self.now_ms,
+            vehicles: key.vehicles.clone(),
+            options: key.options.clone(),
+        };
         let danger = OverlayDanger(cost);
         let env = MmEnv::new(&self.air, &danger);
         let plan = MmPlanner::new(&self.world, &env, &self.reservations, creq)
             .and_then(|mut p| p.run(&self.world))
-            .map_err(|e| match e {
-                MmError::UnknownClass | MmError::OffMesh => PlanError::OffMesh,
-                MmError::NoPath => PlanError::NoPath,
-                MmError::WorkLimit => PlanError::WorkLimit,
+            .map_err(|e| {
+                let e = match e {
+                    MmError::UnknownClass | MmError::OffMesh => PlanError::OffMesh,
+                    MmError::NoPath => PlanError::NoPath,
+                    MmError::WorkLimit => return PlanError::WorkLimit,
+                };
+                self.failed.insert(agent_id, (key, e));
+                e
             })?;
         // A refused claim leaves the plan usable: `check_plan` reports the lost seat and the executor replans.
         let _ = plan.reserve(&mut self.reservations, agent_id, self.now_ms);
