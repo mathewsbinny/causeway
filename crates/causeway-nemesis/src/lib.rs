@@ -36,7 +36,7 @@ use causeway_format::tact::{COVER_FULL, COVER_HALF, ROLE_AT, ROLE_MG, ROLE_SNIPE
 use causeway_runtime::multimodal::refine::actions_of;
 use causeway_runtime::multimodal::{
     Action, Agent, AirSet, Danger, Geometry, Leg, LegRefiner, MmEnv, MmError, MmOptions, MmPlan, MmPlanner, Mode,
-    PlanRequest, Replan, Reservations, SeatInfo, SeatRole as CwSeatRole, Start, Vehicle, VehicleKind,
+    PlanRequest, ReachKey, Replan, Reservations, SeatInfo, SeatRole as CwSeatRole, Start, Vehicle, VehicleKind,
 };
 use causeway_runtime::tact::{CROUCH, CoverQuery, Tactical, VantageQuery};
 use causeway_runtime::{
@@ -183,30 +183,49 @@ pub struct CausewayNav {
     events_applied: u64,
     tiles_rebuilt: u64,
     plans_made: u64,
-    /// Each agent's last plan that failed with `NoPath` or `OffMesh` (round BOT-PERF-0), by agent id, with its
-    /// request: the same request on the same world fails the same way, so it is answered from here.
-    failed: BTreeMap<u32, (FailKey, PlanError)>,
+    /// Each agent's last plan that failed with `NoPath` or `OffMesh` (round BOT-PERF-0), by agent id: the same
+    /// request on the same world fails the same way, so it is answered from here.
+    failed: BTreeMap<u32, Failed>,
     failures_reused: u64,
+    failures_fresh: u64,
 }
 
-/// Everything whether a multimodal plan is found depends on (round BOT-PERF-0). The planner is deterministic, and
-/// whether it finds a path depends only on where the request starts and ends and what is reachable: the costs (time,
-/// the danger overlay) order the search but never close an edge. So a request equal in every field below on an
-/// unchanged world (epoch and version) ends in `NoPath` again after expanding every reachable node (MP_012GR: 10,661
-/// expansions, about 110 ms on i686, retried every second by each stuck bot), or in `OffMesh` again after the same
-/// snaps and swim searches. The clock is part of the key only while a seat is held: a holder's arrival time against
-/// `max_wait_s` can close a ride. `WorkLimit` is never kept.
+/// An agent's last failed plan (rounds BOT-PERF-0, BOT-PERF-0b).
+///
+/// - `NoPath` is keyed on the set-up planner's [`ReachKey`] (the graph the search walks: start, goal, board and stop
+///   points by polygon, the usable vehicles and their seats; see [`MmPlanner::reach_key`] for why it decides the
+///   outcome) plus the bridge's version. Round BOT-PERF-0 keyed the raw request (float start and goal, every live
+///   vehicle's pose), which a bot's millimetre jitter or any vehicle moving anywhere on the map broke in live play
+///   (review BOT-PERF-0 S1); the set-up the key needs is cheap next to the ~110 ms search it saves.
+/// - `OffMesh` from a start on foot, swimming or falling is decided in the planner's set-up by the goal's snap and
+///   the start's own snaps, swims and falls alone: vehicles only add points after those and never fail (an in-vehicle
+///   start reads its vehicle, so it is not kept). Its key is the world, the agent, the start, the goal and the
+///   options other than the time weights (which only price vehicles).
+#[derive(Clone, Debug)]
+enum Failed {
+    NoPath { version: u64, key: ReachKey },
+    OffMesh(Box<OffKey>),
+}
+
 #[derive(Clone, Debug, PartialEq)]
-struct FailKey {
+struct OffKey {
     epoch: u64,
     version: u64,
     agent: Agent,
     start: Start,
     goal: [f64; 3],
-    vehicles: Vec<Vehicle>,
-    holders: Vec<(u32, u8, causeway_runtime::multimodal::reserve::Claim)>,
-    now_ms: Option<u64>,
+    /// The options with `class_time_permille` and `vehicle_time_permille` emptied.
     options: MmOptions,
+}
+
+/// `a` equals `b` but for the time weights (they only price vehicle time, BOT-45 / BOT-45b).
+fn options_eq_unweighted(a: &mut MmOptions, b: &MmOptions) -> bool {
+    let c = std::mem::take(&mut a.class_time_permille);
+    let v = std::mem::take(&mut a.vehicle_time_permille);
+    let eq = *a == *b;
+    a.class_time_permille = c;
+    a.vehicle_time_permille = v;
+    eq
 }
 
 impl std::fmt::Debug for CausewayNav {
@@ -234,6 +253,10 @@ pub struct BridgeCounters {
     pub version: u64,
     /// Tiles queued for a rebuild (budgeted rebuilds: not yet swapped in).
     pub pending: usize,
+    /// Failed plans answered from the agent's earlier identical one, without a search (round BOT-PERF-0b).
+    pub failures_reused: u64,
+    /// Failed plans that ran their search (round BOT-PERF-0b).
+    pub failures_fresh: u64,
 }
 
 impl CausewayNav {
@@ -277,6 +300,7 @@ impl CausewayNav {
             plans_made: 0,
             failed: BTreeMap::new(),
             failures_reused: 0,
+            failures_fresh: 0,
         })
     }
 
@@ -335,13 +359,20 @@ impl CausewayNav {
             tiles_rebuilt: self.tiles_rebuilt,
             version: self.version,
             pending: self.world.pending_rebuilds(),
+            failures_reused: self.failures_reused,
+            failures_fresh: self.failures_fresh,
         }
     }
 
     /// Plans answered `NoPath` or `OffMesh` from the agent's earlier identical request (round BOT-PERF-0), without
-    /// a search.
+    /// a search: the memo's hits.
     pub fn failures_reused(&self) -> u64 {
         self.failures_reused
+    }
+
+    /// Plans that ended in `NoPath` or `OffMesh` after a search (round BOT-PERF-0b): the memo's misses.
+    pub fn failures_fresh(&self) -> u64 {
+        self.failures_fresh
     }
 
     fn ms(&self, t: Tick) -> u64 {
@@ -595,54 +626,70 @@ impl NavWorld for CausewayNav {
         }
         // A new plan replaces the agent's earlier ones (and their seat claims).
         self.release_agent_plans(agent_id);
-        // The seats held by others as the planner will read them (after this agent's own claims went).
-        let mut holders = Vec::new();
-        for v in &vehicles {
-            for seat in &v.seats {
-                if let Some(c) = self.reservations.holder(v.id, seat.index, self.now_ms) {
-                    holders.push((v.id, seat.index, c));
-                }
-            }
-        }
-        let key = FailKey {
-            epoch: self.world.epoch(),
-            version: self.version,
-            agent,
-            start,
-            goal,
-            now_ms: (!holders.is_empty()).then_some(self.now_ms),
-            holders,
-            vehicles,
-            options: self.opts.mm.clone(),
-        };
-        if let Some((k, e)) = self.failed.get(&agent_id)
-            && *k == key
+        let epoch = self.world.epoch();
+        let version = self.version;
+        let off_keyed = !matches!(start, Start::InVehicle { .. });
+        if off_keyed
+            && let Some(Failed::OffMesh(k)) = self.failed.get(&agent_id)
+            && k.epoch == epoch
+            && k.version == version
+            && k.agent == agent
+            && k.start == start
+            && k.goal == goal
+            && options_eq_unweighted(&mut self.opts.mm, &k.options)
         {
             self.failures_reused += 1;
-            return Err(*e);
+            return Err(PlanError::OffMesh);
         }
-        self.failed.remove(&agent_id);
-        let creq = PlanRequest {
-            agent,
-            start,
-            goal,
-            now_ms: self.now_ms,
-            vehicles: key.vehicles.clone(),
-            options: key.options.clone(),
-        };
+        let creq = PlanRequest { agent, start, goal, now_ms: self.now_ms, vehicles, options: self.opts.mm.clone() };
         let danger = OverlayDanger(cost);
         let env = MmEnv::new(&self.air, &danger);
-        let plan = MmPlanner::new(&self.world, &env, &self.reservations, creq)
-            .and_then(|mut p| p.run(&self.world))
-            .map_err(|e| {
+        let mut planner = match MmPlanner::new(&self.world, &env, &self.reservations, creq) {
+            Ok(p) => p,
+            Err(e) => {
                 let e = match e {
                     MmError::UnknownClass | MmError::OffMesh => PlanError::OffMesh,
                     MmError::NoPath => PlanError::NoPath,
-                    MmError::WorkLimit => return PlanError::WorkLimit,
+                    MmError::WorkLimit => PlanError::WorkLimit,
                 };
-                self.failed.insert(agent_id, (key, e));
-                e
-            })?;
+                self.failures_fresh += 1;
+                if e == PlanError::OffMesh && off_keyed {
+                    let mut options = self.opts.mm.clone();
+                    options.class_time_permille.clear();
+                    options.vehicle_time_permille.clear();
+                    let k = OffKey { epoch, version, agent, start, goal, options };
+                    self.failed.insert(agent_id, Failed::OffMesh(Box::new(k)));
+                } else {
+                    self.failed.remove(&agent_id);
+                }
+                return Err(e);
+            }
+        };
+        let reach = planner.reach_key();
+        if let (Some(r), Some(Failed::NoPath { version: v, key })) = (&reach, self.failed.get(&agent_id))
+            && *v == version
+            && key == r
+        {
+            self.failures_reused += 1;
+            return Err(PlanError::NoPath);
+        }
+        self.failed.remove(&agent_id);
+        let plan = match planner.run(&self.world) {
+            Ok(p) => p,
+            Err(MmError::WorkLimit) => return Err(PlanError::WorkLimit),
+            Err(e) => {
+                self.failures_fresh += 1;
+                if e == MmError::NoPath
+                    && let Some(key) = reach
+                {
+                    self.failed.insert(agent_id, Failed::NoPath { version, key });
+                }
+                return Err(match e {
+                    MmError::NoPath => PlanError::NoPath,
+                    _ => PlanError::OffMesh,
+                });
+            }
+        };
         // A refused claim leaves the plan usable: `check_plan` reports the lost seat and the executor replans.
         let _ = plan.reserve(&mut self.reservations, agent_id, self.now_ms);
         let id = self.next_plan;

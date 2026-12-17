@@ -296,6 +296,15 @@ struct TransRec {
     seat: Option<(u8, SeatRole)>,
 }
 
+/// What a set-up planner's search can still end in (round BOT-PERF-0b): the graph it walks, without the positions
+/// and times that only price it. See [`MmPlanner::reach_key`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReachKey {
+    epoch: u64,
+    max_work: u64,
+    words: Vec<u32>,
+}
+
 /// A time-sliced multimodal plan request: create it, then call [`MmPlanner::step`] with a work budget until it returns
 /// a plan. The world may change between steps (the search then starts again).
 pub struct MmPlanner<'e> {
@@ -428,6 +437,71 @@ impl<'e> MmPlanner<'e> {
         };
         p.init(world)?;
         Ok(p)
+    }
+
+    /// The planner's reachability key, right after [`Self::new`] (round BOT-PERF-0b): two planners with equal keys
+    /// on the same world find a plan or end in `NoPath` (or `WorkLimit`) alike, so a host may answer a repeated
+    /// `NoPath` from an earlier one without searching again. `None` when this planner's outcome also depends on
+    /// times the key leaves out.
+    ///
+    /// Why the key holds, edge by edge of [`Self::expand`]:
+    /// - Set-up (`init`) is the only code that reads the request's positions, vehicles, holders and the goal: it
+    ///   snaps them to polygons and turns them into transition points, board, stop and flight points. The key is
+    ///   that result: each point's layer, polygon, role (target, goal, start mode, board / own point / stop of which
+    ///   vehicle) and each usable vehicle's mode, layer, seats and flights, by polygon. A bot moved a few millimetres
+    ///   inside its polygon, or a vehicle nobody of the agent's team may use moving anywhere, gives the same key.
+    /// - Walking and driving edges (abstract graph, tile attachments, `end_cost`) exist by polygon and area cost
+    ///   (`AreaCosts::poly`), both world data under `World::epoch`; positions only price them.
+    /// - Danger and time weights price edges, they never drop one: the search closes every reachable node before it
+    ///   reports `NoPath`, and the work that takes does not depend on the order, so `max_work` is keyed too.
+    /// - The one edge a time can close is boarding a passenger seat whose driver is not seated yet: it is kept only
+    ///   while the wait for the driver's ETA is within `max_wait_s` of the arrival, and the arrival time follows the
+    ///   cost order (review BOT-PERF-0 N1). When every such driver is due within `max_wait_s` of now, the wait is
+    ///   within it for any arrival (arrival >= now) and the edge is always there; otherwise `None`.
+    pub fn reach_key(&self) -> Option<ReachKey> {
+        let max_wait = ms(self.opts().max_wait_s);
+        let now = self.req.now_ms;
+        let mut w: Vec<u32> = Vec::with_capacity(8 + 8 * self.pts.len() + 8 * self.vehs.len());
+        let opt = |x: Option<u32>| x.unwrap_or(u32::MAX);
+        w.push(self.layers.len() as u32);
+        for l in &self.layers {
+            w.extend([l.ci as u32, u32::from(l.class.0), u32::from(l.hpa)]);
+        }
+        w.extend([self.pts.len() as u32, self.goal_pt]);
+        for p in &self.pts {
+            let flags = u32::from(p.target) | (u32::from(p.goal) << 1);
+            w.extend([
+                p.layer.map_or(u32::MAX, u32::from),
+                p.gid,
+                flags,
+                opt(p.board.map(u32::from)),
+                opt(p.at.map(u32::from)),
+                opt(p.alight.map(|a| a.0)),
+                opt(p.start.as_ref().map(|s| u32::from(s.0))),
+            ]);
+        }
+        w.push(self.vehs.len() as u32);
+        for v in &self.vehs {
+            let ride = match (v.ride_seat, v.driver_ready) {
+                (Some(_), Some(ready)) => {
+                    if ready.saturating_sub(now) > max_wait {
+                        return None;
+                    }
+                    1
+                }
+                _ => 0,
+            };
+            w.extend([
+                v.mode.index() as u32,
+                v.layer.map_or(u32::MAX, u32::from),
+                u32::from(v.drive_seat.is_some()) | (ride << 1) | (u32::from(v.seated.is_some()) << 2),
+                opt(v.at_pt),
+                opt(v.board_pt),
+                v.hops.len() as u32,
+            ]);
+            w.extend(v.hops.iter().map(|h| h.foot));
+        }
+        Some(ReachKey { epoch: self.epoch, max_work: self.opts().max_work, words: w })
     }
 
     fn opts(&self) -> &MmOptions {

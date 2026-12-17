@@ -47,7 +47,7 @@ pub use danger::{Danger, ExposureDanger, ModeExposure, NoDanger, Zone, ZoneDange
 pub use env::{AirSet, MmEnv};
 pub use refine::LegRefiner;
 pub use reserve::{Claim, Denied, Lost, Reservations, Token};
-pub use search::MmPlanner;
+pub use search::{MmPlanner, ReachKey};
 
 use causeway_format::TileKey;
 
