@@ -1,23 +1,22 @@
 //! Round CW12: nemesis bots on causeway worlds, headless (docs/reference/validation-gates.md). Each scenario runs
-//! nemesis's `TacticalAgentManager` with a [`CausewayNav`] bridge against the kinematic host in `arena`, records a
-//! replay, sends it through the binary format and verifies it against a fresh manager and bridge (the replay alone must
-//! reproduce the run: navigation events and seat changes travel in it), and checks the final state hash and the
-//! measured numbers against goldens/nemesis.txt (re-record with `CAUSEWAY_BLESS_REASON`).
+//! nemesis's `TacticalAgentManager` with a [`CausewayNav`] bridge against the kinematic host
+//! (`causeway_nemesis::sim::Arena`), records a replay, sends it through the binary format and verifies it against a
+//! fresh manager and bridge (the replay alone must reproduce the run: navigation events and seat changes travel in
+//! it), and checks the final state hash and the measured numbers against goldens/nemesis.txt (re-record with
+//! `CAUSEWAY_BLESS_REASON`).
 //!
 //! Synthetic scenes only (`corpus`, `mcorpus`, `acorpus`, `tcorpus`).
-
-mod arena;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use arena::Arena;
 use causeway_build::acorpus::{self, HELI, PLANE};
 use causeway_build::golden::Goldens;
 use causeway_build::rebuild::Rebuilder;
 use causeway_build::tcorpus::{self, DOORS};
 use causeway_build::{BakeOptions, bake, corpus, mcorpus};
+use causeway_nemesis::sim::Arena;
 use causeway_nemesis::{BridgeOptions, CausewayNav, VehicleTemplate};
 use causeway_runtime::air::{HeliSpec, PlaneSpec};
 use causeway_runtime::multimodal::{SeatInfo, SeatRole, VehicleKind};
@@ -56,6 +55,12 @@ fn wall() -> &'static [u8] {
 fn tactics() -> &'static [u8] {
     static NAV: OnceLock<Vec<u8>> = OnceLock::new();
     baked(&NAV, tcorpus::tactics)
+}
+
+/// The kinematic host over `bytes`, rebuilding its own world after destruction (CW12's host).
+fn host(bytes: &'static [u8]) -> Arena {
+    let classes = World::load(bytes).expect("world").classes().to_vec();
+    Arena::new(bytes, INF).expect("arena world").with_rebuilder(Box::new(Rebuilder::new(&classes)))
 }
 
 fn seat(index: u8, role: SeatRole, entry: [f64; 3], parachute: bool, radius: f64) -> SeatInfo {
@@ -309,7 +314,7 @@ fn valley_bounds() -> Aabb {
 const COAST_GOAL: Vec3 = Vec3 { x: 220.0, y: 150.0, z: 2.0 };
 
 fn jeep_scenario() -> Scenario {
-    let mut arena = Arena::new(coast(), INF);
+    let mut arena = host(coast());
     let bot = arena.soldier(TEAM, Vec3::new(20.0, 150.0, 2.0));
     let car = arena.vehicle(TEAM, Vec3::new(30.0, 150.0, 2.0), jeep());
     let mut mgr = manager(coast(), coast_bounds(), false, &arena, &[car]);
@@ -361,7 +366,7 @@ fn walk_to_jeep_drive_dismount() {
 const BEACH_GOAL: Vec3 = Vec3 { x: 220.0, y: 60.0, z: 1.2 };
 
 fn boat_scenario() -> Scenario {
-    let mut arena = Arena::new(coast(), INF);
+    let mut arena = host(coast());
     let bot = arena.soldier(TEAM, Vec3::new(20.0, 60.0, 1.2));
     let rhib = arena.vehicle(TEAM, Vec3::new(24.0, 33.0, 0.0), boat());
     let mut mgr = manager(coast(), coast_bounds(), false, &arena, &[rhib]);
@@ -416,7 +421,7 @@ fn valley_goal() -> Vec3 {
 }
 
 fn heli_scenario() -> Scenario {
-    let mut arena = Arena::new(valley(), INF);
+    let mut arena = host(valley());
     let bot = arena.soldier(TEAM, Vec3::new(80.0, 75.0, 2.5));
     let pilot = arena.dummy(TEAM, Vec3::new(60.0, 60.0, 2.8));
     let chopper = arena.vehicle(TEAM, Vec3::new(60.0, 60.0, 2.8), heli());
@@ -482,7 +487,7 @@ fn helicopter_pickup() {
 const WALL_GOAL: Vec3 = Vec3 { x: 13.5, y: 22.0, z: 0.0 };
 
 fn wall_scenario(breach_at: Option<u64>) -> Scenario {
-    let mut arena = Arena::new(wall(), INF);
+    let mut arena = host(wall());
     let bot = arena.soldier(TEAM, Vec3::new(13.5, 8.0, 0.0));
     if let Some(t) = breach_at {
         // Wall segment 1 (x 12-15) falls to rubble.
@@ -538,7 +543,7 @@ fn breach_a_wall() {
 // --- 5. Parachute onto an objective (the bot flies the plane and jumps) -------------------------------------------
 
 fn plane_scenario() -> Scenario {
-    let mut arena = Arena::new(valley(), INF);
+    let mut arena = host(valley());
     let bot = arena.soldier(TEAM, Vec3::new(60.0, 325.0, 2.0));
     let aircraft = arena.vehicle(TEAM, Vec3::new(50.0, 340.0, 2.1), plane());
     let mut mgr = manager(valley(), valley_bounds(), false, &arena, &[aircraft]);
@@ -600,7 +605,7 @@ fn parachute_onto_objective() {
 const T_OBJECTIVE: Vec3 = Vec3 { x: 230.0, y: 40.0, z: 0.0 };
 
 fn squads_scenario(squads: usize, lanes: bool) -> Scenario {
-    let mut arena = Arena::new(tactics(), INF);
+    let mut arena = host(tactics());
     let mut bots = Vec::new();
     for s in 0..squads {
         for k in 0..2 {
@@ -698,7 +703,7 @@ fn squads_spread_over_lanes() {
 // --- 7. A sniper reaches, reserves and holds a perch ----------------------------------------------------------------
 
 fn sniper_scenario(hit_at: Option<u64>) -> Scenario {
-    let mut arena = Arena::new(tactics(), INF);
+    let mut arena = host(tactics());
     let a = arena.soldier(TEAM, Vec3::new(5.0, 40.0, 0.0));
     let b = arena.soldier(TEAM, Vec3::new(7.0, 42.0, 0.0));
     if let Some(t) = hit_at {
@@ -791,7 +796,7 @@ fn air_floor_follows_the_ground_and_the_ridge() {
 const COVER_ENEMY: Vec3 = Vec3 { x: 153.0, y: 62.0, z: 0.0 };
 
 fn cover_scenario(breach_at: Option<u64>) -> Scenario {
-    let mut arena = Arena::new(tactics(), INF);
+    let mut arena = host(tactics());
     let a = arena.soldier(TEAM, Vec3::new(146.0, 42.0, 0.0));
     let b = arena.soldier(TEAM, Vec3::new(160.0, 42.0, 0.0));
     let enemy = arena.dummy(FactionId(2), COVER_ENEMY);

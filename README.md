@@ -43,7 +43,7 @@ The [tutorial](docs/tutorials/getting-started.md) goes on to query a path from R
 | `causeway-build` | the baker (`cwtool`), the synthetic corpora, the vehicle, water, air and tactical bakes, the goldens, the benchmark tools | `causeway-format`, `causeway-runtime`; `rayon` behind `parallel` |
 | `causeway-runtime` | load a `.cwnav` in place; queries, HPA*, rebuilds, vehicles, boats, air, the multimodal planner, the tactical queries | `causeway-format` |
 | `causeway-steer` | steering: infantry follower, ORCA, ground and aircraft trackers | `causeway-format`, `causeway-runtime` |
-| `causeway-nemesis` | the bridge to nemesis: `CausewayNav` implements nemesis's `NavWorld`; headless bot scenarios | the run-time crates; nemesis by git revision |
+| `causeway-nemesis` | the bridge to nemesis: `CausewayNav` implements nemesis's `NavWorld`; headless bot scenarios; a headless game stand-in for offline host twins (`sim` feature) | the run-time crates; nemesis by git revision |
 
 The run-time crates have no external dependencies and build for i686 as well as x86_64.
 
