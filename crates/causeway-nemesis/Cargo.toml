@@ -16,6 +16,8 @@ nemesis-proto.workspace = true
 nemesis-nav.workspace = true
 # The concealment grid (round BOT-17).
 nemesis-ai.workspace = true
+# The simulation host's terrain (round SIM-2: feature `sim`).
+nemesis-sim = { workspace = true, optional = true }
 
 [dev-dependencies]
 # nemesis's NavWorld conformance suite (round BOT-CONTRACT1: tests/conformance.rs).
@@ -23,6 +25,13 @@ nemesis-nav = { workspace = true, features = ["conformance"] }
 causeway-build.workspace = true
 nemesis-core.workspace = true
 nemesis-sim.workspace = true
+# The crate's own tests use the simulation host (round SIM-2).
+causeway-nemesis = { path = ".", features = ["sim"] }
+
+[features]
+# `sim`: the headless game stand-in for offline twins (round SIM-2): the kinematic host, a baked level's loader,
+# the level as nemesis-sim's Terrain. Off for a game host.
+sim = ["dep:nemesis-sim"]
 
 [lints]
 workspace = true

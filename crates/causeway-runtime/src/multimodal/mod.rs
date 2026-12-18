@@ -337,6 +337,10 @@ pub struct MmOptions {
     /// transport's seats make the same minutes worth more than on foot, so a plan takes them when they cost a little
     /// more time. Reported times and ETAs stay true times.
     pub class_time_permille: Vec<(AgentClassId, u32)>,
+    /// One vehicle's value over walking (round BOT-45b), per mille, by vehicle id: it replaces its class's
+    /// [`Self::class_time_permille`] (clamped the same). The host sets it from its team's need: a tank nobody of the
+    /// team crews is worth more than a fourth jeep, an armed vehicle whose gunner's seat is empty more than a full one.
+    pub vehicle_time_permille: Vec<(u32, u32)>,
 }
 
 impl Default for MmOptions {
@@ -368,6 +372,7 @@ impl Default for MmOptions {
             jump_agl: 40.0,
             refine: Refine::First,
             class_time_permille: Vec::new(),
+            vehicle_time_permille: Vec::new(),
         }
     }
 }
@@ -597,6 +602,13 @@ pub enum Replan {
     },
     /// A vehicle the agent is to board is this far from where the plan expected it, metres.
     VehicleMoved(u32, f64),
+    /// A ride's driver is gone (round BOT-45b): nobody else sits in the vehicle's driver's seat or holds it.
+    NoDriver {
+        /// Vehicle.
+        vehicle: u32,
+        /// Its driver's seat.
+        seat: u8,
+    },
 }
 
 impl MmPlan {
@@ -665,6 +677,18 @@ impl MmPlan {
                 && !vehicles.iter().any(|v| v.id == id && v.alive)
             {
                 return Err(Replan::VehicleGone(id));
+            }
+            // A ride needs its driver (round BOT-45b): someone else seated in the driver's seat, or holding it on the
+            // way there. MP_005: passengers boarded vehicles whose driver never came.
+            if let (Some(id), Some(SeatRole::Passenger | SeatRole::Gunner)) = (l.vehicle, l.role)
+                && let Some(v) = vehicles.iter().find(|v| v.id == id)
+                && let Some(d) = v.driver_seat()
+            {
+                let seated = d.occupant.is_some_and(|o| o != agent);
+                let coming = res.holder(id, d.index, now_ms).is_some_and(|h| h.agent != agent);
+                if !seated && !coming {
+                    return Err(Replan::NoDriver { vehicle: id, seat: d.index });
+                }
             }
         }
         Ok(())

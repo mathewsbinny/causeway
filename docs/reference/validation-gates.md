@@ -4,7 +4,7 @@ type: reference
 audience: developer
 status: current
 owner: nav
-last-reviewed: 2026-12-12
+last-reviewed: 2026-12-17
 ---
 # Validation gates
 
@@ -50,6 +50,12 @@ collapsing object, and the part carrying the most walkable area), with rebuild a
 walk to a vehicle, drive and dismount; a boat beach landing; a helicopter pickup; breaching a wall; a parachute drop
 onto an objective; squads spreading over lanes; snipers holding perches. Each run records a replay, sends it
 through nemesis's binary format, and verifies it against a fresh manager and bridge.
+
+`tests/sim.rs` checks the public simulation host (`causeway_nemesis::sim`): CW12's kinematic fall unchanged, the
+ballistic fall (a 105 m drop without a canopy kills; with the BFBC2 host's fall watch it lands at the canopy's sink),
+a level opened from its bytes with the stale-bake check, and the level as nemesis-sim's `Terrain`. With
+`CAUSEWAY_LEVELS` set it opens every real bake in the folder, drops each high spawn on a parachute and walks four
+bots towards the nearest objective, one `cw-sim-level` line per level.
 
 ## Budgets and benchmarks
 

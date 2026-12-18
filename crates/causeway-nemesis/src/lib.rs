@@ -25,9 +25,15 @@
 //! - **Concealment** (round BOT-17): [`concealment::concealment_grid`] hands a `.cwnav`'s `CONC` layer (ground cover
 //!   and foliage volumes) to nemesis's perception (`TacticalAgentManager::set_concealment`).
 //!
+//! - **Simulation** (round SIM-2, feature `sim`): `sim` is a headless stand-in for the game on a causeway level
+//!   (the kinematic host with seats, vehicles, falls and parachutes; a baked level's loader; the level as
+//!   nemesis-sim's `Terrain`), for offline twins of a game host.
+//!
 //! [`Bridge`] (since CW1) keeps the single-domain `NavBackend` shape for hosts that only need points.
 
 pub mod concealment;
+#[cfg(feature = "sim")]
+pub mod sim;
 
 use std::collections::BTreeMap;
 
@@ -263,6 +269,27 @@ impl CausewayNav {
     /// Registers (or replaces) a vehicle entity's causeway description.
     pub fn register_vehicle(&mut self, entity: EntityId, template: VehicleTemplate) {
         self.vehicles.insert(entity.index(), VehicleEntry { entity, template, state: None, gone: false });
+    }
+
+    /// Sets the roles of a registered vehicle's seats (round BOT-45b): the host reads which seats have a gun of
+    /// their own (a gunner's ring) after the vehicle is first seen. Seats not listed keep their role; the driver's
+    /// seat is never changed. `false` when the vehicle is not registered.
+    pub fn set_seat_roles(&mut self, entity: EntityId, roles: &[(u8, CwSeatRole)]) -> bool {
+        let Some(e) = self.vehicles.get_mut(&entity.index()) else { return false };
+        for &(index, role) in roles {
+            if let Some(s) = e.template.seats.iter_mut().find(|s| s.index == index && s.role != CwSeatRole::Driver)
+                && role != CwSeatRole::Driver
+            {
+                s.role = role;
+            }
+        }
+        true
+    }
+
+    /// Each vehicle's value over walking, per mille, by entity (round BOT-45b; `MmOptions::vehicle_time_permille`):
+    /// the host's team need. Replaces the previous list.
+    pub fn set_vehicle_values(&mut self, values: &[(EntityId, u32)]) {
+        self.opts.mm.vehicle_time_permille = values.iter().map(|&(e, w)| (e.index(), w)).collect();
     }
 
     /// The causeway world.
@@ -618,6 +645,10 @@ impl NavWorld for CausewayNav {
                 Replan::VehicleMoved(v, m) => {
                     ReplanReason::VehicleMoved { vehicle: self.entity_of(v), metres: m as f32 }
                 }
+                // Round BOT-45b: the ride's driver is gone; nemesis sees the driver's seat lost to the ride.
+                Replan::NoDriver { vehicle, seat } => {
+                    ReplanReason::ReservationLost { vehicle: self.entity_of(vehicle), seat }
+                }
             })
     }
 
@@ -727,6 +758,13 @@ impl NavWorld for CausewayNav {
 
     fn visible(&self, from: NVec3, to: NVec3) -> Option<bool> {
         self.tact.as_ref().map(|t| t.visible(&self.world, v3(from), v3(to)))
+    }
+
+    /// The highest solid (ground, roofs, trees, the sea surface) at a point from the air layer's flight field (round
+    /// BOT-15): the true top, not the flight floor (that one is raised by the class's clearance, and a pilot keeps
+    /// its own). The first air class's field that covers the point answers; none without an `AIRF` chunk.
+    fn air_floor(&self, x: f32, y: f32) -> Option<f32> {
+        self.air.fields.iter().find_map(|(_, f)| f.top_z(f64::from(x), f64::from(y))).map(|z| z as f32)
     }
 
     fn exposure(&self, p: NVec3) -> Option<f32> {

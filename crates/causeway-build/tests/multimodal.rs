@@ -217,6 +217,85 @@ fn a_valued_vehicle_class_is_worth_a_detour() {
 
 const GOAL_X: f64 = 220.0;
 
+/// Round BOT-45b: one vehicle's value (`MmOptions::vehicle_time_permille`, the host's team need) replaces its class's.
+#[test]
+fn a_vehicle_value_replaces_its_class_value() {
+    let goal = [GOAL_X, 150.0, 2.0];
+    let start = Start::Foot([100.0, 150.0, 2.0]);
+    let mut req = request(start, goal, vec![jeep(1, [30.0, 150.0, 2.0], 0.0)], false);
+    req.options.vehicle_time_permille = vec![(1, 300)];
+    assert_eq!(modes(&plan(coast(), req)), ["foot", "ground", "foot"]);
+    // Worth no more than walking although its class is valued: walked.
+    let mut req = request(start, goal, vec![jeep(1, [30.0, 150.0, 2.0], 0.0)], false);
+    req.options.class_time_permille = vec![(AgentClassId(1), 300)];
+    req.options.vehicle_time_permille = vec![(1, 1000)];
+    assert_eq!(modes(&plan(coast(), req)), ["foot"]);
+    // Another vehicle's value leaves this one on its class's.
+    let mut req = request(start, goal, vec![jeep(1, [30.0, 150.0, 2.0], 0.0)], false);
+    req.options.class_time_permille = vec![(AgentClassId(1), 300)];
+    req.options.vehicle_time_permille = vec![(9, 1000)];
+    assert_eq!(modes(&plan(coast(), req)), ["foot", "ground", "foot"]);
+}
+
+/// A jeep driven by agent 42, with a passenger's seat (1) and a gunner's ring (2).
+fn crewed_jeep() -> Vehicle {
+    let mut j = jeep(1, [30.0, 150.0, 2.0], 0.0);
+    j.seats[0].occupant = Some(42);
+    j.seats.push(seat(2, SeatRole::Gunner, [-2.0, 0.0, 0.0], false));
+    j
+}
+
+/// Round BOT-45b: a rider takes the gunner's seat first (as a player takes the gun), then the passengers'.
+#[test]
+fn a_rider_takes_the_gun_first() {
+    let goal = [GOAL_X, 150.0, 2.0];
+    let p = plan(coast(), request(Start::Foot([25.0, 140.0, 2.0]), goal, vec![crewed_jeep()], false));
+    assert!(
+        matches!(p.legs[0].exit, Action::Board { vehicle: 1, seat: 2, role: SeatRole::Gunner, .. }),
+        "{}",
+        show(&p)
+    );
+    let mut j = crewed_jeep();
+    j.seats[2].occupant = Some(43);
+    let p = plan(coast(), request(Start::Foot([25.0, 140.0, 2.0]), goal, vec![j], false));
+    assert!(
+        matches!(p.legs[0].exit, Action::Board { vehicle: 1, seat: 1, role: SeatRole::Passenger, .. }),
+        "{}",
+        show(&p)
+    );
+}
+
+/// Round BOT-45b: a ride holds while its driver sits in the driver's seat or holds it on the way there; once
+/// nobody does, the rider replans (MP_005: passengers sat in vehicles whose driver never came).
+#[test]
+fn a_ride_needs_a_driver_who_is_coming() {
+    let w = World::load(coast()).unwrap();
+    let goal = [GOAL_X, 150.0, 2.0];
+    let res = Reservations::new();
+    let p = plan(coast(), request(Start::Foot([25.0, 140.0, 2.0]), goal, vec![crewed_jeep()], false));
+    assert!(matches!(p.legs[0].exit, Action::Board { vehicle: 1, .. }), "{}", show(&p));
+    assert_eq!(p.check(&w, &[crewed_jeep()], &res, AGENT, 2000, 5.0), Ok(()));
+    // The driver got out: nobody is coming.
+    let mut empty = crewed_jeep();
+    empty.seats[0].occupant = None;
+    assert_eq!(p.check(&w, &[empty.clone()], &res, AGENT, 2000, 5.0), Err(Replan::NoDriver { vehicle: 1, seat: 0 }));
+    // Agent 42 holds the driver's seat on its way back: the ride holds.
+    let mut coming = Reservations::new();
+    coming.reserve(1, 0, 42, 1500, 90_000, 20_000).unwrap();
+    assert_eq!(p.check(&w, &[empty.clone()], &coming, AGENT, 2000, 5.0), Ok(()));
+    // Seated already, the plan from the seat checks the same.
+    let mut seated = crewed_jeep();
+    seated.seats[2].occupant = Some(AGENT);
+    let s = plan(
+        coast(),
+        request(Start::InVehicle { vehicle: 1, seat: 2, pos: seated.pos }, goal, vec![seated.clone()], false),
+    );
+    assert_eq!(s.legs[0].role, Some(SeatRole::Gunner), "{}", show(&s));
+    assert_eq!(s.check(&w, &[seated.clone()], &res, AGENT, 2000, 5.0), Ok(()));
+    seated.seats[0].occupant = None;
+    assert_eq!(s.check(&w, &[seated], &res, AGENT, 2000, 5.0), Err(Replan::NoDriver { vehicle: 1, seat: 0 }));
+}
+
 #[test]
 fn danger_takes_the_sea_flank_and_no_danger_the_road() {
     let danger = exposed_road();

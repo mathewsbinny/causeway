@@ -1,23 +1,22 @@
 //! Round CW12: nemesis bots on causeway worlds, headless (docs/reference/validation-gates.md). Each scenario runs
-//! nemesis's `TacticalAgentManager` with a [`CausewayNav`] bridge against the kinematic host in `arena`, records a
-//! replay, sends it through the binary format and verifies it against a fresh manager and bridge (the replay alone must
-//! reproduce the run: navigation events and seat changes travel in it), and checks the final state hash and the
-//! measured numbers against goldens/nemesis.txt (re-record with `CAUSEWAY_BLESS_REASON`).
+//! nemesis's `TacticalAgentManager` with a [`CausewayNav`] bridge against the kinematic host
+//! (`causeway_nemesis::sim::Arena`), records a replay, sends it through the binary format and verifies it against a
+//! fresh manager and bridge (the replay alone must reproduce the run: navigation events and seat changes travel in
+//! it), and checks the final state hash and the measured numbers against goldens/nemesis.txt (re-record with
+//! `CAUSEWAY_BLESS_REASON`).
 //!
 //! Synthetic scenes only (`corpus`, `mcorpus`, `acorpus`, `tcorpus`).
-
-mod arena;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use arena::Arena;
 use causeway_build::acorpus::{self, HELI, PLANE};
 use causeway_build::golden::Goldens;
 use causeway_build::rebuild::Rebuilder;
 use causeway_build::tcorpus::{self, DOORS};
 use causeway_build::{BakeOptions, bake, corpus, mcorpus};
+use causeway_nemesis::sim::Arena;
 use causeway_nemesis::{BridgeOptions, CausewayNav, VehicleTemplate};
 use causeway_runtime::air::{HeliSpec, PlaneSpec};
 use causeway_runtime::multimodal::{SeatInfo, SeatRole, VehicleKind};
@@ -56,6 +55,12 @@ fn wall() -> &'static [u8] {
 fn tactics() -> &'static [u8] {
     static NAV: OnceLock<Vec<u8>> = OnceLock::new();
     baked(&NAV, tcorpus::tactics)
+}
+
+/// The kinematic host over `bytes`, rebuilding its own world after destruction (CW12's host).
+fn host(bytes: &'static [u8]) -> Arena {
+    let classes = World::load(bytes).expect("world").classes().to_vec();
+    Arena::new(bytes, INF).expect("arena world").with_rebuilder(Box::new(Rebuilder::new(&classes)))
 }
 
 fn seat(index: u8, role: SeatRole, entry: [f64; 3], parachute: bool, radius: f64) -> SeatInfo {
@@ -309,7 +314,7 @@ fn valley_bounds() -> Aabb {
 const COAST_GOAL: Vec3 = Vec3 { x: 220.0, y: 150.0, z: 2.0 };
 
 fn jeep_scenario() -> Scenario {
-    let mut arena = Arena::new(coast(), INF);
+    let mut arena = host(coast());
     let bot = arena.soldier(TEAM, Vec3::new(20.0, 150.0, 2.0));
     let car = arena.vehicle(TEAM, Vec3::new(30.0, 150.0, 2.0), jeep());
     let mut mgr = manager(coast(), coast_bounds(), false, &arena, &[car]);
@@ -361,7 +366,7 @@ fn walk_to_jeep_drive_dismount() {
 const BEACH_GOAL: Vec3 = Vec3 { x: 220.0, y: 60.0, z: 1.2 };
 
 fn boat_scenario() -> Scenario {
-    let mut arena = Arena::new(coast(), INF);
+    let mut arena = host(coast());
     let bot = arena.soldier(TEAM, Vec3::new(20.0, 60.0, 1.2));
     let rhib = arena.vehicle(TEAM, Vec3::new(24.0, 33.0, 0.0), boat());
     let mut mgr = manager(coast(), coast_bounds(), false, &arena, &[rhib]);
@@ -416,7 +421,7 @@ fn valley_goal() -> Vec3 {
 }
 
 fn heli_scenario() -> Scenario {
-    let mut arena = Arena::new(valley(), INF);
+    let mut arena = host(valley());
     let bot = arena.soldier(TEAM, Vec3::new(80.0, 75.0, 2.5));
     let pilot = arena.dummy(TEAM, Vec3::new(60.0, 60.0, 2.8));
     let chopper = arena.vehicle(TEAM, Vec3::new(60.0, 60.0, 2.8), heli());
@@ -482,7 +487,7 @@ fn helicopter_pickup() {
 const WALL_GOAL: Vec3 = Vec3 { x: 13.5, y: 22.0, z: 0.0 };
 
 fn wall_scenario(breach_at: Option<u64>) -> Scenario {
-    let mut arena = Arena::new(wall(), INF);
+    let mut arena = host(wall());
     let bot = arena.soldier(TEAM, Vec3::new(13.5, 8.0, 0.0));
     if let Some(t) = breach_at {
         // Wall segment 1 (x 12-15) falls to rubble.
@@ -538,7 +543,7 @@ fn breach_a_wall() {
 // --- 5. Parachute onto an objective (the bot flies the plane and jumps) -------------------------------------------
 
 fn plane_scenario() -> Scenario {
-    let mut arena = Arena::new(valley(), INF);
+    let mut arena = host(valley());
     let bot = arena.soldier(TEAM, Vec3::new(60.0, 325.0, 2.0));
     let aircraft = arena.vehicle(TEAM, Vec3::new(50.0, 340.0, 2.1), plane());
     let mut mgr = manager(valley(), valley_bounds(), false, &arena, &[aircraft]);
@@ -600,7 +605,7 @@ fn parachute_onto_objective() {
 const T_OBJECTIVE: Vec3 = Vec3 { x: 230.0, y: 40.0, z: 0.0 };
 
 fn squads_scenario(squads: usize, lanes: bool) -> Scenario {
-    let mut arena = Arena::new(tactics(), INF);
+    let mut arena = host(tactics());
     let mut bots = Vec::new();
     for s in 0..squads {
         for k in 0..2 {
@@ -698,7 +703,7 @@ fn squads_spread_over_lanes() {
 // --- 7. A sniper reaches, reserves and holds a perch ----------------------------------------------------------------
 
 fn sniper_scenario(hit_at: Option<u64>) -> Scenario {
-    let mut arena = Arena::new(tactics(), INF);
+    let mut arena = host(tactics());
     let a = arena.soldier(TEAM, Vec3::new(5.0, 40.0, 0.0));
     let b = arena.soldier(TEAM, Vec3::new(7.0, 42.0, 0.0));
     if let Some(t) = hit_at {
@@ -770,4 +775,115 @@ fn sniper_reaches_reserves_and_holds_a_perch() {
             posa.z, held_ticks[0], held_ticks[1]
         ),
     );
+}
+
+/// Round BOT-15: nemesis's pilots read the air floor (the highest solid under a point) from the bake's air fields;
+/// it follows the valley's ground and rises over the ridge.
+#[test]
+fn air_floor_follows_the_ground_and_the_ridge() {
+    use nemesis_nav::NavWorld;
+    let nav = CausewayNav::new(valley(), BridgeOptions::default()).expect("bridge");
+    let open = nav.air_floor(100.0, 150.0).expect("a floor over the valley");
+    let g = acorpus::ground(100.0, 150.0);
+    assert!((open - g).abs() < 3.0, "floor {open} vs ground {g}");
+    let ridge = nav.air_floor(320.0, 120.0).expect("a floor over the ridge");
+    assert!(ridge > open + 5.0, "ridge {ridge} vs valley {open}");
+}
+
+// --- Round BOT-44: dynamic cover under fire, dropped when its wall breaks ---------------------------------------
+
+/// The enemy in the open field north of the destructible wall (x 150-156, y 30, 2 m: full cover).
+const COVER_ENEMY: Vec3 = Vec3 { x: 153.0, y: 62.0, z: 0.0 };
+
+fn cover_scenario(breach_at: Option<u64>) -> Scenario {
+    let mut arena = host(tactics());
+    let a = arena.soldier(TEAM, Vec3::new(146.0, 42.0, 0.0));
+    let b = arena.soldier(TEAM, Vec3::new(160.0, 42.0, 0.0));
+    let enemy = arena.dummy(FactionId(2), COVER_ENEMY);
+    for (k, t) in [20u64, 35, 50].into_iter().enumerate() {
+        for v in [a, b] {
+            arena.schedule(
+                t + k as u64,
+                WorldEvent::DamageTaken { victim: v, attacker: Some(enemy), amount: 22.0, impact_pos: COVER_ENEMY },
+            );
+        }
+    }
+    // The enemy keeps firing at them (light hits) until the wall comes down.
+    for t in (80..breach_at.unwrap_or(600)).step_by(30) {
+        for v in [a, b] {
+            arena.schedule(
+                t,
+                WorldEvent::DamageTaken { victim: v, attacker: Some(enemy), amount: 1.0, impact_pos: COVER_ENEMY },
+            );
+        }
+    }
+    if let Some(t) = breach_at {
+        arena.schedule(t, NavEvent::PartState { object: tcorpus::WALL_OBJECT, part: 0, state: 1 }.to_world_event());
+    }
+    let mut mgr =
+        manager(tactics(), Aabb::new(Vec3::new(-5.0, -5.0, -5.0), Vec3::new(245.0, 85.0, 30.0)), true, &arena, &[]);
+    for e in [a, b] {
+        mgr.set_objective(e.index(), T_OBJECTIVE);
+    }
+    Scenario { arena, mgr, bots: vec![a, b], vehicles: vec![] }
+}
+
+/// Two hurt bots under fire in the open take the wall's baked cover (different spots), hide behind it out of the
+/// enemy's sight; when the wall breaks, the spot is dropped as destroyed.
+#[test]
+fn hurt_bots_take_cover_and_drop_it_when_the_wall_breaks() {
+    use nemesis_ai::{CoverPhase, CoverSource};
+    use nemesis_nav::NavWorld;
+    const BREACH: u64 = 600;
+    let mut sc = cover_scenario(Some(BREACH));
+    let bots = sc.bots.clone();
+    let probe = CausewayNav::new(tactics(), BridgeOptions::default()).expect("bridge");
+    let eye = COVER_ENEMY + Vec3::new(0.0, 0.0, 1.6);
+    let mut arrived: [Option<(u64, Vec3)>; 2] = [None, None];
+    let mut hidden_unseen = [0u32; 2];
+    let mut hidden_ticks = [0u32; 2];
+    let mut dropped_at = None;
+    let out = run(&mut sc, 900, 44_01, |arena, m, t| {
+        for (i, &e) in bots.iter().enumerate() {
+            let Some(c) = m.cover_status(agent(e)) else { continue };
+            if c.phase.in_cover() && arrived[i].is_none() {
+                arrived[i] = c.spot.map(|s| (t, s.pos));
+                if let Some(s) = c.spot {
+                    assert_eq!(s.source, CoverSource::Baked, "{s:?}");
+                    assert!(s.full && s.destructible, "{s:?}");
+                }
+            }
+            if c.phase == CoverPhase::Hidden && t < BREACH {
+                hidden_ticks[i] += 1;
+                let p = arena.body(e).pos + Vec3::new(0.0, 0.0, 1.6);
+                if probe.visible(eye, p) == Some(false) {
+                    hidden_unseen[i] += 1;
+                }
+            }
+            if t >= BREACH && c.stats.dropped_destroyed > 0 && dropped_at.is_none() {
+                dropped_at = Some(t);
+            }
+        }
+        dropped_at.is_some()
+    });
+    let events = sc.mgr.take_cover_events();
+    let (Some((ta, pa)), Some((tb, pb))) = (arrived[0], arrived[1]) else {
+        panic!(
+            "a bot never reached cover: {arrived:?} {:?} {:?} events {events:?}",
+            sc.mgr.cover_status(agent(bots[0])),
+            sc.mgr.cover_status(agent(bots[1]))
+        )
+    };
+    assert!(ta < BREACH && tb < BREACH, "too slow: {ta} {tb}");
+    assert!(flat(pa, pb) >= 2.0, "stacked on one spot: {pa:?} {pb:?}");
+    for i in 0..2 {
+        assert!(hidden_ticks[i] > 30, "bot {i} hidden {} ticks", hidden_ticks[i]);
+        assert!(
+            hidden_unseen[i] * 10 >= hidden_ticks[i] * 9,
+            "bot {i} seen while hidden: {hidden_unseen:?} / {hidden_ticks:?}"
+        );
+    }
+    let Some(td) = dropped_at else { panic!("cover kept after the breach") };
+    assert!(td <= BREACH + 30, "dropped at {td}");
+    verify(&out, cover_scenario(Some(BREACH)).mgr);
 }
