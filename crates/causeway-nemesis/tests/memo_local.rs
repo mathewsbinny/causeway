@@ -189,3 +189,25 @@ fn a_search_cut_by_the_tick_time_budget_goes_on_and_ends_alike() {
     let p = r.expect("plan");
     assert!(p.legs.last().expect("leg").end.distance(all.legs.last().expect("leg").end) < 0.5);
 }
+
+#[test]
+fn a_no_path_is_kept_over_a_far_rebuild_sliced_over_ticks() {
+    // Review BP1 T4: with a tile budget the destroyed tiles are queued by the event and swapped in by `observe`
+    // (two version moves); the far wall's change keeps the pen's failure through both.
+    let classes = World::load(nav_bytes()).expect("world").classes().to_vec();
+    let opts =
+        BridgeOptions { rebuild_budget: Some(causeway_runtime::RebuildBudget::tiles(1)), ..BridgeOptions::default() };
+    let mut nav =
+        CausewayNav::new(nav_bytes(), opts).expect("bridge").with_rebuilder(Box::new(Rebuilder::new(&classes)));
+    assert_eq!(nav.plan(&req(1, IN_PEN), &NoOverlay).err(), Some(PlanError::NoPath));
+    fall(&mut nav, 500);
+    let v = nav.version();
+    for t in 2..40 {
+        nav.observe(Tick(t), &[]);
+    }
+    assert!(nav.version() > v, "the queued tiles were rebuilt");
+    assert!(nav.counters().failures_kept >= 2, "{:?}", nav.counters());
+    let jitter = Vec3::new(IN_PEN.x + 0.01, IN_PEN.y, 0.0);
+    assert_eq!(nav.plan(&req(40, jitter), &NoOverlay).err(), Some(PlanError::NoPath));
+    assert_eq!((nav.failures_reused(), nav.failures_fresh()), (1, 1));
+}

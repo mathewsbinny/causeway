@@ -63,6 +63,17 @@ pub const GOAL_REACH: [f32; 3] = [12.0, 12.0, 20.0];
 /// MP_012GR's cut-off objectives are 4-5 m below or above the main island's nearest polygon).
 pub const ISLET_REACH: [f32; 3] = [12.0, 12.0, 6.0];
 
+/// How far an objective's goal on an islet may move (round BOT-PERF-2, review BP1 S3): within arming / capture
+/// range of it, metres in plan. Farther, the goal stays (and fails) rather than send bots where they cannot use it.
+pub const ISLET_OBJECTIVE_REACH: f32 = 2.0;
+
+/// A goal is an objective's when it lies this close (in plan, metres) to an objective of the tactical layer.
+const OBJECTIVE_NEAR: f32 = 3.0;
+
+/// Height counts this many times plan distance when choosing an islet goal's replacement (review BP1 N1: the same
+/// floor before the one below).
+const ISLET_Z_WEIGHT: f64 = 3.0;
+
 fn v3(p: NVec3) -> [f32; 3] {
     [p.x, p.y, p.z]
 }
@@ -206,6 +217,8 @@ pub struct CausewayNav {
     /// (objective seed, lane end) and (spawn seed, lane start) of the tactical layer's lanes.
     objectives: Vec<(u32, [f32; 3])>,
     spawns: Vec<(u32, [f32; 3])>,
+    /// The host's objectives ([`Self::set_objectives`]).
+    host_objectives: Vec<[f32; 3]>,
     events_applied: u64,
     tiles_rebuilt: u64,
     plans_made: u64,
@@ -230,6 +243,14 @@ pub struct CausewayNav {
     /// Agents waiting for plan budget: since when (ms; the order they are served in) and when they last asked.
     waiting: BTreeMap<u32, (u64, u64)>,
     plans_deferred: u64,
+    /// Round BOT-PERF-2 (review BP1 S3): islet redirects, by world epoch: (start island, goal polygon) -> the
+    /// replacement goal, recorded after a foot plan to the goal itself found no path.
+    islets: (u64, BTreeMap<(u32, u32), [f64; 3]>),
+    /// The start and goal `plan_inner` last planned between (after the off-surface snap), and whether its goal was
+    /// an islet redirect.
+    last_ask: Option<(Start, [f64; 3], bool)>,
+    /// The foot class's largest island, by world epoch (review BP1 N2).
+    largest: std::cell::Cell<(u64, Option<u32>)>,
 }
 
 /// What a fresh failure is put down to (round BOT-PERF-1), in [`BridgeCounters::miss_causes`] order:
@@ -448,6 +469,7 @@ impl CausewayNav {
             builder: None,
             objectives,
             spawns,
+            host_objectives: Vec::new(),
             events_applied: 0,
             tiles_rebuilt: 0,
             plans_made: 0,
@@ -462,6 +484,9 @@ impl CausewayNav {
             tick_time: (u64::MAX, 0),
             waiting: BTreeMap::new(),
             plans_deferred: 0,
+            islets: (u64::MAX, BTreeMap::new()),
+            last_ask: None,
+            largest: std::cell::Cell::new((u64::MAX, None)),
         })
     }
 
@@ -469,6 +494,13 @@ impl CausewayNav {
     pub fn with_rebuilder(mut self, builder: Box<dyn TileBuilder>) -> Self {
         self.builder = Some(builder);
         self
+    }
+
+    /// The level's objectives as the host knows them (capture points, M-COMs; causeway frame), besides the ends of
+    /// the tactical layer's lanes (round BOT-PERF-2): an objective's goal on an islet moves only within
+    /// [`ISLET_OBJECTIVE_REACH`]. Replaces the host's earlier set.
+    pub fn set_objectives(&mut self, points: &[[f32; 3]]) {
+        self.host_objectives = points.to_vec();
     }
 
     /// Registers (or replaces) a vehicle entity's causeway description.
@@ -761,82 +793,75 @@ impl CausewayNav {
         }
     }
 
-    /// A goal's replacement when it lies on an islet (round BOT-PERF-1, P1): when the goal's walkable point is on
-    /// another island than the start's, the nearest point within [`ISLET_REACH`] of the goal on the start's island
-    /// or else on the level's largest island, whichever has more polygons than the goal's island. `None` keeps the
-    /// goal (the start's own island, a larger island than both, or no such point near enough).
-    fn islet_goal(&self, start: &Start, goal: [f64; 3]) -> Option<[f64; 3]> {
+    /// A goal's replacement when it lies on an islet (round BOT-PERF-1, P1; narrowed in round BOT-PERF-2, review
+    /// BP1 S3): for a foot start, when the goal's walkable point is on another, smaller island than the start's, the
+    /// point of the start's island (or else of the level's largest) within [`ISLET_REACH`] of the goal nearest to
+    /// it, height counting [`ISLET_Z_WEIGHT`] times; an objective's goal moves only within
+    /// [`ISLET_OBJECTIVE_REACH`]. `None` keeps the goal. Asked only after a plan to the goal itself found no path
+    /// (the islet may still be reached by swimming, a boat or a helicopter); with the start island and the goal's
+    /// polygon, for [`Self::islets`].
+    fn islet_goal(&self, start: &Start, goal: [f64; 3]) -> Option<((u32, u32), [f64; 3])> {
+        let Start::Foot(at) = *start else { return None };
         let foot = self.opts.foot;
         let f32s = |p: [f64; 3]| [p[0] as f32, p[1] as f32, p[2] as f32];
-        let island = |p: [f64; 3], ext: [f32; 3]| {
-            self.world.nearest_in(foot, f32s(p), ext).ok().and_then(|n| self.world.island(n.poly))
-        };
-        let to = island(goal, [4.0, 4.0, 2.0]).or_else(|| island(goal, GOAL_REACH))?;
-        let at = match *start {
-            Start::Foot(p) | Start::Swimming(p) | Start::InVehicle { pos: p, .. } => Some(p),
-            Start::Falling { .. } => None,
-        };
-        // the start's own island first, then the level's largest (a start in the water or on another islet)
-        let from = at.and_then(|p| island(p, [4.0, 4.0, 2.0]));
-        if from == Some(to) {
+        let snap = |p: [f64; 3], ext: [f32; 3]| self.world.nearest_in(foot, f32s(p), ext).ok();
+        let g = snap(goal, [4.0, 4.0, 2.0]).or_else(|| snap(goal, GOAL_REACH))?;
+        let to = self.world.island(g.poly)?;
+        let from = snap(at, [4.0, 4.0, 2.0]).and_then(|n| self.world.island(n.poly))?;
+        if from == to {
             return None;
         }
+        let g32 = f32s(goal);
+        let near = |q: &[f32; 3]| (q[0] - g32[0]).powi(2) + (q[1] - g32[1]).powi(2) <= OBJECTIVE_NEAR * OBJECTIVE_NEAR;
+        let objective = self.nearest_objective(g32, OBJECTIVE_NEAR).is_some() || self.host_objectives.iter().any(near);
+        let reach = if objective { ISLET_OBJECTIVE_REACH } else { ISLET_REACH[0] };
         let size = |i: u32| self.world.island_size(foot, i);
-        [from, self.world.largest_island(foot)]
+        [Some(from), self.largest_island()]
             .into_iter()
             .flatten()
             .filter(|&i| i != to && size(i) > size(to))
-            .find_map(|i| self.world.nearest_on_island(foot, f32s(goal), ISLET_REACH, i).ok())
-            .map(|n| [f64::from(n.pos[0]), f64::from(n.pos[1]), f64::from(n.pos[2])])
-    }
-}
-
-impl NavWorld for CausewayNav {
-    fn is_traversable(&self, point: NVec3, domain: LocomotionDomain) -> bool {
-        self.world.nearest(self.class_for(domain), v3(point), 1.0).is_ok()
+            .find_map(|i| {
+                self.world.nearest_on_island(foot, f32s(goal), [reach, reach, ISLET_REACH[2]], i, ISLET_Z_WEIGHT).ok()
+            })
+            .map(|n| ((from, g.poly.id), [f64::from(n.pos[0]), f64::from(n.pos[1]), f64::from(n.pos[2])]))
     }
 
-    fn find_path(
-        &self,
-        start: NVec3,
-        goal: NVec3,
-        domain: LocomotionDomain,
-        cost: &dyn CostOverlay,
-    ) -> Option<NavPath> {
-        let class = self.class_for(domain);
-        let base = AreaCosts::for_class(&self.world.class(class)?);
-        let overlay = PointCost { world: &self.world, base, overlay: cost, mode: leg_mode_of_domain(domain) };
-        let p = self.world.find_path_with(class, v3(start), v3(goal), &PlanOptions::default(), overlay).ok()?;
-        Some(NavPath { waypoints: p.points.iter().map(|w| n3(w.pos)).collect() })
-    }
-
-    fn capabilities(&self) -> NavCaps {
-        let t = self.tact.is_some();
-        NavCaps {
-            multimodal: true,
-            seats: true,
-            cover: t,
-            visibility: t,
-            exposure: t,
-            perches: t,
-            lanes: t && self.opts.lanes,
-            events: true,
+    /// The foot class's largest island (cached per world epoch).
+    fn largest_island(&self) -> Option<u32> {
+        let epoch = self.world.epoch();
+        let (e, l) = self.largest.get();
+        if e == epoch {
+            return l;
         }
+        let l = self.world.largest_island(self.opts.foot);
+        self.largest.set((epoch, l));
+        l
     }
 
-    fn nearest(&self, point: NVec3, domain: LocomotionDomain, max_dist: f32) -> Option<NVec3> {
-        self.world.nearest(self.class_for(domain), v3(point), max_dist).ok().map(|n| n3(n.pos))
+    /// The redirect recorded for this start and goal on the current world (see [`Self::islets`]).
+    fn islet_redirect(&mut self, start: &Start, goal: [f64; 3]) -> Option<[f64; 3]> {
+        let epoch = self.world.epoch();
+        if self.islets.0 != epoch {
+            self.islets = (epoch, BTreeMap::new());
+            return None;
+        }
+        if self.islets.1.is_empty() {
+            return None;
+        }
+        let Start::Foot(at) = *start else { return None };
+        let foot = self.opts.foot;
+        let snap =
+            |p: [f64; 3]| self.world.nearest_in(foot, [p[0] as f32, p[1] as f32, p[2] as f32], [4.0, 4.0, 2.0]).ok();
+        let from = snap(at).and_then(|n| self.world.island(n.poly))?;
+        let g = snap(goal).or_else(|| {
+            self.world.nearest_in(foot, [goal[0] as f32, goal[1] as f32, goal[2] as f32], GOAL_REACH).ok()
+        })?;
+        self.islets.1.get(&(from, g.poly.id)).copied()
     }
 
-    fn raycast(&self, from: NVec3, to: NVec3, domain: LocomotionDomain) -> Option<NVec3> {
-        let class = self.class_for(domain);
-        let start = self.world.nearest(class, v3(from), 1.0).ok()?;
-        let cost = AreaCosts::for_class(&self.world.class(class)?);
-        let h = self.world.raycast(start, v3(to), &cost).ok()?;
-        h.hit.then(|| n3(h.pos))
-    }
-
-    fn plan(&mut self, req: &NavPlanRequest, cost: &dyn CostOverlay) -> Result<NavPlan, PlanError> {
+    /// One plan as the bridge makes it (`NavWorld::plan` without round BOT-PERF-2's islet retry and queue
+    /// bookkeeping).
+    fn plan_inner(&mut self, req: &NavPlanRequest, cost: &dyn CostOverlay) -> Result<NavPlan, PlanError> {
         self.now_ms = self.ms(req.now);
         let agent_id = req.entity.index();
         let mut vehicles = self.live_vehicles();
@@ -873,11 +898,12 @@ impl NavWorld for CausewayNav {
         // eight objectives sit on 8-25-polygon islands cut off from the level's main island by a step or a wall
         // edge, 0.7-3 m away from it in plan, so every spawn's plan to them failed): the nearest point on the
         // agent's own, larger island within the islet redirect's reach.
-        if let Some(g) = self.islet_goal(&start, goal) {
+        // Round BOT-PERF-2 (review BP1 S3): only once a plan to the goal itself found no path (`NavWorld::plan`).
+        let redirect = self.islet_redirect(&start, goal);
+        self.last_ask = Some((start, goal, redirect.is_some()));
+        if let Some(g) = redirect {
             goal = g;
         }
-        // A new plan replaces the agent's earlier ones (and their seat claims).
-        self.release_agent_plans(agent_id);
         let epoch = self.world.epoch();
         let version = self.version;
         let off_keyed = !matches!(start, Start::InVehicle { .. });
@@ -898,7 +924,9 @@ impl NavWorld for CausewayNav {
         let mut holders = Vec::new();
         for v in &creq.vehicles {
             for seat in &v.seats {
-                if let Some(c) = self.reservations.holder(v.id, seat.index, self.now_ms) {
+                if let Some(c) = self.reservations.holder(v.id, seat.index, self.now_ms)
+                    && c.agent != agent_id
+                {
                     holders.push((v.id, seat.index, c));
                 }
             }
@@ -916,7 +944,7 @@ impl NavWorld for CausewayNav {
         let budgeted = self.opts.plan_budget.is_some() || self.opts.plan_budget_us.is_some();
         if budgeted {
             let now = self.now_ms;
-            self.waiting.retain(|_, w| now.saturating_sub(w.1) <= WAIT_FORGET_MS);
+            self.forget_waiters();
             let first = self.waiting.values().map(|w| w.0).min();
             if let Some(f) = first
                 && self.waiting.get(&agent_id).is_none_or(|w| w.0 > f)
@@ -986,8 +1014,8 @@ impl NavWorld for CausewayNav {
                 Err(e) => {
                     let e = match e {
                         MmError::UnknownClass | MmError::OffMesh => PlanError::OffMesh,
-                        MmError::NoPath => PlanError::NoPath,
-                        MmError::WorkLimit => PlanError::WorkLimit,
+                        // the planner's own limit is no budget cut (review BP1 S1): no path, not remembered
+                        MmError::NoPath | MmError::WorkLimit => PlanError::NoPath,
                     };
                     self.pending.remove(&agent_id);
                     self.failures_fresh += 1;
@@ -1115,10 +1143,11 @@ impl NavWorld for CausewayNav {
                 return Err(PlanError::WorkLimit);
             }
             Some(Ok(p)) => p,
-            // the planner's own work limit: under a tick budget WorkLimit means "ask again next tick", so a search
-            // that hit the limit reports no path (not remembered)
+            // the planner's own work limit (MmOptions::max_work): WorkLimit means "ask again next tick" to nemesis
+            // (a budget cut), so a search that hit the limit reports no path, not remembered (review BP1 S1)
             Some(Err(MmError::WorkLimit)) => {
-                return Err(if budget.is_some() { PlanError::NoPath } else { PlanError::WorkLimit });
+                self.failed.remove(&agent_id);
+                return Err(PlanError::NoPath);
             }
             Some(Err(e)) => {
                 self.failures_fresh += 1;
@@ -1137,7 +1166,10 @@ impl NavWorld for CausewayNav {
                 });
             }
         };
-        // A refused claim leaves the plan usable: `check_plan` reports the lost seat and the executor replans.
+        // A new plan replaces the agent's earlier ones (and their seat claims); until now the agent may have followed
+        // them (round BOT-PERF-2, review BP1 S5). A refused claim leaves the plan usable: `check_plan` reports the
+        // lost seat and the executor replans.
+        self.release_agent_plans(agent_id);
         let _ = plan.reserve(&mut self.reservations, agent_id, self.now_ms);
         let id = self.next_plan;
         self.next_plan = self.next_plan.wrapping_add(1).max(1);
@@ -1153,6 +1185,88 @@ impl NavWorld for CausewayNav {
         };
         self.plans.insert(id, HeldPlan { plan, agent: agent_id });
         Ok(out)
+    }
+
+    /// Drops what the plan budget keeps for agents that stopped asking (review BP1 S4 / N3).
+    fn forget_waiters(&mut self) {
+        let now = self.now_ms;
+        self.waiting.retain(|_, w| now.saturating_sub(w.1) <= WAIT_FORGET_MS);
+        let waiting = &self.waiting;
+        self.pending.retain(|a, _| waiting.contains_key(a));
+    }
+}
+
+impl NavWorld for CausewayNav {
+    fn is_traversable(&self, point: NVec3, domain: LocomotionDomain) -> bool {
+        self.world.nearest(self.class_for(domain), v3(point), 1.0).is_ok()
+    }
+
+    fn find_path(
+        &self,
+        start: NVec3,
+        goal: NVec3,
+        domain: LocomotionDomain,
+        cost: &dyn CostOverlay,
+    ) -> Option<NavPath> {
+        let class = self.class_for(domain);
+        let base = AreaCosts::for_class(&self.world.class(class)?);
+        let overlay = PointCost { world: &self.world, base, overlay: cost, mode: leg_mode_of_domain(domain) };
+        let p = self.world.find_path_with(class, v3(start), v3(goal), &PlanOptions::default(), overlay).ok()?;
+        Some(NavPath { waypoints: p.points.iter().map(|w| n3(w.pos)).collect() })
+    }
+
+    fn capabilities(&self) -> NavCaps {
+        let t = self.tact.is_some();
+        NavCaps {
+            multimodal: true,
+            seats: true,
+            cover: t,
+            visibility: t,
+            exposure: t,
+            perches: t,
+            lanes: t && self.opts.lanes,
+            events: true,
+        }
+    }
+
+    fn nearest(&self, point: NVec3, domain: LocomotionDomain, max_dist: f32) -> Option<NVec3> {
+        self.world.nearest(self.class_for(domain), v3(point), max_dist).ok().map(|n| n3(n.pos))
+    }
+
+    fn raycast(&self, from: NVec3, to: NVec3, domain: LocomotionDomain) -> Option<NVec3> {
+        let class = self.class_for(domain);
+        let start = self.world.nearest(class, v3(from), 1.0).ok()?;
+        let cost = AreaCosts::for_class(&self.world.class(class)?);
+        let h = self.world.raycast(start, v3(to), &cost).ok()?;
+        h.hit.then(|| n3(h.pos))
+    }
+
+    fn plan(&mut self, req: &NavPlanRequest, cost: &dyn CostOverlay) -> Result<NavPlan, PlanError> {
+        let agent = req.entity.index();
+        let mut r = self.plan_inner(req, cost);
+        // Review BP1 S3: a foot plan to a goal on an islet that found no path goes to the nearest point of the
+        // agent's island beside it, remembered for this world so the next ask goes there at once.
+        if r == Err(PlanError::NoPath)
+            && let Some((start, goal, false)) = self.last_ask
+            && let Some((key, to)) = self.islet_goal(&start, goal)
+        {
+            let epoch = self.world.epoch();
+            if self.islets.0 != epoch {
+                self.islets = (epoch, BTreeMap::new());
+            }
+            self.islets.1.insert(key, to);
+            r = self.plan_inner(req, cost);
+        }
+        // Review BP1 S4 / S5: an agent answered (a plan, a failure, from memory or not) stops waiting for the budget;
+        // its earlier plans are released unless the answer is a deferral (it follows them meanwhile).
+        if r != Err(PlanError::WorkLimit) {
+            self.waiting.remove(&agent);
+            self.pending.remove(&agent);
+            if r.is_err() {
+                self.release_agent_plans(agent);
+            }
+        }
+        r
     }
 
     fn refine_leg(&mut self, plan: PlanId, leg: usize, from: Option<NVec3>) -> Option<NavLeg> {
@@ -1235,6 +1349,7 @@ impl NavWorld for CausewayNav {
             }
         }
         let _ = self.reservations.expire(self.now_ms);
+        self.forget_waiters();
         if let Some(b) = self.opts.rebuild_budget {
             self.rebuild_step(b);
         }

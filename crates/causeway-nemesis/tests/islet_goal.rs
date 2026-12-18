@@ -1,6 +1,9 @@
 //! Round BOT-PERF-1 (P1): a goal on an islet (a walkable top cut off from the agent's island, as three of
 //! MP_012GR's objectives are) is moved to the nearest point of the agent's island within `ISLET_REACH`; a goal on a
 //! top higher than that reach, or a goal the agent's island already holds, stays where it is.
+//!
+//! Round BOT-PERF-2 (review BP1 S3): only after a foot plan to the goal itself found no path, never for a start in a
+//! vehicle, in the water or in the air, and an objective's goal only within `ISLET_OBJECTIVE_REACH`.
 
 use std::sync::OnceLock;
 
@@ -17,13 +20,17 @@ const LOW: Vec3 = Vec3 { x: 65.0, y: 20.0, z: 1.5 };
 /// The tall platform's top (x 110-120, y 15-25, 9 m: beyond the islet reach in height).
 const TALL: Vec3 = Vec3 { x: 115.0, y: 20.0, z: 9.0 };
 
+/// The objective platform (x 160-170, y 15-25, 1.5 m, like the low one).
+const OBJ: Vec3 = Vec3 { x: 165.0, y: 20.0, z: 1.5 };
+
 fn scene() -> Scene {
     let mut b = SceneBuilder::new("islets");
-    b.add_heightfield([0.0, 0.0], 141, 41, 1.0, |_, _| 0.0);
+    b.add_heightfield([0.0, 0.0], 191, 41, 1.0, |_, _| 0.0);
     b.add_box([60.0, 15.0, 0.0], [70.0, 25.0, LOW.z], PieceKind::Static);
     b.add_box([110.0, 15.0, 0.0], [120.0, 25.0, TALL.z], PieceKind::Static);
+    b.add_box([160.0, 15.0, 0.0], [170.0, 25.0, OBJ.z], PieceKind::Static);
     b.seed(SeedKind::SoldierSpawn, 1, [FIELD.x, FIELD.y, 0.0]);
-    b.seed(SeedKind::Objective, 0, [LOW.x, LOW.y, LOW.z]);
+    b.seed(SeedKind::Objective, 0, [OBJ.x, OBJ.y, OBJ.z]);
     b.scene
 }
 
@@ -83,21 +90,53 @@ fn a_goal_on_a_tall_islet_or_from_the_islet_itself_stays() {
     assert!(p.legs.last().expect("leg").end.distance(on_top) < 0.5);
 }
 
-#[test]
-fn a_start_in_the_water_or_the_air_heads_for_the_largest_island_beside_an_islet() {
-    let mut nav = bridge();
-    // a falling start (no island under it): the goal on the low platform moves onto the field beside it
+fn ask(nav: &mut CausewayNav, start: NavStart, goal: Vec3) -> Result<NavPlan, PlanError> {
     let r = NavPlanRequest {
         agent: AgentId::new(1, 0),
         entity: EntityId::new(1, 0),
         faction: FactionId(1),
-        start: NavStart::Falling { pos: Vec3::new(FIELD.x, FIELD.y, 30.0), parachute: true },
-        goal: LOW,
+        start,
+        goal,
         now: Tick(1),
         profile: NavAgentProfile::default(),
         vehicles: Some(Vec::new()),
     };
-    let p = nav.plan(&r, &NoOverlay).expect("a plan from the air");
-    let end = p.legs.last().expect("leg").end;
-    assert_eq!(island(&nav, end), island(&nav, FIELD), "{end:?}");
+    nav.plan(&r, &NoOverlay)
+}
+
+#[test]
+fn a_start_in_a_vehicle_in_the_water_or_the_air_keeps_an_islet_goal() {
+    // Review BP1 S3: the islet may be the helicopter's rooftop or a boat's island: such starts are never redirected
+    // (they reach the goal itself or fail).
+    let starts = [
+        NavStart::Falling { pos: Vec3::new(FIELD.x, FIELD.y, 30.0), parachute: true },
+        NavStart::Swimming(FIELD),
+        NavStart::InVehicle { vehicle: EntityId::new(9, 0), seat: 0, pos: FIELD },
+    ];
+    for start in starts {
+        let mut nav = bridge();
+        if let Ok(p) = ask(&mut nav, start, LOW) {
+            let end = p.legs.last().expect("leg").end;
+            assert_ne!(island(&nav, end), island(&nav, FIELD), "{start:?} moved to the field: {end:?}");
+        }
+    }
+}
+
+#[test]
+fn a_redirect_is_remembered_for_the_next_ask() {
+    let mut nav = bridge();
+    assert!(plan(&mut nav, FIELD, LOW).is_ok());
+    let fresh = nav.failures_fresh();
+    let p = plan(&mut nav, FIELD, LOW).expect("the remembered redirect");
+    assert_eq!(nav.failures_fresh(), fresh, "the goal itself was searched again");
+    assert_eq!(island(&nav, p.legs.last().expect("leg").end), island(&nav, FIELD));
+}
+
+#[test]
+fn an_objectives_goal_moves_only_within_arming_range() {
+    // the objective platform's edge is 5 m from its centre: beyond ISLET_OBJECTIVE_REACH (2 m), so the goal stays (and
+    // fails) rather than send bots where they cannot arm or capture it
+    let mut nav = bridge();
+    nav.set_objectives(&[[OBJ.x, OBJ.y, OBJ.z]]);
+    assert_eq!(plan(&mut nav, FIELD, OBJ).map(|_| ()), Err(PlanError::NoPath));
 }
