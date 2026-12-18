@@ -324,6 +324,11 @@ impl<'a> World<'a> {
         self.dynamic.dirty.len()
     }
 
+    /// Put tiles back on the rebuild queue (review BP2 S3: jobs a dead worker thread took with it).
+    pub fn requeue(&mut self, tiles: &[TileKey]) {
+        self.dynamic.dirty.extend(tiles.iter().copied());
+    }
+
     /// The queued tiles, in rebuild order.
     pub fn queued(&self) -> Vec<TileKey> {
         self.dynamic.dirty.iter().copied().collect()

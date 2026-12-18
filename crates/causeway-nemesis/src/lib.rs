@@ -216,30 +216,44 @@ impl Default for BridgeOptions {
 struct RebuildWorker {
     jobs: Option<mpsc::Sender<RebuildJob>>,
     built: mpsc::Receiver<(RebuildJob, Option<causeway_format::nav::NavTile>)>,
-    in_flight: usize,
+    /// The tiles sent out and not yet received, in order (re-queued if the thread dies).
+    in_flight: std::collections::VecDeque<TileKey>,
+    /// Set on drop: the thread stops before its next job instead of building what is still queued.
+    cancel: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
+
+/// The worker thread's stack (review BP2 N3: an 8 MB reservation is a lot of a 32-bit game's address space; the
+/// build's recursion-free passes run on the 1 MB server thread in-line).
+const WORKER_STACK: usize = 2 << 20;
 
 impl RebuildWorker {
     fn start(builder: Arc<dyn TileBuilder + Send + Sync>) -> std::io::Result<Self> {
         let (jobs, rx) = mpsc::channel::<RebuildJob>();
         let (tx, built) = mpsc::channel();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::clone(&cancel);
         let thread =
-            std::thread::Builder::new().name("causeway-rebuild".into()).stack_size(8 << 20).spawn(move || {
+            std::thread::Builder::new().name("causeway-rebuild".into()).stack_size(WORKER_STACK).spawn(move || {
                 for job in rx {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
                     let tile = builder.build(&job);
                     if tx.send((job, tile)).is_err() {
                         break;
                     }
                 }
             })?;
-        Ok(Self { jobs: Some(jobs), built, in_flight: 0, thread: Some(thread) })
+        Ok(Self { jobs: Some(jobs), built, in_flight: std::collections::VecDeque::new(), cancel, thread: Some(thread) })
     }
 }
 
 impl Drop for RebuildWorker {
     fn drop(&mut self) {
-        // the thread ends after the job in hand once its queue is closed
+        // review BP2 S4: the thread ends after the job in hand, not after every job still queued (a level change
+        // drops the bridge under the host's adapter lock)
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         self.jobs = None;
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -271,6 +285,10 @@ pub struct CausewayNav {
     builder: Option<Box<dyn TileBuilder>>,
     /// Round BOT-PERF-2: tiles built on a worker thread instead ([`Self::with_rebuild_worker`]).
     worker: Option<RebuildWorker>,
+    /// The worker's builder, kept to build in-line if its thread dies (review BP2 S3).
+    shared: Option<Arc<dyn TileBuilder + Send + Sync>>,
+    /// Times a dead worker thread was replaced by in-line builds.
+    worker_fallbacks: u64,
     /// (objective seed, lane end) and (spawn seed, lane start) of the tactical layer's lanes.
     objectives: Vec<(u32, [f32; 3])>,
     spawns: Vec<(u32, [f32; 3])>,
@@ -527,6 +545,8 @@ impl CausewayNav {
             version: 0,
             builder: None,
             worker: None,
+            shared: None,
+            worker_fallbacks: 0,
             objectives,
             spawns,
             host_objectives: Vec::new(),
@@ -579,6 +599,7 @@ impl CausewayNav {
 
     /// [`Self::with_rebuild_worker`] on a bridge in place.
     pub fn set_rebuild_worker(&mut self, builder: Arc<dyn TileBuilder + Send + Sync>) {
+        self.shared = Some(Arc::clone(&builder));
         match RebuildWorker::start(Arc::clone(&builder)) {
             Ok(w) => {
                 self.worker = Some(w);
@@ -592,11 +613,48 @@ impl CausewayNav {
     }
 
     /// One tick of the worker (round BOT-PERF-2): swap in what it built (up to `swaps` tiles), send out new jobs.
-    /// Returns the tiles swapped in.
+    /// Returns the tiles swapped in. A dead thread (a builder panic in an unwinding host) hands over to in-line
+    /// builds with the same builder, and the tiles it held go back on the queue (review BP2 S3).
     fn worker_step(&mut self, swaps: u32) -> Vec<TileKey> {
         let Some(w) = self.worker.as_mut() else { return Vec::new() };
-        let done: Vec<_> = w.built.try_iter().take(swaps.max(1) as usize).collect();
-        w.in_flight -= done.len();
+        let mut done = Vec::new();
+        let mut dead = false;
+        while done.len() < swaps.max(1) as usize {
+            match w.built.try_recv() {
+                Ok(d) => {
+                    w.in_flight.pop_front();
+                    done.push(d);
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    dead = true;
+                    break;
+                }
+            }
+        }
+        while !dead && w.in_flight.len() <= swaps.max(1) as usize {
+            let Some(job) = self.world.next_job() else { break };
+            let key = job.key;
+            match w.jobs.as_ref().map(|tx| tx.send(job).is_ok()) {
+                Some(true) => w.in_flight.push_back(key),
+                _ => {
+                    self.world.requeue(&[key]);
+                    dead = true;
+                }
+            }
+        }
+        if dead && let Some(w) = self.worker.take() {
+            // whatever it finished before it died still swaps in; the rest is built again in-line
+            for d in w.built.try_iter() {
+                done.push(d);
+            }
+            let lost: Vec<TileKey> =
+                w.in_flight.iter().copied().filter(|k| !done.iter().any(|(j, _)| j.key == *k)).collect();
+            self.world.requeue(&lost);
+            drop(w);
+            self.builder = self.shared.clone().map(|b| Box::new(SharedBuilder(b)) as Box<dyn TileBuilder>);
+            self.worker_fallbacks += 1;
+        }
         let mut rebuilt = Vec::new();
         if !done.is_empty() {
             let rep = self.world.swap_built(done, true);
@@ -608,24 +666,17 @@ impl CausewayNav {
             }
             rebuilt = rep.rebuilt;
         }
-        let Some(w) = self.worker.as_mut() else { return rebuilt };
-        while w.in_flight <= swaps.max(1) as usize {
-            let Some(job) = self.world.next_job() else { break };
-            match w.jobs.as_ref().map(|tx| tx.send(job).is_ok()) {
-                Some(true) => w.in_flight += 1,
-                // the thread is gone (it panicked): build in-line from now on
-                _ => {
-                    self.worker = None;
-                    break;
-                }
-            }
-        }
         rebuilt
     }
 
     /// Tiles a worker is building now (round BOT-PERF-2).
     pub fn rebuilds_in_flight(&self) -> usize {
-        self.worker.as_ref().map_or(0, |w| w.in_flight)
+        self.worker.as_ref().map_or(0, |w| w.in_flight.len())
+    }
+
+    /// Times the worker thread died and in-line builds took over (review BP2 S3; 0 in a healthy run).
+    pub fn worker_fallbacks(&self) -> u64 {
+        self.worker_fallbacks
     }
 
     /// Registers (or replaces) a vehicle entity's causeway description.

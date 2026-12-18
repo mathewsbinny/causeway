@@ -240,3 +240,66 @@ fn a_worker_thread_rebuilds_the_tiles_and_swaps_them_in_on_observe() {
     assert!((out.eta_s - p.eta_s).abs() < 1e-3, "{} {}", out.eta_s, p.eta_s);
     drop(nav); // joins the worker
 }
+
+/// A builder that panics on its first tile, then builds as [`Rebuilder`] does (review BP2 S3).
+struct DiesOnce(Rebuilder, std::sync::atomic::AtomicBool);
+
+impl causeway_runtime::TileBuilder for DiesOnce {
+    fn build(&self, job: &causeway_runtime::RebuildJob) -> Option<causeway_format::nav::NavTile> {
+        if !self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            panic!("test: the worker's builder dies on its first tile");
+        }
+        self.0.build(job)
+    }
+}
+
+#[test]
+fn a_dead_worker_hands_over_to_in_line_builds_and_loses_no_tile() {
+    let classes = World::load(nav_bytes()).expect("world").classes().to_vec();
+    let builder = std::sync::Arc::new(DiesOnce(Rebuilder::new(&classes), std::sync::atomic::AtomicBool::new(false)));
+    let mut nav = CausewayNav::new(nav_bytes(), BridgeOptions::default()).expect("bridge").with_rebuild_worker(builder);
+    fall(&mut nav, 400);
+    let mut t = 2;
+    while nav.counters().pending > 0 || nav.rebuilds_in_flight() > 0 {
+        nav.observe(Tick(t), &[]);
+        t += 1;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(t < 20_000, "the tiles were never rebuilt");
+    }
+    assert_eq!(nav.worker_fallbacks(), 1);
+    let mut inline = bridge();
+    fall(&mut inline, 400);
+    assert_eq!(nav.counters().tiles_rebuilt, inline.counters().tiles_rebuilt, "the dead worker's tile built again");
+    nav.plan(&req(t, IN_PEN), &NoOverlay).expect("out of the pen over the rubble");
+}
+
+/// A builder that takes `ms` per tile.
+struct Slow(Rebuilder, u64);
+
+impl causeway_runtime::TileBuilder for Slow {
+    fn build(&self, job: &causeway_runtime::RebuildJob) -> Option<causeway_format::nav::NavTile> {
+        std::thread::sleep(std::time::Duration::from_millis(self.1));
+        self.0.build(job)
+    }
+}
+
+#[test]
+fn dropping_the_bridge_stops_its_worker_after_the_tile_in_hand() {
+    // review BP2 S4: the tiles still queued for the worker are not built on drop (a level change drops the bridge
+    // under the host's lock)
+    let classes = World::load(nav_bytes()).expect("world").classes().to_vec();
+    let opts =
+        BridgeOptions { rebuild_budget: Some(causeway_runtime::RebuildBudget::tiles(8)), ..BridgeOptions::default() };
+    let mut nav = CausewayNav::new(nav_bytes(), opts)
+        .expect("bridge")
+        .with_rebuild_worker(std::sync::Arc::new(Slow(Rebuilder::new(&classes), 400)));
+    fall(&mut nav, 400);
+    fall(&mut nav, 500);
+    nav.observe(Tick(2), &[]);
+    let sent = nav.rebuilds_in_flight();
+    assert!(sent >= 2, "jobs out: {sent}");
+    let t0 = std::time::Instant::now();
+    drop(nav);
+    let ms = t0.elapsed().as_millis();
+    assert!(ms < 700, "drop took {ms} ms with {sent} tiles of 400 ms queued: it built the queue");
+}
