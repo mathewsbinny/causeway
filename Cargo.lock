@@ -22,6 +22,7 @@ version = "0.1.0"
 dependencies = [
  "causeway-build",
  "causeway-format",
+ "causeway-nemesis",
  "causeway-runtime",
  "causeway-steer",
  "nemesis-ai",
@@ -80,7 +81,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "nemesis-ai"
 version = "0.1.0"
-source = "git+https://github.com/mathewsbinny/nemesis.git?rev=59993b76d85b2112eb686c1ae21e8c53264f4665#59993b76d85b2112eb686c1ae21e8c53264f4665"
+source = "git+https://github.com/mathewsbinny/nemesis.git?rev=e37a77f8802462040a25c7bd950299ec1826221c#e37a77f8802462040a25c7bd950299ec1826221c"
 dependencies = [
  "nemesis-core",
  "nemesis-nav",
@@ -90,7 +91,7 @@ dependencies = [
 [[package]]
 name = "nemesis-core"
 version = "0.1.0"
-source = "git+https://github.com/mathewsbinny/nemesis.git?rev=59993b76d85b2112eb686c1ae21e8c53264f4665#59993b76d85b2112eb686c1ae21e8c53264f4665"
+source = "git+https://github.com/mathewsbinny/nemesis.git?rev=e37a77f8802462040a25c7bd950299ec1826221c#e37a77f8802462040a25c7bd950299ec1826221c"
 dependencies = [
  "nemesis-proto",
 ]
@@ -98,7 +99,7 @@ dependencies = [
 [[package]]
 name = "nemesis-nav"
 version = "0.1.0"
-source = "git+https://github.com/mathewsbinny/nemesis.git?rev=59993b76d85b2112eb686c1ae21e8c53264f4665#59993b76d85b2112eb686c1ae21e8c53264f4665"
+source = "git+https://github.com/mathewsbinny/nemesis.git?rev=e37a77f8802462040a25c7bd950299ec1826221c#e37a77f8802462040a25c7bd950299ec1826221c"
 dependencies = [
  "nemesis-core",
  "nemesis-proto",
@@ -107,13 +108,14 @@ dependencies = [
 [[package]]
 name = "nemesis-proto"
 version = "0.1.0"
-source = "git+https://github.com/mathewsbinny/nemesis.git?rev=59993b76d85b2112eb686c1ae21e8c53264f4665#59993b76d85b2112eb686c1ae21e8c53264f4665"
+source = "git+https://github.com/mathewsbinny/nemesis.git?rev=e37a77f8802462040a25c7bd950299ec1826221c#e37a77f8802462040a25c7bd950299ec1826221c"
 
 [[package]]
 name = "nemesis-sim"
 version = "0.1.0"
-source = "git+https://github.com/mathewsbinny/nemesis.git?rev=59993b76d85b2112eb686c1ae21e8c53264f4665#59993b76d85b2112eb686c1ae21e8c53264f4665"
+source = "git+https://github.com/mathewsbinny/nemesis.git?rev=e37a77f8802462040a25c7bd950299ec1826221c#e37a77f8802462040a25c7bd950299ec1826221c"
 dependencies = [
+ "nemesis-ai",
  "nemesis-core",
  "nemesis-proto",
 ]

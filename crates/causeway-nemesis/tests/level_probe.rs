@@ -55,6 +55,12 @@ fn probe_a_baked_level() {
             objectives.push(p);
         }
     }
+    // CW_PROBE_REACH (round BOT-PERF-2): the objectives handed over as the host's, with this use radius (bfo: the
+    // M-COM's UseWithinRadius, 2 m)
+    if let Some(r) = std::env::var("CW_PROBE_REACH").ok().and_then(|v| v.parse::<f32>().ok()) {
+        let pts: Vec<([f32; 3], f32)> = objectives.iter().map(|o: &Vec3| ([o.x, o.y, o.z], r)).collect();
+        nav.set_objectives(&pts);
+    }
     let mut extra: Vec<Vec3> = Vec::new();
     if let Some(f) = std::env::var_os("CW_PROBE_POINTS") {
         for line in std::fs::read_to_string(f).expect("points").lines() {

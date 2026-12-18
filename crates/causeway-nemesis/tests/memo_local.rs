@@ -140,8 +140,9 @@ fn a_search_cut_by_the_tick_budget_goes_on_next_tick_and_ends_alike() {
     let mut cut = bridge();
     let (r, ticks) = budgeted(&mut cut, 5, IN_PEN);
     assert_eq!(r.err(), all.err());
-    assert!(ticks > 2, "the search was cut ({ticks} ticks)");
-    assert!(cut.counters().plans_deferred >= ticks - 1);
+    // round BOT-PERF-2: the pen is an island of its own, so set-up answers at once (no search to cut)
+    assert_eq!(ticks, 1);
+    assert_eq!(cut.counters().plans_deferred, 0);
     assert_eq!(cut.counters().failures_fresh, 1);
     // asked again: remembered, no search
     assert_eq!(cut.plan(&req(ticks + 1, IN_PEN), &NoOverlay).err(), Some(PlanError::NoPath));

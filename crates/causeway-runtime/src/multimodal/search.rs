@@ -461,6 +461,9 @@ struct Core {
     pool: NodePool,
     danger_cache: FnvMap<(u64, u64, u8), u64>,
     error: Option<MmError>,
+    /// Round BOT-PERF-2: set-up found no way onto the goal's foot island (no start, vehicle stop or flight end on
+    /// it): `NoPath` without a search; its explored tiles are the start islands'.
+    cut_off: bool,
 }
 
 enum PhaseE<'e> {
@@ -614,6 +617,7 @@ impl<'e> MmPlanner<'e> {
                 pool: NodePool::default(),
                 danger_cache: FnvMap::default(),
                 error: None,
+                cut_off: false,
             },
             phase: PhaseE::Search,
             work: 0,
@@ -694,6 +698,30 @@ impl<'e> MmPlanner<'e> {
     /// edge out of the explored region (see [`ReachKey::rebased`]). `None` when a walked layer has no abstract graph
     /// (its attachments search every tile).
     pub fn explored_tiles(&self, world: &World<'_>) -> Option<Vec<TileKey>> {
+        if self.c.cut_off {
+            // what the search would have closed: every tile of the start islands (round BOT-PERF-2)
+            let layer = self.c.layers.first()?;
+            let ci = layer.ci as u16;
+            let starts: Vec<u32> = self
+                .c
+                .pts
+                .iter()
+                .filter(|p| p.start.is_some())
+                .filter_map(|p| world.island(PolyRef { class: ci, id: p.gid }))
+                .collect();
+            let m = &world.meshes[layer.ci];
+            let mut out: Vec<TileKey> = Vec::new();
+            for s in m.slots.iter().filter(|s| s.live) {
+                if (s.poly_base..s.poly_base + s.poly_count)
+                    .any(|id| m.island.get(id as usize).is_some_and(|i| starts.contains(i)))
+                {
+                    out.push(s.key);
+                }
+            }
+            out.sort_unstable_by_key(|k| (k.layer, k.tx, k.ty));
+            out.dedup();
+            return Some(out);
+        }
         if self.c.layers.iter().any(|l| !l.hpa) {
             return None;
         }
@@ -795,6 +823,8 @@ impl<'e> MmPlanner<'e> {
         self.c.open.clear();
         self.c.trans.clear();
         self.c.danger_cache.clear();
+        self.c.error = None;
+        self.c.cut_off = false;
         self.c.epoch = world.epoch();
         let agent = self.agent();
         let foot = self.layer_of(world, agent.foot).ok_or(MmError::UnknownClass)?;
@@ -937,6 +967,35 @@ impl<'e> MmPlanner<'e> {
         }
         if seeds.is_empty() {
             return Err(MmError::OffMesh);
+        }
+        // Round BOT-PERF-2: the goal is a foot point, and foot nodes are entered only at a start, at a vehicle's
+        // stop (its alight point) or at the end of a flight; from there a search walks the foot layer, whose
+        // abstract graph never leaves an island (islands follow the same usable links). When none of those entry
+        // points lies on the goal's island, the search would close everything it can reach to report NoPath
+        // (MP_012GR: up to 700 ms for a goal on an islet): answer NoPath at the first step instead.
+        {
+            let ci = self.c.layers[0].ci as u16;
+            let isl = |gid: u32| world.island(PolyRef { class: ci, id: gid });
+            let goal = isl(self.c.pts[self.c.goal_pt as usize].gid);
+            let mut entries: Vec<u32> = seeds
+                .iter()
+                .filter(|&&(_, mode, _, _)| mode == FOOT)
+                .map(|&(i, _, _, _)| i)
+                .chain(self.c.pts.iter().filter_map(|p| p.alight.map(|a| a.0)))
+                .chain(self.c.vehs.iter().flat_map(|v| v.hops.iter().map(|h| h.foot)))
+                .collect();
+            entries.sort_unstable();
+            entries.dedup();
+            let cut_off = goal.is_some()
+                && entries.iter().all(|&i| {
+                    let p = &self.c.pts[i as usize];
+                    p.layer == Some(0) && isl(p.gid).is_some_and(|s| Some(s) != goal)
+                });
+            if cut_off {
+                self.c.error = Some(MmError::NoPath);
+                self.c.cut_off = true;
+                return Ok(());
+            }
         }
         for (i, mode, t, d) in seeds {
             let k = key(mode, PT | i);

@@ -495,6 +495,13 @@ impl<'a> World<'a> {
             })
     }
 
+    /// Whether none of a stamp's tiles was swapped since it was taken (and the world was not compacted), link state
+    /// changes ignored (round MERGE-BP1): the steering followers wait at a closed door or an unbreached part
+    /// themselves, so only [`Self::still_valid`]'s planner checks count link changes.
+    pub fn tiles_valid(&self, s: &VersionStamp) -> bool {
+        s.generation == self.generation() && s.tiles.iter().all(|&(k, r)| self.tile_revision(k).unwrap_or(0) == r)
+    }
+
     /// How many times the off-mesh links of a tile (or links reaching into it) changed state (round BOT-PERF-2):
     /// [`Self::set_door`] and [`Self::set_breached`] move it, a tile swap does not.
     pub fn link_revision(&self, key: TileKey) -> u32 {

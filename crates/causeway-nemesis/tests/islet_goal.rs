@@ -2,8 +2,10 @@
 //! MP_012GR's objectives are) is moved to the nearest point of the agent's island within `ISLET_REACH`; a goal on a
 //! top higher than that reach, or a goal the agent's island already holds, stays where it is.
 //!
-//! Round BOT-PERF-2 (review BP1 S3): only after a foot plan to the goal itself found no path, never for a start in a
-//! vehicle, in the water or in the air, and an objective's goal only within `ISLET_OBJECTIVE_REACH`.
+//! Round BOT-PERF-2 (review BP1 S3): only after a foot plan to the goal itself found no path, never for a start
+//! swimming, falling or in a vehicle, and an objective's goal only within its use radius in 3-D (the host's, else
+//! `ISLET_OBJECTIVE_REACH`). A foot start off the foot mesh (MP_012GR's off-mesh spawns, see level_probe) counts as
+//! on the level's largest island.
 
 use std::sync::OnceLock;
 
@@ -137,6 +139,23 @@ fn an_objectives_goal_moves_only_within_arming_range() {
     // the objective platform's edge is 5 m from its centre: beyond ISLET_OBJECTIVE_REACH (2 m), so the goal stays (and
     // fails) rather than send bots where they cannot arm or capture it
     let mut nav = bridge();
-    nav.set_objectives(&[[OBJ.x, OBJ.y, OBJ.z]]);
+    nav.set_objectives(&[([OBJ.x, OBJ.y, OBJ.z], 2.0)]);
+    assert_eq!(plan(&mut nav, FIELD, OBJ).map(|_| ()), Err(PlanError::NoPath));
+}
+
+#[test]
+fn an_objectives_goal_moves_within_its_use_radius_in_3d() {
+    // the field's mesh stops a soldier's radius (0.4 m) from the platform's wall, 5 m from its centre, 1.5 m below
+    // its top: the nearest point a soldier stands on is about 5.6 m from the objective in 3-D
+    let edge = Vec3::new(OBJ.x - 5.4, OBJ.y, 0.0).distance(OBJ);
+    let mut nav = bridge();
+    nav.set_objectives(&[([OBJ.x, OBJ.y, OBJ.z], edge + 0.3)]);
+    let p = plan(&mut nav, FIELD, OBJ).expect("within the use radius");
+    let end = p.legs.last().expect("leg").end;
+    assert!(end.distance(OBJ) <= edge + 0.3, "{end:?}");
+    assert_eq!(island(&nav, end), island(&nav, FIELD));
+    // in plan alone the edge is within 5.5 m, but not with the height: the goal stays
+    let mut nav = bridge();
+    nav.set_objectives(&[([OBJ.x, OBJ.y, OBJ.z], 5.5)]);
     assert_eq!(plan(&mut nav, FIELD, OBJ).map(|_| ()), Err(PlanError::NoPath));
 }

@@ -69,8 +69,10 @@ pub const GOAL_REACH: [f32; 3] = [12.0, 12.0, 20.0];
 /// MP_012GR's cut-off objectives are 4-5 m below or above the main island's nearest polygon).
 pub const ISLET_REACH: [f32; 3] = [12.0, 12.0, 6.0];
 
-/// How far an objective's goal on an islet may move (round BOT-PERF-2, review BP1 S3): within arming / capture
-/// range of it, metres in plan. Farther, the goal stays (and fails) rather than send bots where they cannot use it.
+/// How far an objective's goal on an islet may move when the host gave no objectives (round BOT-PERF-2, review BP1
+/// S3): BFBC2's M-COM use radius (`UseWithinRadius`, read live on MP_012GR: 2 m), metres from the objective. See
+/// [`CausewayNav::set_objectives`] for how a reach bounds the move. Farther, the goal stays (and fails) rather
+/// than send bots where they cannot use it.
 pub const ISLET_OBJECTIVE_REACH: f32 = 2.0;
 
 /// A goal is an objective's when it lies this close (in plan, metres) to an objective of the tactical layer.
@@ -223,8 +225,8 @@ pub struct CausewayNav {
     /// (objective seed, lane end) and (spawn seed, lane start) of the tactical layer's lanes.
     objectives: Vec<(u32, [f32; 3])>,
     spawns: Vec<(u32, [f32; 3])>,
-    /// The host's objectives ([`Self::set_objectives`]).
-    host_objectives: Vec<[f32; 3]>,
+    /// The host's objectives and their reach ([`Self::set_objectives`]).
+    host_objectives: Vec<([f32; 3], f32)>,
     events_applied: u64,
     tiles_rebuilt: u64,
     plans_made: u64,
@@ -249,8 +251,10 @@ pub struct CausewayNav {
     /// Agents waiting for plan budget: since when (ms; the order they are served in) and when they last asked.
     waiting: BTreeMap<u32, (u64, u64)>,
     plans_deferred: u64,
-    /// Round BOT-PERF-2 (review BP1 S3): islet redirects, by world epoch: (start island, goal polygon) -> the
-    /// replacement goal, recorded after a foot plan to the goal itself found no path.
+    /// Round BOT-PERF-2 (review BP1 S3): islet redirects, by world generation: (start island, goal polygon) -> the
+    /// replacement goal, recorded after a foot plan to the goal itself found no path; checked again on each use
+    /// (the goal still on another island than the start's, the replacement still off the goal's), so destruction
+    /// elsewhere keeps them.
     islets: (u64, BTreeMap<(u32, u32), [f64; 3]>),
     /// The start and goal `plan_inner` last planned between (after the off-surface snap), and whether its goal was
     /// an islet redirect.
@@ -502,11 +506,13 @@ impl CausewayNav {
         self
     }
 
-    /// The level's objectives as the host knows them (capture points, M-COMs; causeway frame), besides the ends of
-    /// the tactical layer's lanes (round BOT-PERF-2): an objective's goal on an islet moves only within
+    /// The level's objectives as the host knows them (round BOT-PERF-2; causeway frame), each with the distance
+    /// within which a soldier uses it (a capture area's radius; an M-COM's `UseWithinRadius`, which the game tests
+    /// on the soldier's position in 3-D): a goal at one of them on an islet moves only to a point that close in
+    /// 3-D, and within [`ISLET_REACH`]. Without the host's, a goal at a lane end of the tactical layer moves only
     /// [`ISLET_OBJECTIVE_REACH`]. Replaces the host's earlier set.
-    pub fn set_objectives(&mut self, points: &[[f32; 3]]) {
-        self.host_objectives = points.to_vec();
+    pub fn set_objectives(&mut self, objectives: &[([f32; 3], f32)]) {
+        self.host_objectives = objectives.to_vec();
     }
 
     /// Registers (or replaces) a vehicle entity's causeway description.
@@ -800,12 +806,13 @@ impl CausewayNav {
     }
 
     /// A goal's replacement when it lies on an islet (round BOT-PERF-1, P1; narrowed in round BOT-PERF-2, review
-    /// BP1 S3): for a foot start, when the goal's walkable point is on another, smaller island than the start's, the
-    /// point of the start's island (or else of the level's largest) within [`ISLET_REACH`] of the goal nearest to
-    /// it, height counting [`ISLET_Z_WEIGHT`] times; an objective's goal moves only within
-    /// [`ISLET_OBJECTIVE_REACH`]. `None` keeps the goal. Asked only after a plan to the goal itself found no path
-    /// (the islet may still be reached by swimming, a boat or a helicopter); with the start island and the goal's
-    /// polygon, for [`Self::islets`].
+    /// BP1 S3): for a foot start (one off the mesh, in the water or at an off-mesh spawn, counts as on the level's
+    /// largest island), when the goal's walkable point is on another, smaller island than the start's, the point
+    /// of the start's island (or else of the level's largest) within [`ISLET_REACH`] of the goal nearest to it,
+    /// height counting [`ISLET_Z_WEIGHT`] times; an objective's goal moves only within its reach (see
+    /// [`CausewayNav::set_objectives`]). `None` keeps the goal. Asked only after a plan to the goal itself found no
+    /// path (the islet may still be reached by swimming, a boat or a helicopter); with the start island and the
+    /// goal's polygon, for [`Self::islets`].
     fn islet_goal(&self, start: &Start, goal: [f64; 3]) -> Option<((u32, u32), [f64; 3])> {
         let Start::Foot(at) = *start else { return None };
         let foot = self.opts.foot;
@@ -813,23 +820,41 @@ impl CausewayNav {
         let snap = |p: [f64; 3], ext: [f32; 3]| self.world.nearest_in(foot, f32s(p), ext).ok();
         let g = snap(goal, [4.0, 4.0, 2.0]).or_else(|| snap(goal, GOAL_REACH))?;
         let to = self.world.island(g.poly)?;
-        let from = snap(at, [4.0, 4.0, 2.0]).and_then(|n| self.world.island(n.poly))?;
-        if from == to {
+        // a start off the foot mesh (in the water, at an off-mesh spawn) has no island: the largest stands in
+        let from = snap(at, [4.0, 4.0, 2.0]).and_then(|n| self.world.island(n.poly));
+        if from == Some(to) {
             return None;
         }
         let g32 = f32s(goal);
         let near = |q: &[f32; 3]| (q[0] - g32[0]).powi(2) + (q[1] - g32[1]).powi(2) <= OBJECTIVE_NEAR * OBJECTIVE_NEAR;
-        let objective = self.nearest_objective(g32, OBJECTIVE_NEAR).is_some() || self.host_objectives.iter().any(near);
-        let reach = if objective { ISLET_OBJECTIVE_REACH } else { ISLET_REACH[0] };
+        let used = match self.host_objectives.iter().filter(|o| near(&o.0)).map(|o| o.1).reduce(f32::min) {
+            Some(r) => Some(r.max(0.0)),
+            None if self.host_objectives.is_empty() && self.nearest_objective(g32, OBJECTIVE_NEAR).is_some() => {
+                Some(ISLET_OBJECTIVE_REACH)
+            }
+            None => None,
+        };
+        let ext = match used {
+            Some(r) => [r.min(ISLET_REACH[0]), r.min(ISLET_REACH[0]), r.min(ISLET_REACH[2])],
+            None => ISLET_REACH,
+        };
         let size = |i: u32| self.world.island_size(foot, i);
-        [Some(from), self.largest_island()]
+        [from, self.largest_island()]
             .into_iter()
             .flatten()
             .filter(|&i| i != to && size(i) > size(to))
             .find_map(|i| {
-                self.world.nearest_on_island(foot, f32s(goal), [reach, reach, ISLET_REACH[2]], i, ISLET_Z_WEIGHT).ok()
+                // the polygon search box is loose: the point itself must lie within reach (an objective's in 3-D,
+                // as the game tests a soldier's position, which the mesh's edge already bounds by its radius)
+                self.world.nearest_on_island(foot, g32, ext, i, ISLET_Z_WEIGHT).ok().filter(|n| {
+                    let (dx, dy, dz) = (n.pos[0] - g32[0], n.pos[1] - g32[1], (n.pos[2] - g32[2]).abs());
+                    let plan = (dx * dx + dy * dy).sqrt();
+                    plan <= ext[0] && dz <= ext[2] && used.is_none_or(|r| (plan * plan + dz * dz).sqrt() <= r)
+                })
             })
-            .map(|n| ((from, g.poly.id), [f64::from(n.pos[0]), f64::from(n.pos[1]), f64::from(n.pos[2])]))
+            .map(|n| {
+                ((from.unwrap_or(u32::MAX), g.poly.id), [f64::from(n.pos[0]), f64::from(n.pos[1]), f64::from(n.pos[2])])
+            })
     }
 
     /// The foot class's largest island (cached per world epoch).
@@ -846,9 +871,9 @@ impl CausewayNav {
 
     /// The redirect recorded for this start and goal on the current world (see [`Self::islets`]).
     fn islet_redirect(&mut self, start: &Start, goal: [f64; 3]) -> Option<[f64; 3]> {
-        let epoch = self.world.epoch();
-        if self.islets.0 != epoch {
-            self.islets = (epoch, BTreeMap::new());
+        let generation = self.world.generation();
+        if self.islets.0 != generation {
+            self.islets = (generation, BTreeMap::new());
             return None;
         }
         if self.islets.1.is_empty() {
@@ -858,11 +883,22 @@ impl CausewayNav {
         let foot = self.opts.foot;
         let snap =
             |p: [f64; 3]| self.world.nearest_in(foot, [p[0] as f32, p[1] as f32, p[2] as f32], [4.0, 4.0, 2.0]).ok();
-        let from = snap(at).and_then(|n| self.world.island(n.poly))?;
+        let from = snap(at).and_then(|n| self.world.island(n.poly));
         let g = snap(goal).or_else(|| {
             self.world.nearest_in(foot, [goal[0] as f32, goal[1] as f32, goal[2] as f32], GOAL_REACH).ok()
         })?;
-        self.islets.1.get(&(from, g.poly.id)).copied()
+        let key = (from.unwrap_or(u32::MAX), g.poly.id);
+        let to = *self.islets.1.get(&key)?;
+        // still cut off from the start (the goal not on its island) and the replacement still on another island
+        // than the goal's (the start's, or the largest that stood in for it)
+        let lands = snap(to).and_then(|n| self.world.island(n.poly));
+        let goal_island = self.world.island(g.poly);
+        let still = from.is_none_or(|f| goal_island != Some(f)) && lands.is_some() && lands != goal_island;
+        if !still {
+            self.islets.1.remove(&key);
+            return None;
+        }
+        Some(to)
     }
 
     /// One plan as the bridge makes it (`NavWorld::plan` without round BOT-PERF-2's islet retry and queue
@@ -1256,9 +1292,9 @@ impl NavWorld for CausewayNav {
             && let Some((start, goal, false)) = self.last_ask
             && let Some((key, to)) = self.islet_goal(&start, goal)
         {
-            let epoch = self.world.epoch();
-            if self.islets.0 != epoch {
-                self.islets = (epoch, BTreeMap::new());
+            let generation = self.world.generation();
+            if self.islets.0 != generation {
+                self.islets = (generation, BTreeMap::new());
             }
             self.islets.1.insert(key, to);
             r = self.plan_inner(req, cost);
