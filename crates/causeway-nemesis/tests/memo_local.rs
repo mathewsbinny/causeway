@@ -159,3 +159,33 @@ fn a_search_cut_by_the_tick_budget_goes_on_next_tick_and_ends_alike() {
     // without a budget nothing is deferred
     assert_eq!(whole.counters().plans_deferred, 0);
 }
+
+#[test]
+fn a_search_cut_by_the_tick_time_budget_goes_on_and_ends_alike() {
+    // 1 us a tick (with 3 work, so this small scene's searches span ticks): every tick spends one slice and stops;
+    // the answers are the uncut ones
+    let run = |start: Vec3| {
+        let mut nav = bridge();
+        nav.set_plan_budget_us(Some(1));
+        nav.set_plan_budget(Some(3));
+        let mut tick = 1u64;
+        loop {
+            match nav.plan(&req(tick, start), &NoOverlay) {
+                Err(PlanError::WorkLimit) => {
+                    tick += 1;
+                    assert!(tick < 1_000_000, "no end");
+                }
+                r => return (r, tick, nav.counters().plans_deferred),
+            }
+        }
+    };
+    let (r, ticks, deferred) = run(IN_PEN);
+    assert_eq!(r.err(), Some(PlanError::NoPath));
+    // the pen's search may end within its first slice; every tick before the answer was a deferral
+    assert_eq!(deferred, ticks - 1);
+    let (r, ticks, deferred) = run(OUTSIDE);
+    assert!(ticks > 1 && deferred == ticks - 1, "the plan was cut: {ticks} {deferred}");
+    let all = bridge().plan(&req(1, OUTSIDE), &NoOverlay).expect("plan");
+    let p = r.expect("plan");
+    assert!(p.legs.last().expect("leg").end.distance(all.legs.last().expect("leg").end) < 0.5);
+}

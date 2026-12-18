@@ -159,7 +159,19 @@ pub struct BridgeOptions {
     /// agent asking again (nemesis asks the next tick) goes on with it. A game host sets it so no frame pays for many
     /// long searches at once.
     pub plan_budget: Option<u64>,
+    /// Wall time, microseconds, all plans of one tick may spend together, set-ups included (round BOT-PERF-1; none,
+    /// the default). As `plan_budget`, a plan that runs out is kept and answered `PlanError::WorkLimit`; the search
+    /// is stepped in slices of [`PLAN_SLICE_WORK`] and checked against the clock between them. Search work is not
+    /// time: one expansion's danger overlay and transitions cost from microseconds to milliseconds by level, so a
+    /// host after a frame-time bound sets this one.
+    pub plan_budget_us: Option<u64>,
 }
+
+/// An agent that has not asked for its plan for this long (ms) stops holding its place in the budget queue.
+const WAIT_FORGET_MS: u64 = 200;
+
+/// Search work between two clock checks under [`BridgeOptions::plan_budget_us`].
+pub const PLAN_SLICE_WORK: u64 = 32;
 
 impl Default for BridgeOptions {
     fn default() -> Self {
@@ -173,6 +185,7 @@ impl Default for BridgeOptions {
             lanes: true,
             rebuild_budget: None,
             plan_budget: None,
+            plan_budget_us: None,
         }
     }
 }
@@ -212,6 +225,10 @@ pub struct CausewayNav {
     pending: BTreeMap<u32, Pending>,
     /// The tick (host milliseconds) the budget's work counts for, and the work spent in it.
     tick_work: (u64, u64),
+    /// The tick (its `now_ms`) and the plan time spent in it, microseconds (`plan_budget_us`).
+    tick_time: (u64, u64),
+    /// Agents waiting for plan budget: since when (ms; the order they are served in) and when they last asked.
+    waiting: BTreeMap<u32, (u64, u64)>,
     plans_deferred: u64,
 }
 
@@ -332,6 +349,30 @@ fn options_eq_unweighted(a: &mut MmOptions, b: &MmOptions) -> bool {
     eq
 }
 
+/// How far an agent's start may have moved for a cut-short search to go on without a new set-up (round BOT-PERF-1).
+const RESUME_START_M: f64 = 1.0;
+
+/// Whether a request asks what a cut-short search was set up for (round BOT-PERF-1): the same agent, options and
+/// vehicles (by id: a vehicle that moved since is the plan check's business), a goal at most [`RESUME_START_M`] from
+/// the search's (a goal that follows a moving soldier or a jittered flag), a foot or swimming start as near, any other
+/// start the same.
+fn same_ask(a: &PlanRequest, b: &PlanRequest) -> bool {
+    let near = |p: [f64; 3], q: [f64; 3]| {
+        ((p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1])).sqrt() <= RESUME_START_M
+            && (p[2] - q[2]).abs() <= 2.0
+    };
+    let start = match (a.start, b.start) {
+        (Start::Foot(p), Start::Foot(q)) | (Start::Swimming(p), Start::Swimming(q)) => near(p, q),
+        (s, t) => s == t,
+    };
+    start
+        && a.agent == b.agent
+        && near(a.goal, b.goal)
+        && a.options == b.options
+        && a.vehicles.len() == b.vehicles.len()
+        && a.vehicles.iter().zip(&b.vehicles).all(|(v, w)| v.id == w.id)
+}
+
 impl std::fmt::Debug for CausewayNav {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CausewayNav")
@@ -418,6 +459,8 @@ impl CausewayNav {
             crossings: CrossingCache::new(),
             pending: BTreeMap::new(),
             tick_work: (u64::MAX, 0),
+            tick_time: (u64::MAX, 0),
+            waiting: BTreeMap::new(),
             plans_deferred: 0,
         })
     }
@@ -457,6 +500,11 @@ impl CausewayNav {
     /// Sets [`BridgeOptions::plan_budget`] (round BOT-PERF-1); searches kept under the old budget go on.
     pub fn set_plan_budget(&mut self, work: Option<u64>) {
         self.opts.plan_budget = work;
+    }
+
+    /// Sets the per-tick plan time budget, microseconds (see [`BridgeOptions::plan_budget_us`]).
+    pub fn set_plan_budget_us(&mut self, us: Option<u64>) {
+        self.opts.plan_budget_us = us;
     }
 
     /// The causeway world.
@@ -862,6 +910,22 @@ impl NavWorld for CausewayNav {
             self.failures_reused += 1;
             return Err(PlanError::NoPath);
         }
+        // The per-tick budgets (round BOT-PERF-1) are shared first come, first served by the time an agent began to
+        // wait: while agents wait, only the longest-waiting ones may spend, so the agents a host asks first each tick
+        // do not starve the rest.
+        let budgeted = self.opts.plan_budget.is_some() || self.opts.plan_budget_us.is_some();
+        if budgeted {
+            let now = self.now_ms;
+            self.waiting.retain(|_, w| now.saturating_sub(w.1) <= WAIT_FORGET_MS);
+            let first = self.waiting.values().map(|w| w.0).min();
+            if let Some(f) = first
+                && self.waiting.get(&agent_id).is_none_or(|w| w.0 > f)
+            {
+                self.waiting.entry(agent_id).or_insert((now, now)).1 = now;
+                self.plans_deferred += 1;
+                return Err(PlanError::WorkLimit);
+            }
+        }
         // The per-tick search budget (round BOT-PERF-1): once this tick's work is spent, later plans wait a tick.
         let budget = match self.opts.plan_budget {
             Some(b) => {
@@ -870,6 +934,8 @@ impl NavWorld for CausewayNav {
                 }
                 let left = b.saturating_sub(self.tick_work.1);
                 if left == 0 {
+                    let now = self.now_ms;
+                    self.waiting.entry(agent_id).or_insert((now, now)).1 = now;
                     self.plans_deferred += 1;
                     return Err(PlanError::WorkLimit);
                 }
@@ -877,119 +943,174 @@ impl NavWorld for CausewayNav {
             }
             None => None,
         };
+        let clock = std::time::Instant::now();
+        let time_left = match self.opts.plan_budget_us {
+            Some(b) => {
+                if self.tick_time.0 != self.now_ms {
+                    self.tick_time = (self.now_ms, 0);
+                }
+                let left = b.saturating_sub(self.tick_time.1);
+                if left == 0 {
+                    let now = self.now_ms;
+                    self.waiting.entry(agent_id).or_insert((now, now)).1 = now;
+                    self.plans_deferred += 1;
+                    return Err(PlanError::WorkLimit);
+                }
+                Some(left)
+            }
+            None => None,
+        };
+        // served this tick: the agent's wait ends (a search cut short below waits again, at the back)
+        self.waiting.remove(&agent_id);
         let danger = OverlayDanger(cost);
         let env = MmEnv::new(&self.air, &danger).with_crossings(&self.crossings);
-        let planner = match MmPlanner::new(&self.world, &env, &self.reservations, creq) {
-            Ok(p) => p,
-            Err(e) => {
-                let e = match e {
-                    MmError::UnknownClass | MmError::OffMesh => PlanError::OffMesh,
-                    MmError::NoPath => PlanError::NoPath,
-                    MmError::WorkLimit => PlanError::WorkLimit,
-                };
-                self.pending.remove(&agent_id);
-                self.failures_fresh += 1;
-                let cause = match self.failed.get(&agent_id) {
-                    None => CAUSE_FIRST,
-                    Some(Failed::NoPath { .. }) => CAUSE_OTHER,
-                    Some(Failed::OffMesh(k)) => {
-                        if k.epoch != epoch || k.version != version {
-                            CAUSE_WORLD
-                        } else if k.goal != goal {
-                            CAUSE_GOAL
-                        } else if k.start.is_some_and(|s| s != start) {
-                            CAUSE_START
-                        } else {
-                            CAUSE_OTHER
+        // A search the budget cut short goes on without a new set-up when the agent asks again for the same goal from
+        // about the same start on the same world (round BOT-PERF-1: a set-up per deferred tick cost more than the
+        // search it waited for); otherwise it may still go on after the set-up, when the set-up's key is the same.
+        let mut stash = None;
+        let resumed = match self.pending.remove(&agent_id) {
+            Some(p) if p.version == version && p.search.epoch() == epoch && same_ask(p.search.request(), &creq) => {
+                Some(p)
+            }
+            other => {
+                stash = other;
+                None
+            }
+        };
+        let (mut planner, reach, cause, holders, refining) = if let Some(p) = resumed {
+            let refining = p.search.refining();
+            (p.search.attach(&env), Some(p.key), p.cause, p.holders, refining)
+        } else {
+            let planner = match MmPlanner::new(&self.world, &env, &self.reservations, creq) {
+                Ok(p) => p,
+                Err(e) => {
+                    let e = match e {
+                        MmError::UnknownClass | MmError::OffMesh => PlanError::OffMesh,
+                        MmError::NoPath => PlanError::NoPath,
+                        MmError::WorkLimit => PlanError::WorkLimit,
+                    };
+                    self.pending.remove(&agent_id);
+                    self.failures_fresh += 1;
+                    let cause = match self.failed.get(&agent_id) {
+                        None => CAUSE_FIRST,
+                        Some(Failed::NoPath { .. }) => CAUSE_OTHER,
+                        Some(Failed::OffMesh(k)) => {
+                            if k.epoch != epoch || k.version != version {
+                                CAUSE_WORLD
+                            } else if k.goal != goal {
+                                CAUSE_GOAL
+                            } else if k.start.is_some_and(|s| s != start) {
+                                CAUSE_START
+                            } else {
+                                CAUSE_OTHER
+                            }
                         }
+                    };
+                    self.miss_causes[cause] += 1;
+                    // the planner's own first step (its goal snap, MmPlanner::init): when it fails, set-up never read
+                    // the start or a vehicle, so the answer holds for any start, in a vehicle too (re-review N1)
+                    let o = &self.opts.mm;
+                    let (r, h) = (o.snap[0] as f32, o.snap[1] as f32);
+                    let goal_off = e == PlanError::OffMesh
+                        && self
+                            .world
+                            .nearest_in(agent.foot, [goal[0] as f32, goal[1] as f32, goal[2] as f32], [r, r, h])
+                            .is_err();
+                    if e == PlanError::OffMesh && (off_keyed || goal_off) {
+                        let mut options = self.opts.mm.clone();
+                        options.class_time_permille.clear();
+                        options.vehicle_time_permille.clear();
+                        let start = (!goal_off).then_some(start);
+                        let k = OffKey { epoch, version, agent, start, goal, options };
+                        self.failed.insert(agent_id, Failed::OffMesh(Box::new(k)));
+                    } else {
+                        self.failed.remove(&agent_id);
                     }
-                };
-                self.miss_causes[cause] += 1;
-                // the planner's own first step (its goal snap, MmPlanner::init): when it fails, set-up never read
-                // the start or a vehicle, so the answer holds for any start, in a vehicle too (re-review N1)
-                let o = &self.opts.mm;
-                let (r, h) = (o.snap[0] as f32, o.snap[1] as f32);
-                let goal_off = e == PlanError::OffMesh
-                    && self
-                        .world
-                        .nearest_in(agent.foot, [goal[0] as f32, goal[1] as f32, goal[2] as f32], [r, r, h])
-                        .is_err();
-                if e == PlanError::OffMesh && (off_keyed || goal_off) {
-                    let mut options = self.opts.mm.clone();
-                    options.class_time_permille.clear();
-                    options.vehicle_time_permille.clear();
-                    let start = (!goal_off).then_some(start);
-                    let k = OffKey { epoch, version, agent, start, goal, options };
-                    self.failed.insert(agent_id, Failed::OffMesh(Box::new(k)));
-                } else {
-                    self.failed.remove(&agent_id);
+                    return Err(e);
                 }
-                return Err(e);
-            }
-        };
-        let reach = planner.reach_key();
-        if let (Some(r), Some(Failed::NoPath { version: v, key, raw, .. })) = (&reach, self.failed.get_mut(&agent_id))
-            && *v == version
-            && key == r
-        {
-            // Debug builds check the key's contract (re-review S2): the search it stands for must fail too. An
-            // edge added to MmPlanner::expand that the key does not record (a position, distance or time gate)
-            // shows up here in every debug test run instead of as a stale NoPath in live play. Round BOT-PERF-1:
-            // the same check covers a key kept over a world change outside the explored tiles.
-            // this request next time without a set-up
-            **raw = RawKey { epoch, req: planner.request().clone(), holders };
-            #[cfg(debug_assertions)]
+            };
+            let reach = planner.reach_key();
+            if let (Some(r), Some(Failed::NoPath { version: v, key, raw, .. })) =
+                (&reach, self.failed.get_mut(&agent_id))
+                && *v == version
+                && key == r
             {
-                let mut planner = planner;
-                let r = planner.run(&self.world);
-                debug_assert!(
-                    matches!(r, Err(MmError::NoPath | MmError::WorkLimit)),
-                    "reach key hit for agent {agent_id}, but the search finds {r:?}"
-                );
-            }
-            self.pending.remove(&agent_id);
-            self.failures_reused += 1;
-            return Err(PlanError::NoPath);
-        }
-        // What a failure of this search is put down to (round BOT-PERF-1).
-        let mut cause = match self.failed.get(&agent_id) {
-            None => CAUSE_FIRST,
-            Some(Failed::OffMesh(_)) => CAUSE_OTHER,
-            Some(Failed::NoPath { version: v, key, .. }) => {
-                if *v != version {
-                    CAUSE_WORLD
-                } else {
-                    reach.as_ref().map_or(CAUSE_UNKEYED, |r| cause_of(key.diff(r)))
+                // Debug builds check the key's contract (re-review S2): the search it stands for must fail too. An
+                // edge added to MmPlanner::expand that the key does not record (a position, distance or time gate)
+                // shows up here in every debug test run instead of as a stale NoPath in live play. Round BOT-PERF-1:
+                // the same check covers a key kept over a world change outside the explored tiles.
+                // this request next time without a set-up
+                **raw = RawKey { epoch, req: planner.request().clone(), holders };
+                #[cfg(debug_assertions)]
+                {
+                    let mut planner = planner;
+                    let r = planner.run(&self.world);
+                    debug_assert!(
+                        matches!(r, Err(MmError::NoPath | MmError::WorkLimit)),
+                        "reach key hit for agent {agent_id}, but the search finds {r:?}"
+                    );
                 }
+                self.pending.remove(&agent_id);
+                self.failures_reused += 1;
+                return Err(PlanError::NoPath);
             }
-        };
-        self.failed.remove(&agent_id);
-        // The agent's search the budget cut short goes on when its set-up is the same graph (round BOT-PERF-1).
-        let mut refining = false;
-        let mut planner = match (self.pending.remove(&agent_id), &reach) {
-            (Some(p), Some(r)) if p.version == version && p.key == *r && p.search.epoch() == epoch => {
-                cause = p.cause;
-                holders = p.holders;
-                refining = p.search.refining();
-                p.search.attach(&env)
-            }
-            _ => planner,
+            // What a failure of this search is put down to (round BOT-PERF-1).
+            let mut cause = match self.failed.get(&agent_id) {
+                None => CAUSE_FIRST,
+                Some(Failed::OffMesh(_)) => CAUSE_OTHER,
+                Some(Failed::NoPath { version: v, key, .. }) => {
+                    if *v != version {
+                        CAUSE_WORLD
+                    } else {
+                        reach.as_ref().map_or(CAUSE_UNKEYED, |r| cause_of(key.diff(r)))
+                    }
+                }
+            };
+            self.failed.remove(&agent_id);
+            // The agent's search the budget cut short goes on when its set-up is the same graph (round BOT-PERF-1).
+            let mut refining = false;
+            let planner = match (stash, &reach) {
+                (Some(p), Some(r)) if p.version == version && p.key == *r && p.search.epoch() == epoch => {
+                    cause = p.cause;
+                    holders = p.holders;
+                    refining = p.search.refining();
+                    p.search.attach(&env)
+                }
+                _ => planner,
+            };
+            (planner, reach, cause, holders, refining)
         };
         let before = planner.work;
-        let result = match budget {
-            // a search keyed on nothing (a ride's late driver) cannot be matched again, and a resumed refinement
-            // would start its leg again: both run to their end
-            Some(b) if reach.is_some() && !refining => planner.step(&self.world, b),
+        // a search keyed on nothing (a ride's late driver) cannot be matched again, and a resumed refinement would
+        // start its leg again: both run to their end
+        let sliced = reach.is_some() && !refining;
+        let result = match (budget, time_left) {
+            (b, Some(us)) if sliced => {
+                let mut work_left = b.unwrap_or(u64::MAX);
+                loop {
+                    let w0 = planner.work;
+                    let r = planner.step(&self.world, PLAN_SLICE_WORK.min(work_left));
+                    work_left = work_left.saturating_sub(planner.work - w0);
+                    if r.is_some() || work_left == 0 || clock.elapsed().as_micros() as u64 >= us {
+                        break r;
+                    }
+                }
+            }
+            (Some(b), _) if sliced => planner.step(&self.world, b),
             _ => Some(planner.run(&self.world)),
         };
         if budget.is_some() {
             self.tick_work.1 += planner.work - before;
+        }
+        if time_left.is_some() {
+            self.tick_time.1 += clock.elapsed().as_micros() as u64;
         }
         let plan = match result {
             None => {
                 let search = planner.detach();
                 let key = reach.expect("a budgeted search is keyed");
                 self.pending.insert(agent_id, Pending { search, key, version, cause, holders });
+                self.waiting.insert(agent_id, (self.now_ms + 1, self.now_ms));
                 self.plans_deferred += 1;
                 return Err(PlanError::WorkLimit);
             }

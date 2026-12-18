@@ -88,9 +88,10 @@ beach, dock, take off, land, parachute, swim). `CostOverlay` is how nemesis's le
   island within `ISLET_REACH` (round BOT-PERF-1: MP_012GR's three cut-off objectives).
 - **Failed plans:** a `NoPath` is remembered per agent and answered again without a search while the request's
   reach key holds; a world change keeps it when no rebuilt tile lies within `EXPLORED_REACH` tiles of what the
-  failed search explored. `BridgeOptions::plan_budget` caps the search work per host tick: a search cut short
-  answers `WorkLimit` (nemesis asks again next tick) and goes on where it stopped. `BridgeCounters` reports each
-  miss's cause (`MISS_CAUSES`), kept failures and deferred plans.
+  failed search explored. `BridgeOptions::plan_budget` (search work) and `plan_budget_us` (wall time, set-ups
+  included) cap the plans of one host tick: a search cut short answers `WorkLimit` (nemesis asks again next tick)
+  and goes on where it stopped, without a new set-up while the agent asks for the same goal from within a metre.
+  `BridgeCounters` reports each miss's cause (`MISS_CAUSES`), kept failures and deferred plans.
 - **Vehicles:** the host registers each vehicle entity once (`VehicleTemplate`: class, kind, team, seats). Poses come
   from `observe`; occupancy and destruction come from `SeatOccupancy` / `VehicleGone` events, so a replay rebuilds
   them.
