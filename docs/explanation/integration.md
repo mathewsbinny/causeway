@@ -4,7 +4,7 @@ type: explanation
 audience: developer
 status: current
 owner: nav
-last-reviewed: 2026-12-12
+last-reviewed: 2026-12-17
 ---
 # Integration
 
@@ -48,7 +48,7 @@ causeway; the bridge knows both; adapters and hosts sit on top.
 | `causeway-build` | the baker (`cwtool`), the synthetic corpora, the ground, vehicle, water, air and tactical bakes, the goldens and the benchmark tools (`cwvbench`, `cwsbench`, `cwabench`, `cwmbench`) | `causeway-format`, `causeway-runtime`; `rayon` behind the `parallel` feature |
 | `causeway-runtime` | load a `.cwnav` in place; nearest, A*, funnel, raycast, cost overlays, HPA*, the time-sliced planner; tile revisions and rebuilds; ground vehicles, boats and air; the multimodal planner; the tactical queries (`tact`) | `causeway-format` |
 | `causeway-steer` | steering: infantry follower, ORCA crowd with navmesh walls, ground and aircraft trackers, `SteerOutput` | `causeway-format`, `causeway-runtime` |
-| `causeway-nemesis` | the bridge: `CausewayNav` implements nemesis's `NavWorld`; `Bridge` implements the single-domain `NavBackend`; headless bot scenarios | the causeway run-time crates, `causeway-steer`, and nemesis's `nemesis-proto`, `nemesis-nav` and `nemesis-ai` by git revision |
+| `causeway-nemesis` | the bridge: `CausewayNav` implements nemesis's `NavWorld`; `Bridge` implements the single-domain `NavBackend`; headless bot scenarios; the simulation host (`sim` feature, 2.7) | the causeway run-time crates, `causeway-steer`, and nemesis's `nemesis-proto`, `nemesis-nav` and `nemesis-ai` by git revision; `nemesis-sim` with `sim` |
 
 ## 2.3 The zero-dependency rule
 
@@ -193,6 +193,26 @@ An engine uses causeway in two halves:
 
 For BFBC2, the adapter is `bc2-causeway` in the bfbc2-tool-suite and the host is battlefield-opfor's `opfor-host`.
 Their documentation covers the BFBC2 sources and the event hooks.
+
+### The simulation host (`causeway_nemesis::sim`)
+
+A host can also be tested without its engine. `causeway-nemesis`'s `sim` feature (off by default; a game host
+leaves it off) is a headless stand-in for the game on a causeway level, so a twin of a host (its real bot code with
+the engine's reads and writes replaced) runs offline on real levels:
+- `Arena` is a kinematic host: soldiers kept on the foot mesh, vehicles and their seats (mount and dismount reported
+  as `SeatOccupancy` events), scheduled destruction and damage, and falls. `FallModel::Kinematic` is the scenario
+  goldens' model; `FallModel::Ballistic` adds gravity, a canopy that opens over time (`ChuteTuning`; the canopy comes
+  from the bot's `DEPLOY_CHUTE` or from the host's own parachute key, `Arena::deploy_chute`), landing damage and
+  deaths. `Body::airborne` is the host's "in the air" read.
+- `RealLevel::open` reads a `.cwnav` and the `.cwscene` beside it: the classes by domain, soldier and vehicle spawns,
+  objectives, vehicle sites with their seats, the bounds, the concealment layer. It refuses a stale bake
+  (`stale_bake`: no `CONC` layer, or a scene other than the one baked) and builds the bridge, the host and the terrain.
+- `LevelTerrain` implements nemesis-sim's `Terrain` (ground height, step height, clear lines from the tactical
+  visibility field, concealment), so nemesis-sim's own arena and match rules also run on a real level.
+
+The host stays in the bake's frame; a host with another nemesis frame (BFBC2's mirrors y) converts at its seam.
+Level bakes are EA-derived and never committed: the real-level smoke (`tests/sim.rs`) runs when `CAUSEWAY_LEVELS`
+names a folder of `<level>/<level>.cwnav` bakes, and skips otherwise.
 
 ## 2.8 Steering and control: where the line is
 

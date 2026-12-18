@@ -25,9 +25,15 @@
 //! - **Concealment** (round BOT-17): [`concealment::concealment_grid`] hands a `.cwnav`'s `CONC` layer (ground cover
 //!   and foliage volumes) to nemesis's perception (`TacticalAgentManager::set_concealment`).
 //!
+//! - **Simulation** (round SIM-2, feature `sim`): `sim` is a headless stand-in for the game on a causeway level
+//!   (the kinematic host with seats, vehicles, falls and parachutes; a baked level's loader; the level as
+//!   nemesis-sim's `Terrain`), for offline twins of a game host.
+//!
 //! [`Bridge`] (since CW1) keeps the single-domain `NavBackend` shape for hosts that only need points.
 
 pub mod concealment;
+#[cfg(feature = "sim")]
+pub mod sim;
 
 use std::collections::BTreeMap;
 
