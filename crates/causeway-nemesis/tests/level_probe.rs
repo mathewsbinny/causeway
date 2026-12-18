@@ -9,10 +9,12 @@ use std::path::PathBuf;
 
 use causeway_format::scene::{SceneView, SeedKind};
 use causeway_format::{AgentClass, Domain};
+use causeway_nemesis::sim::LevelTerrain;
 use causeway_nemesis::{BridgeOptions, CausewayNav};
 use causeway_runtime::{AgentClassId, World};
 use nemesis_nav::{LegMode, NavAgentProfile, NavPlanRequest, NavStart, NavWorld, NoOverlay, PlanError};
 use nemesis_proto::{AgentId, EntityId, FactionId, LocomotionDomain, Tick, Vec3};
+use nemesis_sim::Terrain;
 
 fn class_of(classes: &[AgentClass], d: Domain) -> Option<AgentClassId> {
     classes.iter().filter(|c| Domain::from_u8(c.domain) == Some(d)).map(|c| AgentClassId(c.id)).min()
@@ -53,6 +55,21 @@ fn probe_a_baked_level() {
             spawns.push((s.team, p));
         } else if s.kind == SeedKind::Objective as u8 {
             objectives.push(p);
+        }
+    }
+    // Round BOT-PERF-2: a spawn high in the air (MP_012GR's Rush attackers: DICE's "Landing zone",
+    // MP_ATTACKERS_DEPLOYMENT, 132 m up with its alternates at 148-150 m) is a parachute drop; the host's fall
+    // watch lands it on the floor below (live: bot_chute at t 23 s). Its plans start there, as a bot's do.
+    let terrain = LevelTerrain::new(bytes, foot).expect("terrain");
+    for (team, sp) in &mut spawns {
+        if terrain.ground_near(sp.x, sp.y, sp.z).is_none()
+            && let Some(g) = terrain.ground_z(sp.x, sp.y).filter(|&g| sp.z - g > 30.0)
+        {
+            eprintln!(
+                "cw-probe-drop {{\"team\":{team},\"fb\":[{:.1},{:.1},{:.1}],\"lands_fb_y\":{g:.1}}}",
+                sp.x, sp.z, sp.y
+            );
+            sp.z = g;
         }
     }
     // CW_PROBE_REACH (round BOT-PERF-2): the objectives handed over as the host's, with this use radius (bfo: the
