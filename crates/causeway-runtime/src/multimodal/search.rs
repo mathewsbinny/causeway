@@ -504,6 +504,11 @@ impl<'e> MmPlanner<'e> {
         Some(ReachKey { epoch: self.epoch, max_work: self.opts().max_work, words: w })
     }
 
+    /// The request this planner was made for.
+    pub fn request(&self) -> &PlanRequest {
+        &self.req
+    }
+
     fn opts(&self) -> &MmOptions {
         &self.req.options
     }

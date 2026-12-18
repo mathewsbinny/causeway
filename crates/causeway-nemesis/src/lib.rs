@@ -35,8 +35,8 @@ use causeway_format::nav::LinkKind;
 use causeway_format::tact::{COVER_FULL, COVER_HALF, ROLE_AT, ROLE_MG, ROLE_SNIPER};
 use causeway_runtime::multimodal::refine::actions_of;
 use causeway_runtime::multimodal::{
-    Action, Agent, AirSet, Danger, Geometry, Leg, LegRefiner, MmEnv, MmError, MmOptions, MmPlan, MmPlanner, Mode,
-    PlanRequest, ReachKey, Replan, Reservations, SeatInfo, SeatRole as CwSeatRole, Start, Vehicle, VehicleKind,
+    Action, Agent, AirSet, Claim, Danger, Geometry, Leg, LegRefiner, MmEnv, MmError, MmOptions, MmPlan, MmPlanner,
+    Mode, PlanRequest, ReachKey, Replan, Reservations, SeatInfo, SeatRole as CwSeatRole, Start, Vehicle, VehicleKind,
 };
 use causeway_runtime::tact::{CROUCH, CoverQuery, Tactical, VantageQuery};
 use causeway_runtime::{
@@ -196,15 +196,43 @@ pub struct CausewayNav {
 ///   points by polygon, the usable vehicles and their seats; see [`MmPlanner::reach_key`] for why it decides the
 ///   outcome) plus the bridge's version. Round BOT-PERF-0 keyed the raw request (float start and goal, every live
 ///   vehicle's pose), which a bot's millimetre jitter or any vehicle moving anywhere on the map broke in live play
-///   (review BOT-PERF-0 S1); the set-up the key needs is cheap next to the ~110 ms search it saves.
+///   (review BOT-PERF-0 S1); the set-up the key needs is cheap next to the ~110 ms search it saves. The request
+///   that failed (or last matched) is kept too: the very same request again (BOT-PERF-0's key: every field, the
+///   seats held by others, and the clock while any are held) is answered before the set-up.
 /// - `OffMesh` from a start on foot, swimming or falling is decided in the planner's set-up by the goal's snap and
 ///   the start's own snaps, swims and falls alone: vehicles only add points after those and never fail (an in-vehicle
 ///   start reads its vehicle, so it is not kept). Its key is the world, the agent, the start, the goal and the
-///   options other than the time weights (which only price vehicles).
+///   options other than the time weights (which only price vehicles). When the goal has no foot point within the
+///   planner's snap, set-up fails on the goal before it reads the start, so the start is left out of the key and
+///   a bot moving or jittering keeps the answer (MP_005: 21 of 31 bots, BOT-PERF-0b).
 #[derive(Clone, Debug)]
 enum Failed {
-    NoPath { version: u64, key: ReachKey },
+    NoPath { version: u64, key: ReachKey, raw: Box<RawKey> },
     OffMesh(Box<OffKey>),
+}
+
+/// A request as BOT-PERF-0 keyed it: equal in every field on the same world, it fails alike without a set-up.
+#[derive(Clone, Debug)]
+struct RawKey {
+    epoch: u64,
+    req: PlanRequest,
+    /// The seats held by others as the planner reads them (after the agent's own claims went).
+    holders: Vec<(u32, u8, Claim)>,
+}
+
+impl RawKey {
+    fn matches(&self, epoch: u64, req: &PlanRequest, holders: &[(u32, u8, Claim)]) -> bool {
+        let r = &self.req;
+        self.epoch == epoch
+            && self.holders == holders
+            && r.agent == req.agent
+            && r.start == req.start
+            && r.goal == req.goal
+            // the clock only matters through a held seat's ETA
+            && (holders.is_empty() || r.now_ms == req.now_ms)
+            && r.vehicles == req.vehicles
+            && r.options == req.options
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -212,7 +240,8 @@ struct OffKey {
     epoch: u64,
     version: u64,
     agent: Agent,
-    start: Start,
+    /// `None` when the goal itself is off the foot mesh: the planner's set-up fails there before it reads the start.
+    start: Option<Start>,
     goal: [f64; 3],
     /// The options with `class_time_permille` and `vehicle_time_permille` emptied.
     options: MmOptions,
@@ -634,7 +663,7 @@ impl NavWorld for CausewayNav {
             && k.epoch == epoch
             && k.version == version
             && k.agent == agent
-            && k.start == start
+            && k.start.is_none_or(|s| s == start)
             && k.goal == goal
             && options_eq_unweighted(&mut self.opts.mm, &k.options)
         {
@@ -642,6 +671,22 @@ impl NavWorld for CausewayNav {
             return Err(PlanError::OffMesh);
         }
         let creq = PlanRequest { agent, start, goal, now_ms: self.now_ms, vehicles, options: self.opts.mm.clone() };
+        // The seats held by others as the planner will read them (after this agent's own claims went).
+        let mut holders = Vec::new();
+        for v in &creq.vehicles {
+            for seat in &v.seats {
+                if let Some(c) = self.reservations.holder(v.id, seat.index, self.now_ms) {
+                    holders.push((v.id, seat.index, c));
+                }
+            }
+        }
+        if let Some(Failed::NoPath { version: v, raw, .. }) = self.failed.get(&agent_id)
+            && *v == version
+            && raw.matches(epoch, &creq, &holders)
+        {
+            self.failures_reused += 1;
+            return Err(PlanError::NoPath);
+        }
         let danger = OverlayDanger(cost);
         let env = MmEnv::new(&self.air, &danger);
         let mut planner = match MmPlanner::new(&self.world, &env, &self.reservations, creq) {
@@ -657,6 +702,14 @@ impl NavWorld for CausewayNav {
                     let mut options = self.opts.mm.clone();
                     options.class_time_permille.clear();
                     options.vehicle_time_permille.clear();
+                    let o = &self.opts.mm;
+                    let (r, h) = (o.snap[0] as f32, o.snap[1] as f32);
+                    // the planner's own first step (its goal snap, MmPlanner::init)
+                    let goal_off = self
+                        .world
+                        .nearest_in(agent.foot, [goal[0] as f32, goal[1] as f32, goal[2] as f32], [r, r, h])
+                        .is_err();
+                    let start = (!goal_off).then_some(start);
                     let k = OffKey { epoch, version, agent, start, goal, options };
                     self.failed.insert(agent_id, Failed::OffMesh(Box::new(k)));
                 } else {
@@ -666,10 +719,12 @@ impl NavWorld for CausewayNav {
             }
         };
         let reach = planner.reach_key();
-        if let (Some(r), Some(Failed::NoPath { version: v, key })) = (&reach, self.failed.get(&agent_id))
+        if let (Some(r), Some(Failed::NoPath { version: v, key, raw })) = (&reach, self.failed.get_mut(&agent_id))
             && *v == version
             && key == r
         {
+            // this request next time without a set-up
+            **raw = RawKey { epoch, req: planner.request().clone(), holders };
             self.failures_reused += 1;
             return Err(PlanError::NoPath);
         }
@@ -682,7 +737,8 @@ impl NavWorld for CausewayNav {
                 if e == MmError::NoPath
                     && let Some(key) = reach
                 {
-                    self.failed.insert(agent_id, Failed::NoPath { version, key });
+                    let raw = Box::new(RawKey { epoch, req: planner.request().clone(), holders });
+                    self.failed.insert(agent_id, Failed::NoPath { version, key, raw });
                 }
                 return Err(match e {
                     MmError::NoPath => PlanError::NoPath,

@@ -240,6 +240,15 @@ fn a_stuck_bot_jittering_while_an_enemy_jeep_drives_reuses_its_no_path() {
     f.register_vehicle(OWN_BOAT, boat());
     f.observe(Tick(60), &[vstate(OWN_BOAT, LocomotionDomain::Naval, Vec3::new(24.0, 33.0, 0.0), Vec3::ZERO)]);
     assert_eq!(got.err(), f.plan(&live_request(60, deck(0)), &NoOverlay).err(), "same answer as a fresh bridge");
+    // a goal with no foot mesh anywhere near: OffMesh from the goal alone, so a jittering start keeps the answer
+    let far =
+        |tick: u64, i: u64| NavPlanRequest { goal: Vec3::new(-900.0, -900.0, 0.0), ..live_request(tick, deck(i)) };
+    let before = nav.failures_reused();
+    for i in 0..5u64 {
+        assert_eq!(nav.plan(&far(61 + i, i), &NoOverlay).err(), Some(PlanError::OffMesh));
+    }
+    assert_eq!(nav.failures_reused() - before, 4, "goal off the mesh: hits whatever the start");
+    assert_eq!(bridge(0.0).plan(&far(70, 3), &NoOverlay).err(), Some(PlanError::OffMesh));
 }
 
 fn seat(index: u8, role: SeatRole, entry: [f64; 3], radius: f64) -> SeatInfo {
