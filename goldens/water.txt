@@ -7,6 +7,7 @@
 # change: CW14: step climb rounded up (0.28 m read as 0.3 not 0.2), detail edge samples + Lawson flips + on-side samples (t_tactics mound 3.0 m -> 0.38 m), runtime portals also checked on detail heights
 # change: CONC-ALL: .cwnav 1.6, every bake writes CONC (empty with conc_none when the scene has no ground cover); the CONC source hash is always chained, so every .cwnav hash changes
 # change: BOT-PERF-2 navmesh-3: lone-span region merge, jump links (class jump_mm), baker tag; corpus geometry unchanged
-beach links=beach:3,dock:0,seat:0 windows=1 points=128 hash=d6927ac9312ca4ed4576f68aaa2fcc9f
-pier links=beach:0,dock:8,seat:2 windows=2 points=183 hash=2c476f7d258ec3fc6ea730da2b5325cc
-river links=beach:6,dock:0,seat:0 windows=1 points=115 hash=6a777727d88d6db265a083ce9ec5a38b
+# change: BOT-PERF-2 navmesh-4: prone areas only with CLASS_PRONE (the corpus infantry has none), foot erosion threshold 2 r / cs - 1 (keeps the cells diagonal to an edge cell), jump landings past the tile edge only on kept floors
+beach links=beach:3,dock:0,seat:0 windows=1 points=128 hash=3e4194a0ec522ec6b254c45709e9e33d
+pier links=beach:0,dock:8,seat:2 windows=2 points=183 hash=65bc94f3b9db187f0188698383f744b5
+river links=beach:6,dock:0,seat:0 windows=1 points=115 hash=896a4c324a08f1dca332bae099e9ae70

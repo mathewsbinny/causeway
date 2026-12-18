@@ -279,29 +279,33 @@ pub fn build(p: &ClassParams, f: &SpanField) -> Compact {
         }
     }
     // 5. Slope on the heightfield gradient (classes reading a finer rasterisation).
-    if let Some(tan) = p.slope_tan_milli {
-        let mut steep = Vec::new();
-        for i in 0..ch.spans.len() {
-            let s = ch.spans[i];
-            for (dn, dp) in [(0usize, 2usize), (3, 1)] {
-                let (a, b) = (ch.nei(i, dn), ch.nei(i, dp));
-                let (dz, dist) = match (a, b) {
-                    (Some(a), Some(b)) => ((ch.spans[b].yf - ch.spans[a].yf).abs(), 2),
-                    (Some(o), None) | (None, Some(o)) => ((ch.spans[o].yf - s.yf).abs(), 1),
-                    (None, None) => continue,
-                };
-                if dz as i64 * p.fine_h_mm as i64 * 1000 > dist as i64 * p.cell_mm as i64 * tan {
-                    steep.push(i);
-                    break;
-                }
-            }
-        }
+    if p.slope_tan_milli.is_some() {
+        let steep: Vec<usize> = (0..ch.spans.len()).filter(|&i| steep(p, &ch, i)).collect();
         for i in steep {
             ch.spans[i].area = AREA_NULL;
         }
     }
     erode(p, &mut ch);
     ch
+}
+
+/// Whether span `i` is too steep for the class on the heightfield gradient (classes reading a finer rasterisation;
+/// false for the others). The connections it reads survive erosion, so the jump links ask it of eroded floors too.
+pub fn steep(p: &ClassParams, ch: &Compact, i: usize) -> bool {
+    let Some(tan) = p.slope_tan_milli else { return false };
+    let s = ch.spans[i];
+    for (dn, dp) in [(0usize, 2usize), (3, 1)] {
+        let (a, b) = (ch.nei(i, dn), ch.nei(i, dp));
+        let (dz, dist) = match (a, b) {
+            (Some(a), Some(b)) => ((ch.spans[b].yf - ch.spans[a].yf).abs(), 2),
+            (Some(o), None) | (None, Some(o)) => ((ch.spans[o].yf - s.yf).abs(), 1),
+            (None, None) => continue,
+        };
+        if dz as i64 * p.fine_h_mm as i64 * 1000 > dist as i64 * p.cell_mm as i64 * tan {
+            return true;
+        }
+    }
+    false
 }
 
 /// Chamfer distance to the nearest non-walkable or unconnected edge, 2 per cell and 3 per diagonal; `boundary`

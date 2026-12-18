@@ -416,7 +416,18 @@ pub fn jumps(
                             break;
                         }
                         // a landing in the border: walkable floor columns, the class's radius past the obstacle
-                        let floor = solid().any(|s| s.smax == top && s.area != AREA_NULL);
+                        // a floor the compact heightfield keeps (no ledge, not steep, standing room; erosion aside:
+                        // it eats the window's edge), or one in the window's outermost ring, where every floor
+                        // reads as a ledge
+                        let rim = cx == 0 || cy == 0 || cx == ch.n - 1 || cy == ch.n - 1;
+                        let floor = if rim {
+                            solid().any(|s| s.smax == top && s.area != AREA_NULL)
+                        } else {
+                            ch.col(cx, cy).any(|j| {
+                                let s = &ch.spans[j];
+                                s.y == top && s.h >= stand && !crate::pipeline::compact::steep(p, ch, j)
+                            })
+                        };
                         if !inside((cx, cy, 0)) && k >= 2 && tmax > top + p.climb && floor {
                             if run > 0 && (top - run_z).abs() <= p.climb {
                                 run += 1;

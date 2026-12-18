@@ -3,12 +3,13 @@
 # One-way ratchet: any change fails the tests until re-recorded with CAUSEWAY_BLESS_REASON="<why>".
 # change: CW10: first record of the steering runs (crowds: ORCA with navmesh walls, keep-right bias, standoff yields, local re-funnels; ladder and breach traversals; jeep U-turn, tank pivot and receding-horizon tracking on CW6 plans; helicopter and fixed-wing tracking)
 # change: CW-RE2: DICE class values (jeep lattice radius 4.6 m from SteeringSensitivity x pi on the wheelbase, slope_min_factor 0) and the speed profile's r(v) cap (turning radius as a function of speed); only the jeep scenarios move
-crossing_pillars arrived=20 ticks=535 replans=16 hash=a010cc9d7895dd29eee7c573882fc152
+# change: BOT-PERF-2 navmesh-4: prone areas only with CLASS_PRONE (the corpus infantry has none), foot erosion threshold 2 r / cs - 1 (keeps the cells diagonal to an edge cell), jump landings past the tile edge only on kept floors
+crossing_pillars arrived=20 ticks=564 replans=14 hash=2efe577acd5f3c010a62d23080845a62
 crossing_plaza arrived=20 ticks=316 replans=19 hash=58fe4e2eb0d92a14ce745aa39e2ff436
-doorway arrived=10 ticks=658 replans=4 hash=9b9dc5fddc37d4a5c555f5e089a9b8ed
-doorway_both arrived=10 ticks=1135 replans=4 hash=42e750d7a9a040ab6307b0865ceb3fbb
+doorway arrived=10 ticks=561 replans=3 hash=23b80803ac039551ec774cc04ce02c95
+doorway_both arrived=10 ticks=1283 replans=8 hash=6bfd69b112a4feb29e790ecade99ee7d
 heli hash=c61d368cb99da3c28d1215f17424b4fb
-ladder ladder_ticks=88 hash=6dd8edf2ca654a7130e572f90722220b 186
+ladder ladder_ticks=88 hash=1f87634cdf2d120f08fd15d3f8d11218 186
 long_road_jeep windows=5 ticks=1205 hash=9636842857a3805cb0929bc01e256a7c
 pivot_tank ticks=408 hash=a8142f8328da0617d39721b2fbcc789c
 plane hash=a8368103769ef17f4083d6505a415246

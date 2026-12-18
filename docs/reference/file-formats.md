@@ -255,11 +255,12 @@ CW7: a `WaterBlocker` piece, solid for boat classes only, never merged with othe
 ### 6.3.3 Source hash
 
 `FNV-1a-128("causeway-bake\0" || len64 || baker version || len64 || scene file bytes)` with
-`BAKER_VERSION = "causeway-build <crate version> navmesh-3 hpa-1 cache-3 water-1 tact-1"` (CW1: `raster-1`; CW2: `navmesh-1`;
+`BAKER_VERSION = "causeway-build <crate version> navmesh-4 hpa-1 cache-3 water-1 tact-1"` (CW1: `raster-1`; CW2: `navmesh-1`;
 CW3: `hpa-1`; CW5: `cache-2`; CW7: `navmesh-2` (fine-height climb test, boat layers), `cache-3` (fine coarse records,
 water blockers), `water-1` (`WATR`); BOT-PERF-2: `navmesh-3` (a region of one span gets its own contour, keeping its
 posture, part and area, so a one-cell crouch doorway no longer cuts a room off; jump links when a class sets
-`jump_mm`)). The scene bytes hold the classes and bake settings,
+`jump_mm`), `navmesh-4` (prone areas only for classes with `CLASS_PRONE`; foot erosion keeps a cell whose centre is
+the radius from the nearest blocked cell; jump landings past the tile edge only on kept floors)). The scene bytes hold the classes and bake settings,
 so the hash covers scene + settings + baker. The algorithm tag is bumped whenever the baker's output bytes change.
 A scene with air classes (CW8) adds the air tag after the baker version (`... || len64 || "air-1" || len64 || scene
 bytes`); ground-only scenes hash as before, so their goldens did not change. A scene with ground cover (BOT-17)

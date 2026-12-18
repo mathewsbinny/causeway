@@ -36,7 +36,7 @@ use crate::tactical;
 
 /// The baker's identity, part of every `.cwnav` source hash: bump the algorithm tag when output bytes change.
 pub const BAKER_VERSION: &str =
-    concat!("causeway-build ", env!("CARGO_PKG_VERSION"), " navmesh-3 hpa-1 cache-3 water-1 tact-1");
+    concat!("causeway-build ", env!("CARGO_PKG_VERSION"), " navmesh-4 hpa-1 cache-3 water-1 tact-1");
 
 /// Bake options.
 #[derive(Clone, Copy, Debug)]
