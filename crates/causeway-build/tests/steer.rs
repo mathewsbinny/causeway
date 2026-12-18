@@ -72,16 +72,38 @@ fn run_crowd(w: &World<'_>, starts: &[[f64; 3]], goals: &[[f64; 3]], max_ticks: 
             let tr = crowd.agents()[i].follower.traversal();
             bodies[i].step(w, INF, &cost, &tk.out, tr, DT);
             crowd.set_state(i, bodies[i].pos, bodies[i].vel);
+            if std::env::var_os("CW_STEER_TRACE").is_some() && !done[i] && tk.status == Status::Arrived {
+                eprintln!("cw-trace arrived t={t} agent={i}");
+            }
             done[i] = tk.status == Status::Arrived;
             if let Some(r) = tk.replan
                 && r != Replan::Horizon
             {
                 replans += 1;
+                if std::env::var_os("CW_STEER_TRACE").is_some() {
+                    eprintln!(
+                        "cw-trace replan t={t} agent={i} why={r:?} pos=[{:.2},{:.2}]",
+                        bodies[i].pos[0], bodies[i].pos[1]
+                    );
+                }
                 if let Ok(p) = w.find_path(INF, f32p(bodies[i].pos), f32p(goals[i])) {
                     crowd.set_path(i, p);
                 }
             }
             hash_f64s(&mut h, &[bodies[i].pos[0], bodies[i].pos[1], bodies[i].pos[2]]);
+            TRACE_WALLS.with(|tw| {
+                let mut tw = tw.borrow_mut();
+                let p = bodies[i].pos;
+                let d =
+                    tw.0.iter()
+                        .map(|b| {
+                            let dx = (b[0] - p[0]).max(p[0] - b[2]).max(0.0);
+                            let dy = (b[1] - p[1]).max(p[1] - b[3]).max(0.0);
+                            (dx * dx + dy * dy).sqrt()
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                tw.1 = tw.1.min(d);
+            });
         }
         for i in 0..bodies.len() {
             for j in i + 1..bodies.len() {
@@ -592,6 +614,62 @@ fn lines() -> BTreeMap<String, String> {
     let (_, _, hp) = plane_run();
     out.insert("plane".into(), format!("plane hash={hp}"));
     out
+}
+
+// Review BP3 SF2 (round BOT-PERF-2): with `CW_STEER_TRACE` set, `steer_trace_probe` prints the doorway's walkable
+// plan view, every replan and arrival, and each run's closest approach of a body centre to the true walls (the
+// boxes below, collected in `run_crowd`). Old erosion vs new: the doorway's mouths widen, bodies keep >= 0.466 m from
+// the jambs (r 0.4 m); the slower two-way doorway is head-on agents meeting in the wider mouth (OffPath replans).
+thread_local! {
+    static TRACE_WALLS: std::cell::RefCell<(Vec<[f64; 4]>, f64)> = const { std::cell::RefCell::new((Vec::new(), f64::INFINITY)) };
+}
+
+#[test]
+fn steer_trace_probe() {
+    if std::env::var_os("CW_STEER_TRACE").is_none() {
+        return;
+    }
+    let door = bake_scene(scorpus::doorway());
+    let w = World::load(&door).unwrap();
+    // the walkable plan view of the door (0.1 m samples): '.' on the mesh, '#' off it
+    for j in (0..30).rev() {
+        let y = 13.5 + j as f32 * 0.1;
+        let row: String = (0..50)
+            .map(|i| {
+                let x = 17.5 + i as f32 * 0.1;
+                if w.nearest_in(INF, [x, y, 0.0], [0.01, 0.01, 0.5]).is_ok() { '.' } else { '#' }
+            })
+            .collect();
+        eprintln!("cw-trace map y={y:.2} {row}");
+    }
+    for both in [false, true] {
+        TRACE_WALLS
+            .with(|tw| *tw.borrow_mut() = (vec![[0.0, 14.85, 19.2, 15.15], [20.8, 14.85, 40.0, 15.15]], f64::INFINITY));
+        let (s, g) = doorway_case(both);
+        let r = run_crowd(&w, &s, &g, 3600);
+        let wall = TRACE_WALLS.with(|tw| tw.borrow().1);
+        eprintln!(
+            "cw-trace doorway both={both} ticks={} replans={} min_sep={:.3} min_wall={wall:.3}",
+            r.ticks, r.replans, r.min_sep
+        );
+    }
+    let mut pil = Vec::new();
+    for j in 0..5 {
+        for i in 0..5 {
+            let (x, y) = (12.0 + 6.0 * i as f64, 12.0 + 6.0 * j as f64);
+            pil.push([x - 0.6, y - 0.6, x + 0.6, y + 0.6]);
+        }
+    }
+    TRACE_WALLS.with(|tw| *tw.borrow_mut() = (pil, f64::INFINITY));
+    let nav = bake_scene(scorpus::pillars());
+    let w = World::load(&nav).unwrap();
+    let (s, g) = crossing_case(20, 15.0, [24.0, 24.0]);
+    let r = run_crowd(&w, &s, &g, 2700);
+    let wall = TRACE_WALLS.with(|tw| tw.borrow().1);
+    eprintln!(
+        "cw-trace crossing_pillars ticks={} replans={} min_sep={:.3} min_wall={wall:.3}",
+        r.ticks, r.replans, r.min_sep
+    );
 }
 
 #[test]

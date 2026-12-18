@@ -143,12 +143,15 @@ fn lanes_are_distinct_and_chokes_found() {
         doors.push(d);
         assert!(!l.chokes.is_empty(), "lane through a door has no choke");
     }
-    let mut u = doors.clone();
+    // The best lanes, one per door, take distinct doors; a further lane may pass a door again when it overlaps the
+    // others at most the limit (asserted above): with the foot erosion of round BOT-PERF-2 the field's wider
+    // passages give a fourth.
+    let n = tcorpus::DOORS.len();
+    assert!(doors.len() >= n, "fewer lanes than doors: {doors:?}");
+    let mut u = doors[..n].to_vec();
     u.sort_unstable();
     u.dedup();
-    // every door carries a lane; a fourth lane may pass a door again when it overlaps the others at most the
-    // limit (asserted above): with the foot erosion of round BOT-PERF-2 the field's wider passages give one
-    assert_eq!(u.len(), tcorpus::DOORS.len(), "the lanes miss a door: {doors:?}");
+    assert_eq!(u.len(), n, "the best lanes share a door: {doors:?}");
     for d in tcorpus::DOORS {
         let near = t.chokes_near([200.0, d, 0.0], 1.5);
         let c = near.iter().filter_map(|&i| t.chokes().get(i as usize)).find(|c| c.kind == CHOKE_PORTAL);

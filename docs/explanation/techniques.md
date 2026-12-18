@@ -77,7 +77,13 @@ threshold `2 r / cs - 1`, round BOT-PERF-2): with r = 0.4 m that takes 2 cells (
 so a 1.0 m opening keeps one cell, and keeps the cells diagonal to an edge cell (Recast's `2 ceil(r / cs)` dropped
 them too, which left a 1.3 m doorway in a diagonal wall as a chain of cells touching only at corners: MP_012GR's
 objective 3). At 0.25 m cells it would take 2 cells (0.5 m) each side and close a 1.0 m opening. Vehicles keep
-Recast's threshold. Measurements on BFBC2 levels found 0.2 m everywhere at 1-2.3 s per level for the
+Recast's threshold. Limits (review BP3): along an axis the rule keeps centres `r` from the blocked cell only when
+`frac(r / cs)` is 0 or over 1/2 (a debug assertion holds foot classes to it; every shipped class is 0.4 / 0.2 m), and
+at convex corners (door jambs, pillars) it keeps centres 0.34-0.39 m from the wall, so a body can brush a corner by
+about 6 cm. The exact test (a centre at least `r` from every blocked cell's boundary) was tried: it closes turned
+doorways under 1.38-1.42 m and cut MP_012GR's objectives 0 and 3 off again, because the rasteriser blocks a whole
+cell for any overlap and the wall may lie anywhere in it. Measuring to the true wall needs the obstacle's extent
+inside each cell from the rasteriser (follow-up CW-SUBCELL-1). Measurements on BFBC2 levels found 0.2 m everywhere at 1-2.3 s per level for the
 first stages (4 threads), so a coarser infantry grid buys nothing worth the lost openings.
 
 ### 3.2.1 As built
@@ -123,7 +129,10 @@ first stages (4 threads), so a coarser infantry grid buys nothing worth the lost
   both floors and every crossed top. A landing past the tile's edge (in the border strip, where erosion eats the
   window's edge) must still be a floor the compact heightfield keeps: no ledge, not steep, standing room (read from
   bare solid tops, such landings fell on steep terrain and ledges no polygon covers: MP_012GR 89 -> 73 dead jump
-  links, MP_005 68 -> 53).
+  links, MP_005 68 -> 53). Never in the window's outermost ring (every floor there reads as a ledge), and only on a
+  stretch of floor that reaches past the window or holds the smallest region, as the far tile keeps it (review BP3
+  NIT4; MP_012GR 73 -> 50, MP_005 53 -> 28 dead; the rest end on steep map-edge terrain and specks the far tile's
+  erosion leaves under the smallest region).
   Legal both ways: one two-way link; one way: a one-way link. Generated
   drop-only links off ledges with no obstacle are not built.
 - **Not yet:** min-region keep-if-linked (the 8 m^2 rule drops small linked areas), Recast's border-vertex

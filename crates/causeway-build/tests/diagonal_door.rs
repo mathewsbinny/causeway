@@ -44,8 +44,31 @@ fn joined(door: f32, yaw_deg: f32) -> bool {
 
 #[test]
 fn a_doorway_in_a_turned_wall_opens_as_wide_as_one_on_the_grid() {
-    for yaw in [0.0f32, 15.0, 23.0, 30.0, 45.0] {
+    for yaw in [0.0f32, 10.0, 15.0, 23.0, 30.0, 45.0] {
         assert!(joined(1.3, yaw), "a 1.3 m doorway turned {yaw} degrees stays shut to a 0.4 m radius");
         assert!(!joined(0.7, yaw), "a 0.7 m doorway turned {yaw} degrees lets a 0.8 m wide soldier through");
+    }
+}
+
+/// Review BP3 NIT2: doorways a little wider than the soldier (0.9-1.0 m) stay shut off the grid too, so a later
+/// loosening of the erosion is caught near the limit, not only at 0.7 m.
+#[test]
+fn a_doorway_barely_wider_than_a_soldier_stays_shut_off_the_grid() {
+    for yaw in [30.0f32, 45.0] {
+        for door in [0.9f32, 1.0] {
+            assert!(!joined(door, yaw), "a {door} m doorway turned {yaw} degrees opens to a 0.4 m radius");
+        }
+    }
+}
+
+/// The narrowest doorway that opens at each angle (`CW_DOOR_SWEEP` set; a probe, not a check).
+#[test]
+fn door_sweep_probe() {
+    if std::env::var_os("CW_DOOR_SWEEP").is_none() {
+        return;
+    }
+    for yaw in [0.0f32, 10.0, 15.0, 23.0, 30.0, 45.0] {
+        let first = (70..=150).step_by(4).find(|&w| joined(w as f32 / 100.0, yaw));
+        eprintln!("cw-door yaw {yaw} first open {first:?} cm");
     }
 }

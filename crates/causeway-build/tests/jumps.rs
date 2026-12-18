@@ -174,3 +174,45 @@ fn rubble_above_the_jump_ends_the_links_over_a_fallen_wall_as_a_fresh_bake_does(
     let d = compare_world(&w, &NavView::open(&fresh).expect("view"));
     assert!(d.polygons_identical(), "{d:?}");
 }
+
+/// An 80 x 80 m field with 11 x 11 pens (4 m inside, 0.9 m walls 0.6 m thick) 6.9 m apart, so their walls cross the
+/// 25.6 m tiles at every offset; every other pen holds a 0.6 m crate 0.5 m high (a speck no mesh keeps).
+fn pens() -> Scene {
+    let mut b = SceneBuilder::new("pens");
+    b.add_heightfield([0.0, 0.0], 81, 81, 1.0, |_, _| 0.0);
+    let (t, h) = (0.6f32, 0.9f32);
+    for i in 0..11 {
+        for j in 0..11 {
+            let (x0, y0) = (3.0 + 6.9 * i as f32, 3.0 + 6.9 * j as f32);
+            let (x1, y1) = (x0 + 4.0 + 2.0 * t, y0 + 4.0 + 2.0 * t);
+            b.add_box([x0, y0, 0.0], [x1, y0 + t, h], PieceKind::Static);
+            b.add_box([x0, y1 - t, 0.0], [x1, y1, h], PieceKind::Static);
+            b.add_box([x0, y0 + t, 0.0], [x0 + t, y1 - t, h], PieceKind::Static);
+            b.add_box([x1 - t, y0 + t, 0.0], [x1, y1 - t, h], PieceKind::Static);
+            if (i + j) % 2 == 0 {
+                let (cx, cy) = (x0 + t + 0.4, y0 + t + 0.4);
+                b.add_box([cx, cy, 0.0], [cx + 0.6, cy + 0.6, 0.5], PieceKind::Static);
+            }
+        }
+    }
+    with_jump(b, 950)
+}
+
+#[test]
+fn every_jump_link_ends_on_the_mesh_across_tile_edges() {
+    // review BP3 NIT4: a landing past a tile's edge on a floor the far tile drops (its outermost ring, a speck under
+    // the smallest region) leaves a link with an end on no polygon
+    let nav = bake(&pens().to_bytes(), BakeOptions::default()).expect("bake").0;
+    let w = World::load(&nav).expect("world");
+    let report: Vec<_> = w.link_report(FOOT).into_iter().filter(|(l, _, _)| l.kind == LinkKind::JumpUp as u8).collect();
+    let dead: Vec<_> = report.iter().filter(|(_, _, isl)| isl[0].is_none() || isl[1].is_none()).collect();
+    eprintln!("cw-jumps {{\"links\":{},\"dead\":{}}}", report.len(), dead.len());
+    assert!(report.len() >= 121, "a pen without a jump link: {}", report.len());
+    assert!(
+        dead.is_empty(),
+        "{} of {} jump links end off the mesh: {:?}",
+        dead.len(),
+        report.len(),
+        &dead[..dead.len().min(5)]
+    );
+}

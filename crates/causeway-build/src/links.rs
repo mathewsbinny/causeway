@@ -345,6 +345,53 @@ pub fn jumps(
         size[c as usize] += 1;
     }
     let kept = |i: usize| comp[i] != u32::MAX && size[comp[i] as usize] >= p.min_region.max(1);
+    // the window's outermost ring (or past it)
+    let rim = |x: i32, y: i32| x <= 0 || y <= 0 || x >= ch.n - 1 || y >= ch.n - 1;
+    // border landings (review BP3 NIT4): floors joined through their connections whatever erosion left of them
+    // (it eats the window's edge), standing room and not steep; a stretch that reaches the window's outermost ring
+    // goes on past it, else it is kept when it holds the smallest region (the far tile's own count, before its
+    // erosion: a speck under it is dropped there)
+    let mut wcomp = vec![u32::MAX; ch.spans.len()];
+    let mut wide_ok: Vec<bool> = Vec::new();
+    {
+        let col_of: Vec<(i32, i32)> = {
+            let mut v = vec![(0, 0); ch.spans.len()];
+            for y in 0..ch.n {
+                for x in 0..ch.n {
+                    for i in ch.col(x, y) {
+                        v[i] = (x, y);
+                    }
+                }
+            }
+            v
+        };
+        let floor = |i: usize| ch.spans[i].h >= stand && !crate::pipeline::compact::steep(p, ch, i);
+        for s0 in 0..ch.spans.len() {
+            if wcomp[s0] != u32::MAX || !floor(s0) {
+                continue;
+            }
+            let id = wide_ok.len() as u32;
+            wcomp[s0] = id;
+            let (mut count, mut open) = (0i32, false);
+            let mut stack = vec![s0];
+            while let Some(i) = stack.pop() {
+                count += 1;
+                let (x, y) = col_of[i];
+                open |= rim(x, y);
+                for d in 0..4 {
+                    if let Some(j) = ch.nei(i, d)
+                        && wcomp[j] == u32::MAX
+                        && floor(j)
+                    {
+                        wcomp[j] = id;
+                        stack.push(j);
+                    }
+                }
+            }
+            wide_ok.push(open || count >= p.min_region.max(1));
+        }
+    }
+    let wide = |i: usize| wcomp[i] != u32::MAX && wide_ok[wcomp[i] as usize];
     // one way legal from floor `za` to floor `zb` over tops up to `tmax`
     let legal = |za: i32, zb: i32, tmax: i32| tmax - za <= jump && zb - za <= jump && tmax - zb <= drop;
     // (from region, to region) -> the best crossing (two-way before one-way, then the shortest)
@@ -415,19 +462,16 @@ pub fn jumps(
                         if solid().any(|s| s.smax > top && s.smin < top + stand) {
                             break;
                         }
-                        // a landing in the border: walkable floor columns, the class's radius past the obstacle
-                        // a floor the compact heightfield keeps (no ledge, not steep, standing room; erosion aside:
-                        // it eats the window's edge), or one in the window's outermost ring, where every floor
-                        // reads as a ledge
-                        let rim = cx == 0 || cy == 0 || cx == ch.n - 1 || cy == ch.n - 1;
-                        let floor = if rim {
-                            solid().any(|s| s.smax == top && s.area != AREA_NULL)
-                        } else {
-                            ch.col(cx, cy).any(|j| {
+                        // a landing in the border: walkable floor columns, the class's radius past the obstacle,
+                        // each a floor the compact heightfield keeps (no ledge, not steep, standing room; erosion
+                        // aside: it eats the window's edge) on a stretch of floor the far tile keeps (review BP3
+                        // NIT4: not a speck under the smallest region). The window's outermost ring is never one:
+                        // every floor there reads as a ledge, so nothing says the far tile keeps it.
+                        let floor = !rim(cx, cy)
+                            && ch.col(cx, cy).any(|j| {
                                 let s = &ch.spans[j];
-                                s.y == top && s.h >= stand && !crate::pipeline::compact::steep(p, ch, j)
-                            })
-                        };
+                                s.y == top && s.h >= stand && !crate::pipeline::compact::steep(p, ch, j) && wide(j)
+                            });
                         if !inside((cx, cy, 0)) && k >= 2 && tmax > top + p.climb && floor {
                             if run > 0 && (top - run_z).abs() <= p.climb {
                                 run += 1;
@@ -435,9 +479,8 @@ pub fn jumps(
                                 (run, run_z) = (1, top);
                             }
                             let zb = top;
-                            // or the window's last column (the floor goes on past the window)
-                            let (nx, ny) = (cx + DX[d], cy + DY[d]);
-                            let last = k == reach || nx < 0 || ny < 0 || nx >= ch.n || ny >= ch.n;
+                            // or the window's last column short of its outermost ring (the floor goes on past it)
+                            let last = k == reach || rim(cx + DX[d], cy + DY[d]);
                             if (run > p.radius || last)
                                 && tmin >= z.min(zb) - p.climb
                                 && tmax > z.min(zb) + p.climb

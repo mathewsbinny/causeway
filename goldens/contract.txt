@@ -4,7 +4,8 @@
 # change: CONC-ALL: .cwnav 1.6, every bake writes CONC (empty with conc_none when the scene has no ground cover); the CONC source hash is always chained, so every .cwnav hash changes
 # change: BOT-PERF-2 navmesh-3: lone-span region merge, jump links (class jump_mm), baker tag; corpus geometry unchanged
 # change: BOT-PERF-2 navmesh-4: prone areas only with CLASS_PRONE (the corpus infantry has none), foot erosion threshold 2 r / cs - 1 (keeps the cells diagonal to an edge cell), jump landings past the tile edge only on kept floors
-@baker tags=navmesh-4 hpa-1 cache-3 water-1 tact-1
+# change: BOT-PERF-2 navmesh-5 (review BP3 NIT4: no jump landing in the window's outermost ring; border landings only on floor the far tile keeps): only the baker tag inside each .cwnav changes, no corpus scene has jump links
+@baker tags=navmesh-5 hpa-1 cache-3 water-1 tact-1
 @reader nav=1.6
 air_valley file=CWNV.1.6 chunks=CLAS:1.0,PART:1.0,TILE:1.0,TCAC:1.0,HPA0:1.0,AIRF:1.0,WATR:1.0,TACT:1.0,CONC:1.0,META:1.0 meta=baker,scene_hash,scene_source_hash,raster_class,scene,report,air_report,tact_report,conc_report,conc_none
 destructible_wall file=CWNV.1.6 chunks=CLAS:1.0,PART:1.0,TILE:1.0,TCAC:1.0,PTIL:1.0,BRCH:1.0,HPA0:1.0,WATR:1.0,TACT:1.0,CONC:1.0,META:1.0 meta=baker,scene_hash,scene_source_hash,raster_class,scene,report,tact_report,conc_report,conc_none
