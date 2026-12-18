@@ -296,10 +296,154 @@ struct TransRec {
     seat: Option<(u8, SeatRole)>,
 }
 
+/// What a set-up planner's search can still end in (round BOT-PERF-0b): the graph it walks, without the positions
+/// and times that only price it. See [`MmPlanner::reach_key`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReachKey {
+    epoch: u64,
+    max_work: u64,
+    words: Vec<u32>,
+}
+
+/// How far (tiles, in plan, on the same layer) a changed tile can add or drop an edge of a search that explored the
+/// tiles around it (round BOT-PERF-1): a swapped tile is reconnected to the tiles within `mesh::LINK_REACH` of it
+/// (portals, off-mesh links), and an abstract vertex lies on the border of two tiles; twice the link reach covers
+/// both.
+pub const EXPLORED_REACH: i32 = 2 * crate::mesh::LINK_REACH;
+
+/// Whether any `changed` tile lies within [`EXPLORED_REACH`] of an `explored` one on the same layer (`explored`
+/// sorted by layer, column, row as [`MmPlanner::explored_tiles`] gives it).
+pub fn touches_explored(explored: &[TileKey], changed: &[TileKey]) -> bool {
+    let r = EXPLORED_REACH;
+    changed.iter().any(|c| {
+        (-r..=r).any(|dx| {
+            (-r..=r).any(|dy| {
+                let k = (c.layer, c.tx + dx, c.ty + dy);
+                explored.binary_search_by_key(&k, |e| (e.layer, e.tx, e.ty)).is_ok()
+            })
+        })
+    })
+}
+
+/// Which part of two reach keys differs, the first by precedence (round BOT-PERF-1: why a failed plan's memo
+/// missed). Classification only: equality is [`ReachKey`]'s `PartialEq`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyDiff {
+    /// Equal.
+    Same,
+    /// The world (epoch, work limit, the layers walked).
+    World,
+    /// A start point (the agent's own polygon, a swim or crossing start).
+    Start,
+    /// The goal point.
+    Goal,
+    /// A vehicle's seats (drive / ride / seated: occupants, others' claims).
+    Seats,
+    /// Vehicle board, own, stop or flight points (a vehicle moved between polygons, one came or went).
+    VehiclePoints,
+}
+
+impl ReachKey {
+    /// The world epoch the key was taken at.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The key as taken at `epoch` (round BOT-PERF-1): for a host that has checked that every tile changed since
+    /// this key's epoch lies outside [`EXPLORED_REACH`] of the failed search's [`MmPlanner::explored_tiles`] (and the
+    /// world was not compacted). A `NoPath` search closed every node it could reach; those nodes' edges depend only
+    /// on their own and nearby tiles, so the search from the same set-up points would close the same nodes and fail
+    /// again. Polygon ids outside swapped tiles do not change with a swap, so an equal set-up gives equal words.
+    #[must_use]
+    pub fn rebased(mut self, epoch: u64) -> Self {
+        self.epoch = epoch;
+        self
+    }
+
+    /// Which part differs from `o` (layout of [`MmPlanner::reach_key`]).
+    pub fn diff(&self, o: &ReachKey) -> KeyDiff {
+        if self.epoch != o.epoch || self.max_work != o.max_work {
+            return KeyDiff::World;
+        }
+        if self.words == o.words {
+            return KeyDiff::Same;
+        }
+        let (a, b) = (&self.words, &o.words);
+        let nl = a.first().copied().unwrap_or(0) as usize;
+        let lend = 1 + 3 * nl;
+        if a.len() < lend + 2 || b.len() < lend + 2 || a[..lend] != b[..lend] {
+            return KeyDiff::World;
+        }
+        let (pa, pb) = (a[lend] as usize, b[lend] as usize);
+        let base = lend + 2;
+        let mut worst = KeyDiff::Same;
+        let rank = |d: KeyDiff| match d {
+            KeyDiff::Same => 0,
+            KeyDiff::VehiclePoints => 1,
+            KeyDiff::Seats => 2,
+            KeyDiff::Goal => 3,
+            KeyDiff::Start => 4,
+            KeyDiff::World => 5,
+        };
+        let mut note = |d: KeyDiff| {
+            if rank(d) > rank(worst) {
+                worst = d;
+            }
+        };
+        if pa != pb || a[lend + 1] != b[lend + 1] {
+            note(KeyDiff::VehiclePoints);
+        }
+        for i in 0..pa.min(pb) {
+            let (x, y) = (a.get(base + 7 * i..base + 7 * i + 7), b.get(base + 7 * i..base + 7 * i + 7));
+            let (Some(x), Some(y)) = (x, y) else { return KeyDiff::World };
+            if x == y {
+                continue;
+            }
+            if x[2] & 2 != 0 || y[2] & 2 != 0 {
+                note(KeyDiff::Goal);
+            } else if x[6] != u32::MAX || y[6] != u32::MAX {
+                note(KeyDiff::Start);
+            } else {
+                note(KeyDiff::VehiclePoints);
+            }
+        }
+        // vehicles: count, then per vehicle mode, layer, seat flags, own point, board point, hops, hop points
+        let (mut ia, mut ib) = (base + 7 * pa, base + 7 * pb);
+        let (Some(&va), Some(&vb)) = (a.get(ia), b.get(ib)) else { return KeyDiff::World };
+        if va != vb {
+            note(KeyDiff::VehiclePoints);
+        }
+        ia += 1;
+        ib += 1;
+        for _ in 0..va.min(vb) {
+            let (Some(x), Some(y)) = (a.get(ia..ia + 6), b.get(ib..ib + 6)) else { return KeyDiff::World };
+            if x[0] != y[0] || x[1] != y[1] || x[2] != y[2] {
+                note(KeyDiff::Seats);
+            }
+            if x[3..] != y[3..] || a.get(ia + 6..ia + 6 + x[5] as usize) != b.get(ib + 6..ib + 6 + y[5] as usize) {
+                note(KeyDiff::VehiclePoints);
+            }
+            ia += 6 + x[5] as usize;
+            ib += 6 + y[5] as usize;
+        }
+        if worst == KeyDiff::Same { KeyDiff::VehiclePoints } else { worst }
+    }
+}
+
 /// A time-sliced multimodal plan request: create it, then call [`MmPlanner::step`] with a work budget until it returns
 /// a plan. The world may change between steps (the search then starts again).
 pub struct MmPlanner<'e> {
     env: &'e MmEnv<'e>,
+    c: Core,
+    phase: PhaseE<'e>,
+    /// Work done (search expansions plus attachment polygon expansions).
+    pub work: u64,
+    /// Search expansions.
+    pub expansions: u64,
+}
+
+/// A planner's state that borrows nothing (round BOT-PERF-1: [`MmSearch`] keeps it between host ticks).
+struct Core {
     req: PlanRequest,
     holders: BTreeMap<(u32, u8), Claim>,
     epoch: u64,
@@ -316,12 +460,10 @@ pub struct MmPlanner<'e> {
     trans: Vec<TransRec>,
     pool: NodePool,
     danger_cache: FnvMap<(u64, u64, u8), u64>,
-    phase: PhaseE<'e>,
-    /// Work done (search expansions plus attachment polygon expansions).
-    pub work: u64,
-    /// Search expansions.
-    pub expansions: u64,
     error: Option<MmError>,
+    /// Round BOT-PERF-2: set-up found no way onto the goal's foot island (no start, vehicle stop or flight end on
+    /// it): `NoPath` without a search; its explored tiles are the start islands'.
+    cut_off: bool,
 }
 
 enum PhaseE<'e> {
@@ -330,11 +472,63 @@ enum PhaseE<'e> {
     Done,
 }
 
+/// A planner without its environment (round BOT-PERF-1): [`MmPlanner::detach`] keeps a search between host ticks,
+/// whose danger model is lent per call; [`MmSearch::attach`] lends the next tick's and the search goes on where it
+/// stopped. A leg refinement in progress starts that leg again (a refiner borrows the environment), so a host that
+/// slices refinement should let a resumed one ([`MmSearch::refining`]) run to its end. Danger only prices
+/// edges, so a search continued under a later tick's danger reaches the same nodes: its `NoPath` is the same, and a
+/// plan it finds is a valid one priced partly under each tick's danger.
+pub struct MmSearch {
+    c: Core,
+    refine: Option<(Box<MmPlan>, usize)>,
+    done: bool,
+    work: u64,
+    expansions: u64,
+}
+
+impl std::fmt::Debug for MmSearch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MmSearch").field("points", &self.c.pts.len()).field("work", &self.work).finish_non_exhaustive()
+    }
+}
+
+impl MmSearch {
+    /// The planner again, with `env` lent until the next [`MmPlanner::detach`].
+    pub fn attach<'e>(self, env: &'e MmEnv<'e>) -> MmPlanner<'e> {
+        let phase = match (self.refine, self.done) {
+            (_, true) => PhaseE::Done,
+            (Some((plan, idx)), false) => PhaseE::Refine(plan, idx, None),
+            (None, false) => PhaseE::Search,
+        };
+        MmPlanner { env, c: self.c, phase, work: self.work, expansions: self.expansions }
+    }
+
+    /// The request the search was made for.
+    pub fn request(&self) -> &PlanRequest {
+        &self.c.req
+    }
+
+    /// Work done so far.
+    pub fn work(&self) -> u64 {
+        self.work
+    }
+
+    /// Whether the search found its plan and stopped while refining its legs.
+    pub fn refining(&self) -> bool {
+        self.refine.is_some()
+    }
+
+    /// The world epoch the search runs on (it starts again on a later one).
+    pub fn epoch(&self) -> u64 {
+        self.c.epoch
+    }
+}
+
 impl std::fmt::Debug for MmPlanner<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MmPlanner")
-            .field("points", &self.pts.len())
-            .field("vehicles", &self.vehs.len())
+            .field("points", &self.c.pts.len())
+            .field("vehicles", &self.c.vehs.len())
             .field("work", &self.work)
             .finish_non_exhaustive()
     }
@@ -405,43 +599,187 @@ impl<'e> MmPlanner<'e> {
         }
         let mut p = Self {
             env,
-            req,
-            holders,
-            epoch: world.epoch(),
-            layers: Vec::new(),
-            pts: Vec::new(),
-            by_tile: BTreeMap::new(),
-            vehs: Vec::new(),
-            goal_pt: 0,
-            goal: [0.0; 3],
-            vmax: 1.0,
-            foot_mps: 1.0,
-            recs: FnvMap::default(),
-            open: BinaryHeap::new(),
-            trans: Vec::new(),
-            pool: NodePool::default(),
-            danger_cache: FnvMap::default(),
+            c: Core {
+                req,
+                holders,
+                epoch: world.epoch(),
+                layers: Vec::new(),
+                pts: Vec::new(),
+                by_tile: BTreeMap::new(),
+                vehs: Vec::new(),
+                goal_pt: 0,
+                goal: [0.0; 3],
+                vmax: 1.0,
+                foot_mps: 1.0,
+                recs: FnvMap::default(),
+                open: BinaryHeap::new(),
+                trans: Vec::new(),
+                pool: NodePool::default(),
+                danger_cache: FnvMap::default(),
+                error: None,
+                cut_off: false,
+            },
             phase: PhaseE::Search,
             work: 0,
             expansions: 0,
-            error: None,
         };
         p.init(world)?;
         Ok(p)
     }
 
+    /// The planner's reachability key, right after [`Self::new`] (round BOT-PERF-0b): two planners with equal keys
+    /// on the same world find a plan or end in `NoPath` (or `WorkLimit`) alike, so a host may answer a repeated
+    /// `NoPath` from an earlier one without searching again. `None` when this planner's outcome also depends on
+    /// times the key leaves out.
+    ///
+    /// Why the key holds, edge by edge of [`Self::expand`]:
+    /// - Set-up (`init`) is the only code that reads the request's positions, vehicles, holders and the goal: it
+    ///   snaps them to polygons and turns them into transition points, board, stop and flight points. The key is
+    ///   that result: each point's layer, polygon, role (target, goal, start mode, board / own point / stop of which
+    ///   vehicle) and each usable vehicle's mode, layer, seats and flights, by polygon. A bot moved a few millimetres
+    ///   inside its polygon, or a vehicle nobody of the agent's team may use moving anywhere, gives the same key.
+    /// - Walking and driving edges (abstract graph, tile attachments, `end_cost`) exist by polygon and area cost
+    ///   (`AreaCosts::poly`), both world data under `World::epoch`; positions only price them.
+    /// - Danger and time weights price edges, they never drop one: the search closes every reachable node before it
+    ///   reports `NoPath`, and the work that takes does not depend on the order, so `max_work` is keyed too.
+    /// - The one edge a time can close is boarding a passenger seat whose driver is not seated yet: it is kept only
+    ///   while the wait for the driver's ETA is within `max_wait_s` of the arrival, and the arrival time follows the
+    ///   cost order (review BOT-PERF-0 N1). When every such driver is due within `max_wait_s` of now, the wait is
+    ///   within it for any arrival (arrival >= now) and the edge is always there; otherwise `None`.
+    pub fn reach_key(&self) -> Option<ReachKey> {
+        let max_wait = ms(self.opts().max_wait_s);
+        let now = self.c.req.now_ms;
+        let mut w: Vec<u32> = Vec::with_capacity(8 + 8 * self.c.pts.len() + 8 * self.c.vehs.len());
+        let opt = |x: Option<u32>| x.unwrap_or(u32::MAX);
+        w.push(self.c.layers.len() as u32);
+        for l in &self.c.layers {
+            w.extend([l.ci as u32, u32::from(l.class.0), u32::from(l.hpa)]);
+        }
+        w.extend([self.c.pts.len() as u32, self.c.goal_pt]);
+        for p in &self.c.pts {
+            let flags = u32::from(p.target) | (u32::from(p.goal) << 1);
+            w.extend([
+                p.layer.map_or(u32::MAX, u32::from),
+                p.gid,
+                flags,
+                opt(p.board.map(u32::from)),
+                opt(p.at.map(u32::from)),
+                opt(p.alight.map(|a| a.0)),
+                opt(p.start.as_ref().map(|s| u32::from(s.0))),
+            ]);
+        }
+        w.push(self.c.vehs.len() as u32);
+        for v in &self.c.vehs {
+            let ride = match (v.ride_seat, v.driver_ready) {
+                (Some(_), Some(ready)) => {
+                    if ready.saturating_sub(now) > max_wait {
+                        return None;
+                    }
+                    1
+                }
+                _ => 0,
+            };
+            w.extend([
+                v.mode.index() as u32,
+                v.layer.map_or(u32::MAX, u32::from),
+                u32::from(v.drive_seat.is_some()) | (ride << 1) | (u32::from(v.seated.is_some()) << 2),
+                opt(v.at_pt),
+                opt(v.board_pt),
+                v.hops.len() as u32,
+            ]);
+            w.extend(v.hops.iter().map(|h| h.foot));
+        }
+        Some(ReachKey { epoch: self.c.epoch, max_work: self.opts().max_work, words: w })
+    }
+
+    /// The navmesh tiles a finished search closed nodes in (round BOT-PERF-1), sorted: each transition point's tile
+    /// and both sides' tiles of each abstract vertex, by layer. After a `NoPath` these hold every polygon the search
+    /// reached, so a world change whose tiles lie more than [`EXPLORED_REACH`] tiles from all of them cannot add an
+    /// edge out of the explored region (see [`ReachKey::rebased`]). `None` when a walked layer has no abstract graph
+    /// (its attachments search every tile).
+    pub fn explored_tiles(&self, world: &World<'_>) -> Option<Vec<TileKey>> {
+        if self.c.cut_off {
+            // what the search would have closed: every tile of the start islands (round BOT-PERF-2)
+            let layer = self.c.layers.first()?;
+            let ci = layer.ci as u16;
+            let starts: Vec<u32> = self
+                .c
+                .pts
+                .iter()
+                .filter(|p| p.start.is_some())
+                .filter_map(|p| world.island(PolyRef { class: ci, id: p.gid }))
+                .collect();
+            let m = &world.meshes[layer.ci];
+            let mut out: Vec<TileKey> = Vec::new();
+            for s in m.slots.iter().filter(|s| s.live) {
+                if (s.poly_base..s.poly_base + s.poly_count)
+                    .any(|id| m.island.get(id as usize).is_some_and(|i| starts.contains(i)))
+                {
+                    out.push(s.key);
+                }
+            }
+            out.sort_unstable_by_key(|k| (k.layer, k.tx, k.ty));
+            out.dedup();
+            return Some(out);
+        }
+        if self.c.layers.iter().any(|l| !l.hpa) {
+            return None;
+        }
+        let mut out: Vec<TileKey> = Vec::new();
+        for (&k, r) in &self.c.recs {
+            if !r.closed {
+                continue;
+            }
+            let (_, node) = split(k);
+            if node & PT != 0 {
+                let p = &self.c.pts[(node & !PT) as usize];
+                if let Some(l) = p.layer {
+                    out.push(TileKey { layer: self.c.layers[l as usize].layer_id, tx: p.tile.0, ty: p.tile.1 });
+                }
+                continue;
+            }
+            let l = (node >> 24) as usize;
+            let v = node & 0x00FF_FFFF;
+            let layer = &self.c.layers[l];
+            let g = world.hpa_of(layer.ci)?;
+            let e = g.ents.get((v / 2) as usize)?;
+            for s in 0..2 {
+                let t = e.side(s);
+                out.push(TileKey { layer: layer.layer_id, tx: t.0, ty: t.1 });
+            }
+        }
+        out.sort_unstable_by_key(|k| (k.layer, k.tx, k.ty));
+        out.dedup();
+        Some(out)
+    }
+
+    /// The planner without its environment, to go on later ([`MmSearch`]; round BOT-PERF-1).
+    pub fn detach(self) -> MmSearch {
+        let (refine, done) = match self.phase {
+            PhaseE::Search => (None, false),
+            PhaseE::Refine(plan, idx, _) => (Some((plan, idx)), false),
+            PhaseE::Done => (None, true),
+        };
+        MmSearch { c: self.c, refine, done, work: self.work, expansions: self.expansions }
+    }
+
+    /// The request this planner was made for.
+    pub fn request(&self) -> &PlanRequest {
+        &self.c.req
+    }
+
     fn opts(&self) -> &MmOptions {
-        &self.req.options
+        &self.c.req.options
     }
 
     fn agent(&self) -> Agent {
-        self.req.agent
+        self.c.req.agent
     }
 
     // ---------------------------------------------------------------- set-up
 
     fn layer_of(&mut self, world: &World<'_>, class: AgentClassId) -> Option<u8> {
-        if let Some(i) = self.layers.iter().position(|l| l.class == class) {
+        if let Some(i) = self.c.layers.iter().position(|l| l.class == class) {
             return Some(i as u8);
         }
         let ci = world.class_index(class).ok()?;
@@ -449,63 +787,65 @@ impl<'e> MmPlanner<'e> {
         if m.slots.is_empty() {
             return None;
         }
-        self.layers.push(Layer {
+        self.c.layers.push(Layer {
             ci,
             class,
             layer_id: m.class.layer,
             hpa: world.hpa_of(ci).is_some(),
             costs: AreaCosts::for_class(&m.class),
         });
-        Some((self.layers.len() - 1) as u8)
+        Some((self.c.layers.len() - 1) as u8)
     }
 
     /// A point on a layer near `p` within (plan radius, height), as a new transition point.
     fn snap(&mut self, world: &World<'_>, l: u8, p: P3, ext: [f64; 2]) -> Option<u32> {
-        let class = self.layers[l as usize].class;
+        let class = self.c.layers[l as usize].class;
         let e = [ext[0] as f32, ext[0] as f32, ext[1] as f32];
         let np = world.nearest_in(class, p32(p), e).ok()?;
-        let m = &world.meshes[self.layers[l as usize].ci];
+        let m = &world.meshes[self.c.layers[l as usize].ci];
         let tile = tile_key(m, np.poly.id);
         let pos = [np.pos[0] as f64, np.pos[1] as f64, np.pos[2] as f64];
-        self.pts.push(Pt::new(Some(l), np.poly.id, pos, tile));
-        Some((self.pts.len() - 1) as u32)
+        self.c.pts.push(Pt::new(Some(l), np.poly.id, pos, tile));
+        Some((self.c.pts.len() - 1) as u32)
     }
 
     fn air_pt(&mut self, p: P3) -> u32 {
-        self.pts.push(Pt::new(None, u32::MAX, p, (0, 0)));
-        (self.pts.len() - 1) as u32
+        self.c.pts.push(Pt::new(None, u32::MAX, p, (0, 0)));
+        (self.c.pts.len() - 1) as u32
     }
 
     fn init(&mut self, world: &World<'_>) -> Result<(), MmError> {
-        self.layers.clear();
-        self.pts.clear();
-        self.by_tile.clear();
-        self.vehs.clear();
-        self.recs.clear();
-        self.open.clear();
-        self.trans.clear();
-        self.danger_cache.clear();
-        self.epoch = world.epoch();
+        self.c.layers.clear();
+        self.c.pts.clear();
+        self.c.by_tile.clear();
+        self.c.vehs.clear();
+        self.c.recs.clear();
+        self.c.open.clear();
+        self.c.trans.clear();
+        self.c.danger_cache.clear();
+        self.c.error = None;
+        self.c.cut_off = false;
+        self.c.epoch = world.epoch();
         let agent = self.agent();
         let foot = self.layer_of(world, agent.foot).ok_or(MmError::UnknownClass)?;
         debug_assert_eq!(foot, 0);
         let foot_class = world.class(agent.foot).ok_or(MmError::UnknownClass)?;
-        self.foot_mps = foot_class.speed_mmps.max(100) as f64 / 1000.0;
+        self.c.foot_mps = foot_class.speed_mmps.max(100) as f64 / 1000.0;
         let o = self.opts().clone();
         // The goal.
-        self.goal = self.req.goal;
-        let g = self.snap(world, 0, self.goal, o.snap).ok_or(MmError::OffMesh)?;
-        self.pts[g as usize].goal = true;
-        self.pts[g as usize].target = true;
-        self.goal_pt = g;
+        self.c.goal = self.c.req.goal;
+        let g = self.snap(world, 0, self.c.goal, o.snap).ok_or(MmError::OffMesh)?;
+        self.c.pts[g as usize].goal = true;
+        self.c.pts[g as usize].target = true;
+        self.c.goal_pt = g;
         // The vehicles.
-        let start = self.req.start;
+        let start = self.c.req.start;
         let start_vehicle = match start {
             Start::InVehicle { vehicle, .. } => Some(vehicle),
             _ => None,
         };
-        let mut vmax = self.foot_mps;
-        let vehicles = self.req.vehicles.clone();
+        let mut vmax = self.c.foot_mps;
+        let vehicles = self.c.req.vehicles.clone();
         for v in &vehicles {
             if !v.alive {
                 continue;
@@ -546,7 +886,7 @@ impl<'e> MmPlanner<'e> {
             let free = |s: u8| {
                 let seat = v.seat(s);
                 seat.is_some_and(|x| x.occupant.is_none() || x.occupant == Some(agent.id))
-                    && self.holders.get(&(v.id, s)).is_none_or(|c| c.agent == agent.id)
+                    && self.c.holders.get(&(v.id, s)).is_none_or(|c| c.agent == agent.id)
             };
             let drv = v.driver_seat().map(|s| s.index);
             let drive_seat = drv.filter(|&s| may && free(s));
@@ -554,8 +894,8 @@ impl<'e> MmPlanner<'e> {
             let driver_ready = drv.and_then(|s| {
                 let seat = v.seat(s)?;
                 match seat.occupant {
-                    Some(o) if o != agent.id => Some(self.req.now_ms),
-                    _ => self.holders.get(&(v.id, s)).filter(|c| c.agent != agent.id).map(|c| c.eta_ms),
+                    Some(o) if o != agent.id => Some(self.c.req.now_ms),
+                    _ => self.c.holders.get(&(v.id, s)).filter(|c| c.agent != agent.id).map(|c| c.eta_ms),
                 }
             });
             let mut ride: Vec<(u8, SeatRole)> = v
@@ -579,7 +919,7 @@ impl<'e> MmPlanner<'e> {
                 .map(|&(_, w)| w)
                 .or_else(|| o.class_time_permille.iter().find(|(c, _)| *c == v.class).map(|&(_, w)| w))
                 .map_or(1000, |w| w.clamp(100, 1000)) as u64;
-            self.vehs.push(Veh {
+            self.c.vehs.push(Veh {
                 v: v.clone(),
                 w,
                 mode,
@@ -596,31 +936,31 @@ impl<'e> MmPlanner<'e> {
                 seated,
             });
         }
-        self.vmax = vmax;
+        self.c.vmax = vmax;
         // The start.
         self.place_start(world)?;
         // Board points and vehicle points.
         let start_pos = self.start_pos();
-        for vi in 0..self.vehs.len() {
+        for vi in 0..self.c.vehs.len() {
             self.place_vehicle(world, vi, start_pos);
         }
         // Stop points.
         self.place_stops(world);
         // Flights.
-        for vi in 0..self.vehs.len() {
-            if matches!(self.vehs[vi].mode, Mode::Heli | Mode::Plane) && self.vehs[vi].at_pt.is_some() {
+        for vi in 0..self.c.vehs.len() {
+            if matches!(self.c.vehs[vi].mode, Mode::Heli | Mode::Plane) && self.c.vehs[vi].at_pt.is_some() {
                 self.place_hops(world, vi);
             }
         }
         // Index the targets by tile.
-        for (i, p) in self.pts.iter().enumerate() {
+        for (i, p) in self.c.pts.iter().enumerate() {
             if let (Some(l), true) = (p.layer, p.target) {
-                self.by_tile.entry((l, p.tile.0, p.tile.1)).or_default().push(i as u32);
+                self.c.by_tile.entry((l, p.tile.0, p.tile.1)).or_default().push(i as u32);
             }
         }
         // Seed the open list.
         let mut seeds = Vec::new();
-        for (i, p) in self.pts.iter().enumerate() {
+        for (i, p) in self.c.pts.iter().enumerate() {
             if let Some((mode, t, d, _)) = &p.start {
                 seeds.push((i as u32, *mode, *t, *d));
             }
@@ -628,36 +968,66 @@ impl<'e> MmPlanner<'e> {
         if seeds.is_empty() {
             return Err(MmError::OffMesh);
         }
+        // Round BOT-PERF-2: the goal is a foot point, and foot nodes are entered only at a start, at a vehicle's
+        // stop (its alight point) or at the end of a flight; from there a search walks the foot layer, whose
+        // abstract graph never leaves an island (islands follow the same usable links). When none of those entry
+        // points lies on the goal's island, the search would close everything it can reach to report NoPath
+        // (MP_012GR: up to 700 ms for a goal on an islet): answer NoPath at the first step instead.
+        {
+            let ci = self.c.layers[0].ci as u16;
+            let isl = |gid: u32| world.island(PolyRef { class: ci, id: gid });
+            let goal = isl(self.c.pts[self.c.goal_pt as usize].gid);
+            let mut entries: Vec<u32> = seeds
+                .iter()
+                .filter(|&&(_, mode, _, _)| mode == FOOT)
+                .map(|&(i, _, _, _)| i)
+                .chain(self.c.pts.iter().filter_map(|p| p.alight.map(|a| a.0)))
+                .chain(self.c.vehs.iter().flat_map(|v| v.hops.iter().map(|h| h.foot)))
+                .collect();
+            entries.sort_unstable();
+            entries.dedup();
+            let cut_off = goal.is_some()
+                && entries.iter().all(|&i| {
+                    let p = &self.c.pts[i as usize];
+                    p.layer == Some(0) && isl(p.gid).is_some_and(|s| Some(s) != goal)
+                });
+            if cut_off {
+                self.c.error = Some(MmError::NoPath);
+                self.c.cut_off = true;
+                return Ok(());
+            }
+        }
         for (i, mode, t, d) in seeds {
             let k = key(mode, PT | i);
             let g = self.cost_of(t, d);
-            if self.recs.get(&k).is_none_or(|r| g < r.g) {
-                self.recs
+            if self.c.recs.get(&k).is_none_or(|r| g < r.g) {
+                self.c
+                    .recs
                     .insert(k, Rec { g, time: t, wt: t, danger: d, parent: NO_KEY, via: Via::Start, closed: false });
-                let h = self.h(self.pts[i as usize].pos);
-                self.open.push(Reverse((g + h, g, k)));
+                let h = self.h(self.c.pts[i as usize].pos);
+                self.c.open.push(Reverse((g + h, g, k)));
             }
         }
         Ok(())
     }
 
     fn start_pos(&self) -> P3 {
-        match self.req.start {
+        match self.c.req.start {
             Start::Foot(p) | Start::Swimming(p) => p,
             Start::InVehicle { vehicle, pos, .. } => {
-                self.req.vehicles.iter().find(|v| v.id == vehicle).map_or(pos, |v| v.pos)
+                self.c.req.vehicles.iter().find(|v| v.id == vehicle).map_or(pos, |v| v.pos)
             }
             Start::Falling { pos, .. } => pos,
         }
     }
 
     fn mark_start(&mut self, i: u32, mode: u16, t: u64, d: u64, pre: Vec<PreLeg>) {
-        self.pts[i as usize].start = Some((mode, t, d, pre));
+        self.c.pts[i as usize].start = Some((mode, t, d, pre));
     }
 
     fn place_start(&mut self, world: &World<'_>) -> Result<(), MmError> {
         let o = self.opts().clone();
-        match self.req.start {
+        match self.c.req.start {
             Start::Foot(p) => match self.snap(world, 0, p, o.snap) {
                 Some(s) => {
                     self.mark_start(s, FOOT, 0, 0, Vec::new());
@@ -671,8 +1041,8 @@ impl<'e> MmPlanner<'e> {
             Start::Swimming(p) => self.place_swim(world, p, Vec::new(), 0, 0)?,
             Start::Falling { pos, parachute } => self.place_fall(world, pos, parachute, None)?,
             Start::InVehicle { vehicle, seat, pos } => {
-                let listed = self.req.vehicles.iter().find(|v| v.id == vehicle).cloned();
-                let usable = self.vehs.iter().position(|v| v.v.id == vehicle && v.seated.is_some());
+                let listed = self.c.req.vehicles.iter().find(|v| v.id == vehicle).cloned();
+                let usable = self.c.vehs.iter().position(|v| v.v.id == vehicle && v.seated.is_some());
                 match (listed, usable) {
                     (Some(_), Some(_)) => {} // placed with the vehicle (place_vehicle)
                     (Some(v), None) => {
@@ -752,7 +1122,7 @@ impl<'e> MmPlanner<'e> {
         let mut any = false;
         for c in cands {
             let Some(s) = self.snap(world, 0, c, [3.0, 3.0]) else { continue };
-            let to = self.pts[s as usize].pos;
+            let to = self.c.pts[s as usize].pos;
             let t = ms(d2(p, to) / o.swim_speed.max(0.1));
             let d = self.seg_danger(Mode::Swim, p, to, t);
             let mut legs = pre.clone();
@@ -789,19 +1159,24 @@ impl<'e> MmPlanner<'e> {
         if o.cross_reach <= 0.0 {
             return;
         }
-        let ci = self.layers[0].ci as u16;
-        let from = world.island(PolyRef { class: ci, id: self.pts[s as usize].gid });
-        let to = world.island(PolyRef { class: ci, id: self.pts[self.goal_pt as usize].gid });
+        let ci = self.c.layers[0].ci as u16;
+        let from = world.island(PolyRef { class: ci, id: self.c.pts[s as usize].gid });
+        let to = world.island(PolyRef { class: ci, id: self.c.pts[self.c.goal_pt as usize].gid });
         let (Some(from), Some(to)) = (from, to) else { return };
         if from == to {
             return;
         }
-        let Some((exit, land)) = island_crossing(world, self.agent().foot, from, to, &o) else { return };
+        let foot = self.agent().foot;
+        let found = match self.env.crossings {
+            Some(c) => c.get(world, foot, from, to, &o, || island_crossing(world, foot, from, to, &o)),
+            None => island_crossing(world, foot, from, to, &o),
+        };
+        let Some((exit, land)) = found else { return };
         let Some(l) = self.snap(world, 0, land, [3.0, 3.0]) else { return };
-        let land = self.pts[l as usize].pos;
-        let at = self.pts[s as usize].pos;
+        let land = self.c.pts[l as usize].pos;
+        let at = self.c.pts[s as usize].pos;
         // The walk to the edge at the foot speed in a straight line (a lower bound: its refined corridor is longer).
-        let walk = ms(dist(at, exit) / self.foot_mps);
+        let walk = ms(dist(at, exit) / self.c.foot_mps);
         let swim = ms(d2(exit, land) / o.swim_speed.max(0.1));
         let (dw, ds) = (self.seg_danger(Mode::Foot, at, exit, walk), self.seg_danger(Mode::Swim, exit, land, swim));
         let pre = vec![
@@ -870,45 +1245,45 @@ impl<'e> MmPlanner<'e> {
     /// own point.
     fn place_vehicle(&mut self, world: &World<'_>, vi: usize, start: P3) {
         let o = self.opts().clone();
-        let v = self.vehs[vi].v.clone();
-        let seated = self.vehs[vi].seated;
+        let v = self.c.vehs[vi].v.clone();
+        let seated = self.c.vehs[vi].seated;
         let pred = if seated.is_some() {
             v.pos
         } else {
-            let t = (d2(start, v.pos) / self.foot_mps).min(o.predict_max_s);
+            let t = (d2(start, v.pos) / self.c.foot_mps).min(o.predict_max_s);
             [v.pos[0] + v.vel[0] * t, v.pos[1] + v.vel[1] * t, v.pos[2] + v.vel[2] * t]
         };
-        self.vehs[vi].pred = pred;
+        self.c.vehs[vi].pred = pred;
         // Its own point.
-        let at = match self.vehs[vi].layer {
+        let at = match self.c.vehs[vi].layer {
             Some(l) => {
                 let c = world.class(v.class).map_or(2.0, |c| c.radius_mm as f64 / 1000.0);
-                let reach = if self.vehs[vi].mode == Mode::Boat { c + 6.0 } else { c + 3.0 };
+                let reach = if self.c.vehs[vi].mode == Mode::Boat { c + 6.0 } else { c + 3.0 };
                 self.snap(world, l, pred, [reach, 4.0])
             }
             None => Some(self.air_pt(pred)),
         };
         let Some(at) = at else { return };
-        self.pts[at as usize].at = Some(vi as u16);
-        self.vehs[vi].at_pt = Some(at);
+        self.c.pts[at as usize].at = Some(vi as u16);
+        self.c.vehs[vi].at_pt = Some(at);
         if let Some(seat) = seated {
             let role = v.seat(seat).map_or(SeatRole::Passenger, |s| s.role);
             let mode = if role == SeatRole::Driver { 1 + 2 * vi as u16 } else { 2 + 2 * vi as u16 };
             self.mark_start(at, mode, 0, 0, Vec::new());
             // Getting out where it stands (ground vehicles; boats at beaches and docks only).
-            if self.vehs[vi].mode == Mode::Ground
-                && let Some(f) = self.snap(world, 0, self.pts[at as usize].pos, [5.0, 3.0])
+            if self.c.vehs[vi].mode == Mode::Ground
+                && let Some(f) = self.snap(world, 0, self.c.pts[at as usize].pos, [5.0, 3.0])
             {
-                self.pts[at as usize].alight = Some((f, Action::Dismount { vehicle: v.id, seat }));
+                self.c.pts[at as usize].alight = Some((f, Action::Dismount { vehicle: v.id, seat }));
             }
             return;
         }
         // The board point: beside the entry of the seat the agent would take.
-        let seat = self.vehs[vi].drive_seat.or(self.vehs[vi].ride_seat.map(|s| s.0));
+        let seat = self.c.vehs[vi].drive_seat.or(self.c.vehs[vi].ride_seat.map(|s| s.0));
         let Some(info) = seat.and_then(|s| v.seat(s)).copied() else { return };
         let entry = v.to_world(pred, info.entry);
         let mut b = self.snap(world, 0, entry, [info.radius.max(0.5) + 1.0, 3.0]);
-        if b.is_none() && self.vehs[vi].mode == Mode::Boat {
+        if b.is_none() && self.c.vehs[vi].mode == Mode::Boat {
             // A boat off the foot mesh: the nearest boarding link of its class (a dock, a beach, a spawner seat).
             let mut best: Option<(f64, P3)> = None;
             for l in water::links(world, v.class) {
@@ -925,9 +1300,9 @@ impl<'e> MmPlanner<'e> {
             }
         }
         if let Some(b) = b {
-            self.pts[b as usize].board = Some(vi as u16);
-            self.pts[b as usize].target = true;
-            self.vehs[vi].board_pt = Some(b);
+            self.c.pts[b as usize].board = Some(vi as u16);
+            self.c.pts[b as usize].target = true;
+            self.c.vehs[vi].board_pt = Some(b);
         }
     }
 
@@ -936,13 +1311,13 @@ impl<'e> MmPlanner<'e> {
     fn place_stops(&mut self, world: &World<'_>) {
         let o = self.opts().clone();
         let mut done: Vec<u8> = Vec::new();
-        for vi in 0..self.vehs.len() {
-            let (Some(l), mode) = (self.vehs[vi].layer, self.vehs[vi].mode) else { continue };
+        for vi in 0..self.c.vehs.len() {
+            let (Some(l), mode) = (self.c.vehs[vi].layer, self.c.vehs[vi].mode) else { continue };
             if done.contains(&l) {
                 continue;
             }
             done.push(l);
-            let class = self.layers[l as usize].class;
+            let class = self.c.layers[l as usize].class;
             if mode == Mode::Boat {
                 let radius = world.class(class).map_or(2.0, |c| c.radius_mm as f64 / 1000.0);
                 for (li, link) in water::links(world, class).iter().enumerate() {
@@ -952,7 +1327,7 @@ impl<'e> MmPlanner<'e> {
                     // Baked against the intact world: re-snapped onto the live layers (a destroyed pier drops out).
                     let Some(wp) = self.snap(world, l, water::mm(link.water), [radius + 2.0, 2.0]) else { continue };
                     let Some(fp) = self.snap(world, 0, water::mm(link.land), [3.0, 3.0]) else {
-                        self.pts.pop();
+                        self.c.pts.pop();
                         continue;
                     };
                     let a = if link.kind == XL_BEACH {
@@ -960,42 +1335,42 @@ impl<'e> MmPlanner<'e> {
                     } else {
                         Action::Dock { vehicle: 0, link: li as u32 }
                     };
-                    self.pts[wp as usize].alight = Some((fp, a));
-                    self.pts[wp as usize].target = true;
+                    self.c.pts[wp as usize].alight = Some((fp, a));
+                    self.c.pts[wp as usize].target = true;
                 }
                 continue;
             }
             let radius = world.class(class).map_or(1.5, |c| c.radius_mm as f64 / 1000.0);
-            let mut probes: Vec<(P3, [f64; 2])> = vec![(self.goal, [o.dismount_reach, 10.0])];
+            let mut probes: Vec<(P3, [f64; 2])> = vec![(self.c.goal, [o.dismount_reach, 10.0])];
             for &r in &o.dismount_radii {
                 for k in 0..o.dismount_dirs.max(1) {
                     let (s, c) = sin_cos(TWO_PI * k as f64 / o.dismount_dirs.max(1) as f64);
-                    probes.push(([self.goal[0] + r * c, self.goal[1] + r * s, self.goal[2]], [6.0, 8.0]));
+                    probes.push(([self.c.goal[0] + r * c, self.c.goal[1] + r * s, self.c.goal[2]], [6.0, 8.0]));
                 }
             }
-            for wj in 0..self.vehs.len() {
-                if let Some(b) = self.vehs[wj].board_pt
-                    && self.vehs[wj].layer != Some(l)
+            for wj in 0..self.c.vehs.len() {
+                if let Some(b) = self.c.vehs[wj].board_pt
+                    && self.c.vehs[wj].layer != Some(l)
                 {
-                    probes.push((self.pts[b as usize].pos, [20.0, 6.0]));
+                    probes.push((self.c.pts[b as usize].pos, [20.0, 6.0]));
                 }
             }
             let mut seen: Vec<u32> = Vec::new();
             for (p, ext) in probes {
                 let Some(sp) = self.snap(world, l, p, ext) else { continue };
-                let gid = self.pts[sp as usize].gid;
+                let gid = self.c.pts[sp as usize].gid;
                 if seen.contains(&gid) {
-                    self.pts.pop();
+                    self.c.pts.pop();
                     continue;
                 }
-                let q = self.pts[sp as usize].pos;
+                let q = self.c.pts[sp as usize].pos;
                 let Some(fp) = self.snap(world, 0, q, [radius + 2.5, 3.0]) else {
-                    self.pts.remove(sp as usize);
+                    self.c.pts.remove(sp as usize);
                     continue;
                 };
                 seen.push(gid);
-                self.pts[sp as usize].alight = Some((fp, Action::Dismount { vehicle: 0, seat: 0 }));
-                self.pts[sp as usize].target = true;
+                self.c.pts[sp as usize].alight = Some((fp, Action::Dismount { vehicle: 0, seat: 0 }));
+                self.c.pts[sp as usize].target = true;
             }
         }
     }
@@ -1005,20 +1380,20 @@ impl<'e> MmPlanner<'e> {
     fn place_hops(&mut self, world: &World<'_>, vi: usize) {
         let o = self.opts().clone();
         let foot = self.agent().foot;
-        let v = self.vehs[vi].v.clone();
+        let v = self.c.vehs[vi].v.clone();
         let Some(field) = self.env.field(v.class) else { return };
         let Some(layer) = self.env.layer(v.class) else { return };
-        let from = self.vehs[vi].pred;
-        let seat = self.vehs[vi].seated.or(self.vehs[vi].drive_seat).or(self.vehs[vi].ride_seat.map(|s| s.0));
+        let from = self.c.vehs[vi].pred;
+        let seat = self.c.vehs[vi].seated.or(self.c.vehs[vi].drive_seat).or(self.c.vehs[vi].ride_seat.map(|s| s.0));
         let chute = seat.and_then(|s| v.seat(s)).is_some_and(|s| s.parachute);
         // In the air: at or above the flight floor (parked aircraft sit under it).
         let airborne = from[2] >= field.floor_z(from[0], from[1]) - 1.0;
-        let walk = self.foot_mps;
+        let walk = self.c.foot_mps;
         let mut hops: Vec<(u32, Hop)> = Vec::new();
         let jumps = if chute { parachute_links(world, field, foot) } else { Vec::new() };
         let over_goal = if chute {
-            let z = field.floor_z(self.goal[0], self.goal[1]) + o.jump_agl;
-            parachute_at(world, field, foot, [self.goal[0], self.goal[1], z.min(field.ceiling())])
+            let z = field.floor_z(self.c.goal[0], self.c.goal[1]) + o.jump_agl;
+            parachute_at(world, field, foot, [self.c.goal[0], self.c.goal[1], z.min(field.ceiling())])
         } else {
             None
         };
@@ -1133,7 +1508,7 @@ impl<'e> MmPlanner<'e> {
                     }
                     let (s, e, ap) = (water::mm(ln.start), water::mm(ln.end), water::mm(ln.outer));
                     let Some(fp) = self.snap(world, 0, e, [30.0, 5.0]) else { continue };
-                    let fpos = self.pts[fp as usize].pos;
+                    let fpos = self.c.pts[fp as usize].pos;
                     let air =
                         1.15 * dist(a0, ap) / spec.speed + dist(ap, s) / spec.speed + dist(s, e) / (0.5 * spec.speed);
                     let fly = ms(t0 + air);
@@ -1188,7 +1563,7 @@ impl<'e> MmPlanner<'e> {
                 }
             }
         }
-        self.vehs[vi].hops = hops.into_iter().map(|(_, h)| h).collect();
+        self.c.vehs[vi].hops = hops.into_iter().map(|(_, h)| h).collect();
     }
 
     // ---------------------------------------------------------------- costs
@@ -1200,8 +1575,8 @@ impl<'e> MmPlanner<'e> {
     fn h(&self, p: P3) -> u64 {
         let o = self.opts();
         // The cheapest time per metre: the fastest mode at the smallest weight (admissible).
-        let wmin = self.vehs.iter().map(|v| v.w).min().unwrap_or(1000).min(1000) as f64 / 1000.0;
-        let t = mm(dist(p, self.goal)) as f64 / self.vmax.max(0.1) * wmin;
+        let wmin = self.c.vehs.iter().map(|v| v.w).min().unwrap_or(1000).min(1000) as f64 / 1000.0;
+        let t = mm(dist(p, self.c.goal)) as f64 / self.c.vmax.max(0.1) * wmin;
         (t * o.time_weight as f64 / 1000.0 * o.heuristic_weight as f64 / 1000.0) as u64
     }
 
@@ -1232,25 +1607,25 @@ impl<'e> MmPlanner<'e> {
     }
 
     fn mode_layer(&self, mode: u16) -> Option<u8> {
-        if mode == FOOT { Some(0) } else { self.vehs[((mode - 1) / 2) as usize].layer }
+        if mode == FOOT { Some(0) } else { self.c.vehs[((mode - 1) / 2) as usize].layer }
     }
 
     fn mode_kind(&self, mode: u16) -> Mode {
-        if mode == FOOT { Mode::Foot } else { self.vehs[((mode - 1) / 2) as usize].mode }
+        if mode == FOOT { Mode::Foot } else { self.c.vehs[((mode - 1) / 2) as usize].mode }
     }
 
     /// Speed of a mode on its layer, m/s (= mm per ms).
     fn mode_speed(&self, mode: u16) -> f64 {
-        if mode == FOOT { self.foot_mps } else { self.vehs[((mode - 1) / 2) as usize].cruise }
+        if mode == FOOT { self.c.foot_mps } else { self.c.vehs[((mode - 1) / 2) as usize].cruise }
     }
 
     fn node_pos(&self, world: &World<'_>, node: u32) -> P3 {
         if node & PT != 0 {
-            return self.pts[(node & !PT) as usize].pos;
+            return self.c.pts[(node & !PT) as usize].pos;
         }
         let l = (node >> 24) as usize;
         let v = node & 0x00FF_FFFF;
-        let g = world.hpa_of(self.layers[l].ci).expect("abstract graph");
+        let g = world.hpa_of(self.c.layers[l].ci).expect("abstract graph");
         g.ents[(v / 2) as usize].pos(v % 2)
     }
 
@@ -1259,21 +1634,21 @@ impl<'e> MmPlanner<'e> {
     /// Forward attachments of a point: the abstract vertices of its tile and the targets in it (every target of the
     /// layer when the layer has no abstract graph), with costs from one Dijkstra inside the tile.
     fn ensure_fwd(&mut self, world: &World<'_>, i: u32) {
-        if self.pts[i as usize].fwd.is_some() {
+        if self.c.pts[i as usize].fwd.is_some() {
             return;
         }
-        let p = self.pts[i as usize].clone();
+        let p = self.c.pts[i as usize].clone();
         let Some(l) = p.layer else {
-            self.pts[i as usize].fwd = Some(Vec::new());
+            self.c.pts[i as usize].fwd = Some(Vec::new());
             return;
         };
-        let layer = self.layers[l as usize].clone();
+        let layer = self.c.layers[l as usize].clone();
         let m = &world.meshes[layer.ci];
         let out = if world.is_valid(crate::PolyRef { class: layer.ci as u16, id: p.gid }) {
             let tiles = if layer.hpa { Tiles::One(m.by_tile[&p.tile]) } else { Tiles::All };
-            let mut s = PolySearch::new(&mut self.pool, m, layer.ci, p.gid, p.pos, None, tiles, false, &layer.costs);
+            let mut s = PolySearch::new(&mut self.c.pool, m, layer.ci, p.gid, p.pos, None, tiles, false, &layer.costs);
             let mut b = u64::MAX;
-            s.run(world, &mut self.pool, &layer.costs, &mut b);
+            s.run(world, &mut self.c.pool, &layer.costs, &mut b);
             self.work += s.expanded;
             let mut out = Vec::new();
             if layer.hpa {
@@ -1287,7 +1662,7 @@ impl<'e> MmPlanner<'e> {
                     }
                 }
             }
-            for (j, q) in self.pts.iter().enumerate() {
+            for (j, q) in self.c.pts.iter().enumerate() {
                 if j as u32 == i || q.layer != Some(l) || !q.target || (layer.hpa && q.tile != p.tile) {
                     continue;
                 }
@@ -1299,35 +1674,35 @@ impl<'e> MmPlanner<'e> {
         } else {
             Vec::new()
         };
-        self.pts[i as usize].fwd = Some(out);
+        self.c.pts[i as usize].fwd = Some(out);
     }
 
     fn end_cost(&self, world: &World<'_>, layer: &Layer, gid: u32, pos: P3) -> Option<u64> {
-        if !self.pool.seen(gid) {
+        if !self.c.pool.seen(gid) {
             return None;
         }
         let m = &world.meshes[layer.ci];
         let (q, _, _) = poly_rec(world, m, gid)?;
         let f = layer.costs.poly(q.area, q.flags, q.part)?;
-        Some(self.pool.g[gid as usize] + mm(dist(self.pool.pos[gid as usize], pos)) * f as u64 / 1000)
+        Some(self.c.pool.g[gid as usize] + mm(dist(self.c.pool.pos[gid as usize], pos)) * f as u64 / 1000)
     }
 
     /// Reverse attachments of the targets of one tile: the cost from each of the tile's abstract vertices to them.
     fn ensure_rev(&mut self, world: &World<'_>, l: u8, tile: (i32, i32)) {
-        let Some(list) = self.by_tile.get(&(l, tile.0, tile.1)).cloned() else { return };
-        let layer = self.layers[l as usize].clone();
+        let Some(list) = self.c.by_tile.get(&(l, tile.0, tile.1)).cloned() else { return };
+        let layer = self.c.layers[l as usize].clone();
         let m = &world.meshes[layer.ci];
         let Some(g) = world.hpa_of(layer.ci) else { return };
         for i in list {
-            if self.pts[i as usize].rev.is_some() {
+            if self.c.pts[i as usize].rev.is_some() {
                 continue;
             }
-            let p = self.pts[i as usize].clone();
+            let p = self.c.pts[i as usize].clone();
             let mut out = Vec::new();
             if world.is_valid(crate::PolyRef { class: layer.ci as u16, id: p.gid }) {
                 let si = m.by_tile[&p.tile];
                 let mut s = PolySearch::new(
-                    &mut self.pool,
+                    &mut self.c.pool,
                     m,
                     layer.ci,
                     p.gid,
@@ -1338,7 +1713,7 @@ impl<'e> MmPlanner<'e> {
                     &layer.costs,
                 );
                 let mut b = u64::MAX;
-                s.run(world, &mut self.pool, &layer.costs, &mut b);
+                s.run(world, &mut self.c.pool, &layer.costs, &mut b);
                 self.work += s.expanded;
                 for &v in g.tile_verts.get(&p.tile).map(Vec::as_slice).unwrap_or(&[]) {
                     let e = &g.ents[(v / 2) as usize];
@@ -1349,7 +1724,7 @@ impl<'e> MmPlanner<'e> {
                     }
                 }
             }
-            self.pts[i as usize].rev = Some(out);
+            self.c.pts[i as usize].rev = Some(out);
         }
     }
 
@@ -1361,14 +1736,14 @@ impl<'e> MmPlanner<'e> {
         let wt = rec.wt + dt * w / 1000;
         let danger = rec.danger + dd;
         let g = self.cost_of(wt, danger);
-        if let Some(r) = self.recs.get(&to)
+        if let Some(r) = self.c.recs.get(&to)
             && (r.closed || g >= r.g)
         {
             return;
         }
-        self.recs.insert(to, Rec { g, time, wt, danger, parent: from, via, closed: false });
+        self.c.recs.insert(to, Rec { g, time, wt, danger, parent: from, via, closed: false });
         let h = self.h(pos);
-        self.open.push(Reverse((g + h, g, to)));
+        self.c.open.push(Reverse((g + h, g, to)));
     }
 
     fn move_cost(&mut self, world: &World<'_>, from: u64, rec: Rec, to_node: u32, cost_mm: u64, pos: P3) {
@@ -1377,7 +1752,7 @@ impl<'e> MmPlanner<'e> {
         let speed = self.mode_speed(mode);
         let mut t = (cost_mm as f64 / speed).round() as u64;
         if mode != FOOT
-            && let Some(spec) = self.vehs[((mode - 1) / 2) as usize].spec
+            && let Some(spec) = self.c.vehs[((mode - 1) / 2) as usize].spec
             && rec.parent != NO_KEY
             && split(rec.parent).0 == mode
         {
@@ -1386,19 +1761,23 @@ impl<'e> MmPlanner<'e> {
         }
         let kind = self.mode_kind(mode);
         let dk = (from.min(key(mode, to_node)), from.max(key(mode, to_node)), kind as u8);
-        let d = match self.danger_cache.get(&dk) {
+        let d = match self.c.danger_cache.get(&dk) {
             Some(&d) => d * t / 1000,
             None => {
                 // Danger per second of this edge (weighted, per mille), cached.
                 let per = self.seg_danger(kind, pos, to_pos, 1_000_000) / 1000;
-                self.danger_cache.insert(dk, per);
+                self.c.danger_cache.insert(dk, per);
                 per * t / 1000
             }
         };
-        let w = if mode == FOOT { 1000 } else { self.vehs[((mode - 1) / 2) as usize].w };
+        let w = if mode == FOOT { 1000 } else { self.c.vehs[((mode - 1) / 2) as usize].w };
         self.relax(from, rec, key(mode, to_node), (t, w), d, Via::Move, to_pos);
     }
 
+    /// Adds the edges out of `k`. Contract with [`Self::reach_key`] (round BOT-PERF-0b): whether an edge exists here
+    /// may depend only on what set-up recorded in the key (points, their polygons and roles, the usable vehicles'
+    /// seats and flights) and on world data under `World::epoch`; positions, times and danger may only price it.
+    /// The one exception, the ride wait for a driver's ETA, is handled in `reach_key`. A new gate needs a key word.
     fn expand(&mut self, world: &World<'_>, k: u64, rec: Rec) {
         let (mode, node) = split(k);
         let pos = self.node_pos(world, node);
@@ -1406,7 +1785,7 @@ impl<'e> MmPlanner<'e> {
         if node & PT == 0 {
             let l = (node >> 24) as u8;
             let v = node & 0x00FF_FFFF;
-            let ci = self.layers[l as usize].ci;
+            let ci = self.c.layers[l as usize].ci;
             let (succ, tile) = {
                 let g = world.hpa_of(ci).expect("abstract graph");
                 let mut s: Vec<(u32, u64)> = g.adj(v).iter().map(|&(_, t, c)| (vert(l, t), c as u64)).collect();
@@ -1420,9 +1799,9 @@ impl<'e> MmPlanner<'e> {
                 self.move_cost(world, k, rec, n, c, pos);
             }
             self.ensure_rev(world, l, tile);
-            if let Some(list) = self.by_tile.get(&(l, tile.0, tile.1)).cloned() {
+            if let Some(list) = self.c.by_tile.get(&(l, tile.0, tile.1)).cloned() {
                 for j in list {
-                    let c = self.pts[j as usize].rev.as_ref().and_then(|r| r.iter().find(|x| x.0 == v).map(|x| x.1));
+                    let c = self.c.pts[j as usize].rev.as_ref().and_then(|r| r.iter().find(|x| x.0 == v).map(|x| x.1));
                     if let Some(c) = c {
                         self.move_cost(world, k, rec, PT | j, c, pos);
                     }
@@ -1431,10 +1810,10 @@ impl<'e> MmPlanner<'e> {
             return;
         }
         let i = node & !PT;
-        let pl = self.pts[i as usize].layer;
+        let pl = self.c.pts[i as usize].layer;
         if pl.is_some() && pl == ml {
             self.ensure_fwd(world, i);
-            let f = self.pts[i as usize].fwd.clone().unwrap_or_default();
+            let f = self.c.pts[i as usize].fwd.clone().unwrap_or_default();
             for (n, c) in f {
                 self.move_cost(world, k, rec, n, c, pos);
             }
@@ -1442,12 +1821,12 @@ impl<'e> MmPlanner<'e> {
         let o = self.opts().clone();
         // Boarding.
         if mode == FOOT
-            && let Some(vi) = self.pts[i as usize].board
+            && let Some(vi) = self.c.pts[i as usize].board
         {
-            let vh = self.vehs[vi as usize].clone();
+            let vh = self.c.vehs[vi as usize].clone();
             if let Some(at) = vh.at_pt {
                 let start_loss = vh.spec.map_or(0.0, |s| vh.cruise / (2.0 * s.accel.max(0.1)));
-                let arrive = self.req.now_ms + rec.time;
+                let arrive = self.c.req.now_ms + rec.time;
                 let mut opts: Vec<(u16, u8, SeatRole, u64)> = Vec::new();
                 if let Some(s) = vh.drive_seat {
                     opts.push((1 + 2 * vi, s, SeatRole::Driver, 0));
@@ -1462,20 +1841,20 @@ impl<'e> MmPlanner<'e> {
                     let t = wait + ms(o.mount_s + start_loss);
                     let d = self.point_danger(Mode::Foot, pos, wait + ms(o.mount_s));
                     let a = Action::Board { vehicle: vh.v.id, seat, role, wait_s: wait as f64 / 1000.0 };
-                    self.trans.push(TransRec { action: a, hop: None, seat: Some((seat, role)) });
-                    let ti = (self.trans.len() - 1) as u32;
-                    let to = self.pts[at as usize].pos;
+                    self.c.trans.push(TransRec { action: a, hop: None, seat: Some((seat, role)) });
+                    let ti = (self.c.trans.len() - 1) as u32;
+                    let to = self.c.pts[at as usize].pos;
                     self.relax(k, rec, key(m2, PT | at), (t, 1000), d, Via::Trans(ti), to);
                 }
             }
         }
         if mode != FOOT {
             let vi = ((mode - 1) / 2) as usize;
-            let vh = self.vehs[vi].clone();
+            let vh = self.c.vehs[vi].clone();
             let seat =
                 if mode % 2 == 1 { vh.drive_seat.or(vh.seated) } else { vh.ride_seat.map(|s| s.0).or(vh.seated) };
             // Getting out at a stop point of this vehicle's layer.
-            if let Some((fp, a)) = self.pts[i as usize].alight
+            if let Some((fp, a)) = self.c.pts[i as usize].alight
                 && pl.is_some()
                 && pl == vh.layer
             {
@@ -1488,17 +1867,17 @@ impl<'e> MmPlanner<'e> {
                     Action::Dock { link, .. } => Action::Dock { vehicle: vh.v.id, link },
                     x => x,
                 };
-                self.trans.push(TransRec { action: a, hop: None, seat: None });
-                let ti = (self.trans.len() - 1) as u32;
-                let to = self.pts[fp as usize].pos;
+                self.c.trans.push(TransRec { action: a, hop: None, seat: None });
+                let ti = (self.c.trans.len() - 1) as u32;
+                let to = self.c.pts[fp as usize].pos;
                 self.relax(k, rec, key(FOOT, PT | fp), (t, 1000), d, Via::Trans(ti), to);
             }
             // Flights.
-            if self.pts[i as usize].at == Some(vi as u16) {
+            if self.c.pts[i as usize].at == Some(vi as u16) {
                 for (hi, h) in vh.hops.iter().enumerate() {
-                    self.trans.push(TransRec { action: h.exit, hop: Some((vi as u16, hi as u32)), seat: None });
-                    let ti = (self.trans.len() - 1) as u32;
-                    let to = self.pts[h.foot as usize].pos;
+                    self.c.trans.push(TransRec { action: h.exit, hop: Some((vi as u16, hi as u32)), seat: None });
+                    let ti = (self.c.trans.len() - 1) as u32;
+                    let to = self.c.pts[h.foot as usize].pos;
                     self.relax(k, rec, key(FOOT, PT | h.foot), (h.time, 1000), h.danger, Via::Trans(ti), to);
                 }
             }
@@ -1508,15 +1887,15 @@ impl<'e> MmPlanner<'e> {
     /// Do up to `budget` units of work (search expansions and attachment polygon expansions; refinement work
     /// after). `None`: not finished.
     pub fn step(&mut self, world: &World<'_>, budget: u64) -> Option<Result<MmPlan, MmError>> {
-        if let Some(e) = self.error {
+        if let Some(e) = self.c.error {
             return Some(Err(e));
         }
-        if world.epoch() != self.epoch {
+        if world.epoch() != self.c.epoch {
             self.phase = PhaseE::Search;
             self.work = 0;
             self.expansions = 0;
             if let Err(e) = self.init(world) {
-                self.error = Some(e);
+                self.c.error = Some(e);
                 return Some(Err(e));
             }
         }
@@ -1530,22 +1909,22 @@ impl<'e> MmPlanner<'e> {
                             return None;
                         }
                         if self.work >= self.opts().max_work {
-                            self.error = Some(MmError::WorkLimit);
+                            self.c.error = Some(MmError::WorkLimit);
                             return Some(Err(MmError::WorkLimit));
                         }
-                        let Some(Reverse((_f, g, k))) = self.open.pop() else {
-                            self.error = Some(MmError::NoPath);
+                        let Some(Reverse((_f, g, k))) = self.c.open.pop() else {
+                            self.c.error = Some(MmError::NoPath);
                             return Some(Err(MmError::NoPath));
                         };
-                        let Some(rec) = self.recs.get(&k).copied() else { continue };
+                        let Some(rec) = self.c.recs.get(&k).copied() else { continue };
                         if rec.closed || rec.g != g {
                             continue;
                         }
-                        self.recs.get_mut(&k).expect("record").closed = true;
+                        self.c.recs.get_mut(&k).expect("record").closed = true;
                         self.work += 1;
                         self.expansions += 1;
                         let (mode, node) = split(k);
-                        if mode == FOOT && node == PT | self.goal_pt {
+                        if mode == FOOT && node == PT | self.c.goal_pt {
                             let plan = self.build(world, k);
                             let used = self.work - start;
                             budget = budget.saturating_sub(used);
@@ -1560,7 +1939,7 @@ impl<'e> MmPlanner<'e> {
                     }
                 }
                 PhaseE::Refine(plan, idx, cur) => {
-                    let refine = self.req.options.refine;
+                    let refine = self.c.req.options.refine;
                     let done_with = |plan: &MmPlan, idx: usize| -> bool {
                         if idx >= plan.legs.len() {
                             return true;
@@ -1588,8 +1967,8 @@ impl<'e> MmPlanner<'e> {
                             world,
                             self.env,
                             &plan.legs[*idx],
-                            &self.req.options,
-                            &self.req.vehicles,
+                            &self.c.req.options,
+                            &self.c.req.vehicles,
                         )));
                     }
                     let r = cur.as_mut().expect("refiner");
@@ -1653,16 +2032,16 @@ impl<'e> MmPlanner<'e> {
         let mut chain: Vec<(u64, Rec)> = Vec::new();
         let mut at = goal;
         while at != NO_KEY {
-            let r = self.recs[&at];
+            let r = self.c.recs[&at];
             chain.push((at, r));
             at = r.parent;
         }
         chain.reverse();
-        let now = self.req.now_ms;
+        let now = self.c.req.now_ms;
         let mut legs: Vec<Leg> = Vec::new();
         // Legs before the start point (a swim, a fall).
         let (k0, r0) = chain[0];
-        let sp = &self.pts[(split(k0).1 & !PT) as usize];
+        let sp = &self.c.pts[(split(k0).1 & !PT) as usize];
         let (mut t_acc, mut d_acc, mut enter) = (0u64, 0u64, Action::None);
         if let Some((_, _, _, pre)) = &sp.start {
             for pl in pre {
@@ -1688,11 +2067,11 @@ impl<'e> MmPlanner<'e> {
                 cur.add(self, world, ck, cr);
                 continue;
             };
-            let tr = &self.trans[ti as usize];
+            let tr = &self.c.trans[ti as usize];
             let mut next_d0 = pr.danger;
             if let Some((vi, hi)) = tr.hop {
                 // A flight: the leg that held the aircraft's point becomes the flight (and a fall after a jump).
-                let h = &self.vehs[vi as usize].hops[hi as usize];
+                let h = &self.c.vehs[vi as usize].hops[hi as usize];
                 let mut air = cur.finish();
                 air.route = h.route.clone();
                 air.start = h.route[0];
@@ -1726,7 +2105,7 @@ impl<'e> MmPlanner<'e> {
                 let eta_ms = now + pr.time + ms(wait_s);
                 let travel = (pr.time as f64 / 1000.0).max(1.0);
                 claims.push(SeatClaim { vehicle, seat, eta_ms, deadline_ms: eta_ms + ms((0.5 * travel).max(10.0)) });
-                if let Some(vh) = self.vehs.iter().find(|v| v.v.id == vehicle) {
+                if let Some(vh) = self.c.vehs.iter().find(|v| v.v.id == vehicle) {
                     meets.push(Meet {
                         vehicle,
                         pos: vh.v.pos,
@@ -1763,15 +2142,15 @@ impl<'e> MmPlanner<'e> {
 
     fn tile_of(&self, world: &World<'_>, node: u32) -> Option<TileKey> {
         if node & PT != 0 {
-            let p = &self.pts[(node & !PT) as usize];
+            let p = &self.c.pts[(node & !PT) as usize];
             let l = p.layer?;
-            return Some(TileKey { layer: self.layers[l as usize].layer_id, tx: p.tile.0, ty: p.tile.1 });
+            return Some(TileKey { layer: self.c.layers[l as usize].layer_id, tx: p.tile.0, ty: p.tile.1 });
         }
         let l = (node >> 24) as usize;
         let v = node & 0x00FF_FFFF;
-        let g = world.hpa_of(self.layers[l].ci)?;
+        let g = world.hpa_of(self.c.layers[l].ci)?;
         let sd = g.ents[(v / 2) as usize].side(v % 2);
-        Some(TileKey { layer: self.layers[l].layer_id, tx: sd.0, ty: sd.1 })
+        Some(TileKey { layer: self.c.layers[l].layer_id, tx: sd.0, ty: sd.1 })
     }
 
     fn open_leg(&self, world: &World<'_>, k: u64, r: Rec, d0: u64, enter: Action) -> LegBuild {
@@ -1780,7 +2159,7 @@ impl<'e> MmPlanner<'e> {
         let (m, class, vehicle, seat, role) = if mode == FOOT {
             (Mode::Foot, Some(self.agent().foot), None, None, None)
         } else {
-            let vh = &self.vehs[((mode - 1) / 2) as usize];
+            let vh = &self.c.vehs[((mode - 1) / 2) as usize];
             let seat = vh.seated.or(if mode % 2 == 1 { vh.drive_seat } else { vh.ride_seat.map(|s| s.0) });
             let role = seat.and_then(|s| vh.v.seat(s)).map(|s| s.role);
             (vh.mode, Some(vh.v.class), Some(vh.v.id), seat, role)

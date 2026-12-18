@@ -45,7 +45,7 @@ pub mod walls;
 pub mod water;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use causeway_format::common::AgentClass;
 use causeway_format::le::Records;
@@ -92,6 +92,9 @@ pub struct NavPoint {
 pub struct VersionStamp {
     /// (tile, revision) pairs, sorted by tile.
     pub tiles: Vec<(TileKey, u32)>,
+    /// Each tile's link revision ([`World::link_revision`]), in `tiles` order (round BOT-PERF-2: a door or breach
+    /// link changing state swaps no tile, yet a plan through it no longer holds).
+    pub links: Vec<u32>,
     /// The world's [`World::generation`] when the stamp was taken.
     pub generation: u64,
 }
@@ -236,6 +239,8 @@ pub struct World<'a> {
     breached: BTreeSet<u32>,
     closed_doors: BTreeSet<u32>,
     epoch: u64,
+    /// Round BOT-PERF-2: tiles whose off-mesh links changed state (doors, breaches), by how many times.
+    link_rev: BTreeMap<TileKey, u32>,
     dynamic: dynamic::Dynamic,
 }
 
@@ -288,6 +293,7 @@ impl<'a> World<'a> {
             breached: BTreeSet::new(),
             closed_doors: BTreeSet::new(),
             epoch: 0,
+            link_rev: BTreeMap::new(),
         };
         for ci in 0..n {
             let all: Vec<u32> = (0..w.meshes[ci].slots.len() as u32).collect();
@@ -338,7 +344,14 @@ impl<'a> World<'a> {
             let active = |le: &LinkEnds| self.link_usable(le);
             mesh::islands(&self.meshes[ci], &active)
         };
+        let mut size = vec![0u32; isl.len()];
+        for &i in &isl {
+            if let Some(n) = size.get_mut(i as usize) {
+                *n += 1;
+            }
+        }
         self.meshes[ci].island = isl;
+        self.meshes[ci].island_size = size;
     }
 
     /// Whether an off-mesh link may be traversed now (breach links once their part is breached, doors while
@@ -469,12 +482,30 @@ impl<'a> World<'a> {
         let mut tiles: Vec<(TileKey, u32)> = keys.iter().map(|&k| (k, self.tile_revision(k).unwrap_or(0))).collect();
         tiles.sort();
         tiles.dedup();
-        VersionStamp { tiles, generation: self.generation() }
+        let links = tiles.iter().map(|&(k, _)| self.link_revision(k)).collect();
+        VersionStamp { tiles, links, generation: self.generation() }
     }
 
-    /// Whether none of a stamp's tiles changed since it was taken (and the world was not compacted).
+    /// Whether none of a stamp's tiles changed since it was taken, their links included (and the world was not
+    /// compacted).
     pub fn still_valid(&self, s: &VersionStamp) -> bool {
+        s.generation == self.generation()
+            && s.tiles.iter().enumerate().all(|(i, &(k, r))| {
+                self.tile_revision(k).unwrap_or(0) == r && s.links.get(i).copied().unwrap_or(0) == self.link_revision(k)
+            })
+    }
+
+    /// Whether none of a stamp's tiles was swapped since it was taken (and the world was not compacted), link state
+    /// changes ignored (round MERGE-BP1): the steering followers wait at a closed door or an unbreached part
+    /// themselves, so only [`Self::still_valid`]'s planner checks count link changes.
+    pub fn tiles_valid(&self, s: &VersionStamp) -> bool {
         s.generation == self.generation() && s.tiles.iter().all(|&(k, r)| self.tile_revision(k).unwrap_or(0) == r)
+    }
+
+    /// How many times the off-mesh links of a tile (or links reaching into it) changed state (round BOT-PERF-2):
+    /// [`Self::set_door`] and [`Self::set_breached`] move it, a tile swap does not.
+    pub fn link_revision(&self, key: TileKey) -> u32 {
+        self.link_rev.get(&key).copied().unwrap_or(0)
     }
 
     /// Whether a polygon reference is still current. A [`World::compact`] renumbers polygons: references from an
@@ -487,6 +518,46 @@ impl<'a> World<'a> {
     pub fn island(&self, p: PolyRef) -> Option<u32> {
         let m = self.meshes.get(p.class as usize)?;
         m.island.get(p.id as usize).copied().filter(|&i| i != NONE)
+    }
+
+    /// How many polygons an island of a class has (0 for an unknown island).
+    pub fn island_size(&self, class: AgentClassId, island: u32) -> u32 {
+        let Ok(ci) = self.class_index(class) else { return 0 };
+        self.meshes[ci].island_size.get(island as usize).copied().unwrap_or(0)
+    }
+
+    /// The island of a class with the most polygons (the lowest id of the largest ones), if it has any.
+    pub fn largest_island(&self, class: AgentClassId) -> Option<u32> {
+        let ci = self.class_index(class).ok()?;
+        let s = &self.meshes[ci].island_size;
+        (0..s.len()).filter(|&i| s[i] > 0).max_by(|&a, &b| s[a].cmp(&s[b]).then(b.cmp(&a))).map(|i| i as u32)
+    }
+
+    /// The nearest navmesh point on one island: [`World::nearest_in`] restricted to the island's polygons
+    /// (round BOT-PERF-1: a goal that snaps onto an islet next to the island its agent stands on), height counting
+    /// `z_weight` times plan distance (round BOT-PERF-2: 1 is plain 3-D distance; more prefers the same floor).
+    pub fn nearest_on_island(
+        &self,
+        class: AgentClassId,
+        p: Vec3,
+        ext: Vec3,
+        island: u32,
+        z_weight: f64,
+    ) -> Result<NavPoint, QueryError> {
+        let ci = self.class_index(class)?;
+        let mut c = Vec::new();
+        let q = to64(p);
+        query::candidates(self, ci, q, [ext[0] as f64, ext[0] as f64, ext[2] as f64], &mut c);
+        let isl = &self.meshes[ci].island;
+        let score = |c: &query::Candidate| {
+            let dz = (c.point[2] - q[2]) * z_weight;
+            (c.point[0] - q[0]).powi(2) + (c.point[1] - q[1]).powi(2) + dz * dz
+        };
+        c.iter()
+            .filter(|c| isl.get(c.gid as usize) == Some(&island))
+            .min_by(|a, b| score(a).total_cmp(&score(b)).then(a.gid.cmp(&b.gid)))
+            .map(|c| NavPoint { pos: to32(c.point), poly: PolyRef { class: ci as u16, id: c.gid } })
+            .ok_or(QueryError::OffMesh)
     }
 
     /// The live polygons of a class, in id order.
@@ -632,6 +703,9 @@ impl<'a> World<'a> {
         }
         self.epoch += 1;
         out.sort();
+        for &k in &out {
+            *self.link_rev.entry(k).or_insert(0) += 1;
+        }
         out
     }
 

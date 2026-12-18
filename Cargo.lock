@@ -81,7 +81,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "nemesis-ai"
 version = "0.1.0"
-source = "git+https://github.com/mathewsbinny/nemesis.git?rev=c8e5abfe7e4195064eedb468f2b4d7ee9dad349c#c8e5abfe7e4195064eedb468f2b4d7ee9dad349c"
+source = "git+https://github.com/mathewsbinny/nemesis.git?rev=e37a77f8802462040a25c7bd950299ec1826221c#e37a77f8802462040a25c7bd950299ec1826221c"
 dependencies = [
  "nemesis-core",
  "nemesis-nav",
@@ -91,7 +91,7 @@ dependencies = [
 [[package]]
 name = "nemesis-core"
 version = "0.1.0"
-source = "git+https://github.com/mathewsbinny/nemesis.git?rev=c8e5abfe7e4195064eedb468f2b4d7ee9dad349c#c8e5abfe7e4195064eedb468f2b4d7ee9dad349c"
+source = "git+https://github.com/mathewsbinny/nemesis.git?rev=e37a77f8802462040a25c7bd950299ec1826221c#e37a77f8802462040a25c7bd950299ec1826221c"
 dependencies = [
  "nemesis-proto",
 ]
@@ -99,7 +99,7 @@ dependencies = [
 [[package]]
 name = "nemesis-nav"
 version = "0.1.0"
-source = "git+https://github.com/mathewsbinny/nemesis.git?rev=c8e5abfe7e4195064eedb468f2b4d7ee9dad349c#c8e5abfe7e4195064eedb468f2b4d7ee9dad349c"
+source = "git+https://github.com/mathewsbinny/nemesis.git?rev=e37a77f8802462040a25c7bd950299ec1826221c#e37a77f8802462040a25c7bd950299ec1826221c"
 dependencies = [
  "nemesis-core",
  "nemesis-proto",
@@ -108,12 +108,12 @@ dependencies = [
 [[package]]
 name = "nemesis-proto"
 version = "0.1.0"
-source = "git+https://github.com/mathewsbinny/nemesis.git?rev=c8e5abfe7e4195064eedb468f2b4d7ee9dad349c#c8e5abfe7e4195064eedb468f2b4d7ee9dad349c"
+source = "git+https://github.com/mathewsbinny/nemesis.git?rev=e37a77f8802462040a25c7bd950299ec1826221c#e37a77f8802462040a25c7bd950299ec1826221c"
 
 [[package]]
 name = "nemesis-sim"
 version = "0.1.0"
-source = "git+https://github.com/mathewsbinny/nemesis.git?rev=c8e5abfe7e4195064eedb468f2b4d7ee9dad349c#c8e5abfe7e4195064eedb468f2b4d7ee9dad349c"
+source = "git+https://github.com/mathewsbinny/nemesis.git?rev=e37a77f8802462040a25c7bd950299ec1826221c#e37a77f8802462040a25c7bd950299ec1826221c"
 dependencies = [
  "nemesis-ai",
  "nemesis-core",

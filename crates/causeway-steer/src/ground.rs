@@ -307,7 +307,7 @@ impl GroundTracker {
             replan: None,
         };
         if let (Some(w), Some(s)) = (w, self.stamp.as_ref())
-            && !w.still_valid(s)
+            && !w.tiles_valid(s)
         {
             t.replan = self.request(Replan::Invalidated);
         }

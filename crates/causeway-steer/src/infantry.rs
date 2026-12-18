@@ -311,7 +311,7 @@ impl InfantryFollower {
             pref.status = Status::Arrived;
             return pref;
         }
-        if !w.still_valid(&path.stamp) {
+        if !w.tiles_valid(&path.stamp) {
             pref.replan = self.request(Replan::Invalidated);
         }
         // Posture from the polygon under the agent.
