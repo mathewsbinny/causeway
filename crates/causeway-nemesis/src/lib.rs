@@ -375,6 +375,22 @@ impl CausewayNav {
         self.tact.as_ref()
     }
 
+    /// Reserves `seat` of `vehicle` for `entity` until `until`, expecting it there at `eta` (round BOT-PERF-0b;
+    /// `NavWorld::reserve_seat` gives the ETA `now`). Passengers wait for a driver's ETA up to
+    /// `MmOptions::max_wait_s`. `false` when another agent holds it.
+    pub fn reserve_seat_eta(
+        &mut self,
+        vehicle: EntityId,
+        seat: u8,
+        entity: EntityId,
+        now: Tick,
+        until: Tick,
+        eta: Tick,
+    ) -> bool {
+        let (now_ms, until_ms, eta_ms) = (self.ms(now), self.ms(until), self.ms(eta));
+        self.reservations.reserve(vehicle.index(), seat, entity.index(), now_ms, until_ms, eta_ms).is_ok()
+    }
+
     /// The seat reservations.
     pub fn reservations(&self) -> &Reservations {
         &self.reservations
@@ -658,8 +674,8 @@ impl NavWorld for CausewayNav {
         let epoch = self.world.epoch();
         let version = self.version;
         let off_keyed = !matches!(start, Start::InVehicle { .. });
-        if off_keyed
-            && let Some(Failed::OffMesh(k)) = self.failed.get(&agent_id)
+        // a stored start is never an in-vehicle one; a goal-caused entry (start None) serves every start kind
+        if let Some(Failed::OffMesh(k)) = self.failed.get(&agent_id)
             && k.epoch == epoch
             && k.version == version
             && k.agent == agent
@@ -698,17 +714,19 @@ impl NavWorld for CausewayNav {
                     MmError::WorkLimit => PlanError::WorkLimit,
                 };
                 self.failures_fresh += 1;
-                if e == PlanError::OffMesh && off_keyed {
-                    let mut options = self.opts.mm.clone();
-                    options.class_time_permille.clear();
-                    options.vehicle_time_permille.clear();
-                    let o = &self.opts.mm;
-                    let (r, h) = (o.snap[0] as f32, o.snap[1] as f32);
-                    // the planner's own first step (its goal snap, MmPlanner::init)
-                    let goal_off = self
+                // the planner's own first step (its goal snap, MmPlanner::init): when it fails, set-up never read
+                // the start or a vehicle, so the answer holds for any start, in a vehicle too (re-review N1)
+                let o = &self.opts.mm;
+                let (r, h) = (o.snap[0] as f32, o.snap[1] as f32);
+                let goal_off = e == PlanError::OffMesh
+                    && self
                         .world
                         .nearest_in(agent.foot, [goal[0] as f32, goal[1] as f32, goal[2] as f32], [r, r, h])
                         .is_err();
+                if e == PlanError::OffMesh && (off_keyed || goal_off) {
+                    let mut options = self.opts.mm.clone();
+                    options.class_time_permille.clear();
+                    options.vehicle_time_permille.clear();
                     let start = (!goal_off).then_some(start);
                     let k = OffKey { epoch, version, agent, start, goal, options };
                     self.failed.insert(agent_id, Failed::OffMesh(Box::new(k)));
@@ -723,8 +741,19 @@ impl NavWorld for CausewayNav {
             && *v == version
             && key == r
         {
+            // Debug builds check the key's contract (re-review S2): the search it stands for must fail too. An
+            // edge added to MmPlanner::expand that the key does not record (a position, distance or time gate)
+            // shows up here in every debug test run instead of as a stale NoPath in live play.
             // this request next time without a set-up
             **raw = RawKey { epoch, req: planner.request().clone(), holders };
+            #[cfg(debug_assertions)]
+            {
+                let r = planner.run(&self.world);
+                debug_assert!(
+                    matches!(r, Err(MmError::NoPath | MmError::WorkLimit)),
+                    "reach key hit for agent {agent_id}, but the search finds {r:?}"
+                );
+            }
             self.failures_reused += 1;
             return Err(PlanError::NoPath);
         }

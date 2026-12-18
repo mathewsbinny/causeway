@@ -1478,6 +1478,10 @@ impl<'e> MmPlanner<'e> {
         self.relax(from, rec, key(mode, to_node), (t, w), d, Via::Move, to_pos);
     }
 
+    /// Adds the edges out of `k`. Contract with [`Self::reach_key`] (round BOT-PERF-0b): whether an edge exists here
+    /// may depend only on what set-up recorded in the key (points, their polygons and roles, the usable vehicles'
+    /// seats and flights) and on world data under `World::epoch`; positions, times and danger may only price it.
+    /// The one exception, the ride wait for a driver's ETA, is handled in `reach_key`. A new gate needs a key word.
     fn expand(&mut self, world: &World<'_>, k: u64, rec: Rec) {
         let (mode, node) = split(k);
         let pos = self.node_pos(world, node);

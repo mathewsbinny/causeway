@@ -275,3 +275,100 @@ fn boat() -> VehicleTemplate {
         seats: vec![seat(0, SeatRole::Driver, [0.0, 0.0, 0.5], 5.0), seat(1, SeatRole::Gunner, [2.0, 0.0, 0.5], 5.0)],
     }
 }
+
+const FERRY: EntityId = EntityId::new(42, 0);
+const SKIPPER: EntityId = EntityId::new(43, 0);
+/// A second deck off the coast: a boat has no beach or dock there to land a passenger.
+const DECK2_LO: [f32; 3] = [180.0, 5.0, -4.0];
+const DECK2_HI: [f32; 3] = [220.0, 20.0, 12.0];
+
+fn two_decks() -> &'static [u8] {
+    static NAV: OnceLock<Vec<u8>> = OnceLock::new();
+    NAV.get_or_init(|| {
+        let mut b = SceneBuilder::new("two_decks");
+        b.scene = deck_coast();
+        b.add_box(DECK2_LO, DECK2_HI, PieceKind::Static);
+        bake(&b.scene.to_bytes(), BakeOptions::default()).expect("bake").0
+    })
+}
+
+/// A boat moored west of the first deck, both seats boarded from the deck (entries 11.5 m up its side).
+fn ferry() -> VehicleTemplate {
+    let up = [9.0, 0.0, 11.5];
+    VehicleTemplate {
+        class: AgentClassId(3),
+        kind: VehicleKind::Boat(VehicleSpec::RHIB),
+        team: 1,
+        seats: vec![seat(0, SeatRole::Driver, up, 5.0), seat(1, SeatRole::Passenger, up, 5.0)],
+    }
+}
+
+/// The ferry's driver seat held by someone else, who is due at `eta` (ticks).
+fn ferry_bridge(now: u64, eta: u64) -> CausewayNav {
+    let mut opts =
+        BridgeOptions { ground: Some(AgentClassId(1)), boat: Some(AgentClassId(3)), ..BridgeOptions::default() };
+    opts.mm.cross_reach = 0.0; // no swim off the deck: the ferry is the only way
+    let mut nav = CausewayNav::new(two_decks(), opts).expect("bridge");
+    nav.register_vehicle(FERRY, ferry());
+    ferry_tick(&mut nav, now);
+    assert!(nav.reserve_seat_eta(FERRY, 0, SKIPPER, Tick(now), Tick(now + 30 * 600), Tick(eta)));
+    nav
+}
+
+fn ferry_tick(nav: &mut CausewayNav, now: u64) {
+    nav.observe(Tick(now), &[vstate(FERRY, LocomotionDomain::Naval, Vec3::new(92.0, 12.0, 0.0), Vec3::ZERO)]);
+}
+
+fn ferry_request(now: u64, goal: Vec3, jitter: f32) -> NavPlanRequest {
+    NavPlanRequest { goal, ..live_request(now, Vec3::new(120.0 + jitter, 12.0, DECK_HI[2])) }
+}
+
+/// Re-review BOT-PERF-0b S1: the one edge a time closes. A passenger seat whose driver is due later than
+/// `max_wait_s` (45 s) is no route now but is one once the driver's ETA comes within the window, so that NoPath must
+/// not be remembered (`reach_key` is `None`); when it does open, the plan equals a fresh bridge's.
+#[test]
+fn a_ride_behind_a_driver_due_later_than_max_wait_is_never_remembered() {
+    let now = 300;
+    let eta = now + 30 * 60; // 60 s away
+    let mut nav = ferry_bridge(now, eta);
+    for i in 0..3 {
+        let got = nav.plan(&ferry_request(now, GOAL, 0.001 * i as f32), &NoOverlay);
+        assert_eq!(got.err(), Some(PlanError::NoPath), "no ride yet");
+    }
+    assert_eq!((nav.failures_reused(), nav.failures_fresh()), (0, 3), "never answered from memory");
+    // 20 s later the driver is due in 40 s: the ride is a route now
+    let later = now + 30 * 20;
+    ferry_tick(&mut nav, later);
+    let got = nav.plan(&ferry_request(later, GOAL, 0.0), &NoOverlay).expect("the ride");
+    assert!(got.legs.iter().any(|l| l.vehicle == Some(FERRY) && l.seat == Some(1)), "{:?}", modes(&got));
+    let mut fresh = ferry_bridge(now, eta);
+    ferry_tick(&mut fresh, later);
+    let f = fresh.plan(&ferry_request(later, GOAL, 0.0), &NoOverlay).expect("fresh: the ride");
+    assert_eq!(modes(&got), modes(&f));
+    assert_eq!(
+        got.legs.iter().map(|l| (l.vehicle, l.seat)).collect::<Vec<_>>(),
+        f.legs.iter().map(|l| (l.vehicle, l.seat)).collect::<Vec<_>>()
+    );
+}
+
+/// The same ride with the driver due within `max_wait_s`: the edge is there for any arrival, the key holds, so a
+/// NoPath (a goal on the second deck, where a boat lands nobody) is remembered and equals a fresh bridge's.
+#[test]
+fn a_ride_behind_a_driver_due_within_max_wait_keeps_the_memo() {
+    let now = 300;
+    let eta = now + 30 * 10;
+    let goal2 = Vec3::new(200.0, 12.0, DECK2_HI[2]);
+    let mut nav = ferry_bridge(now, eta);
+    for i in 0..4u64 {
+        ferry_tick(&mut nav, now + i);
+        let got = nav.plan(&ferry_request(now + i, goal2, 0.001 * i as f32), &NoOverlay);
+        assert_eq!(got.err(), Some(PlanError::NoPath), "tick {i}");
+    }
+    assert_eq!((nav.failures_reused(), nav.failures_fresh()), (3, 1));
+    let mut fresh = ferry_bridge(now, eta);
+    ferry_tick(&mut fresh, now + 3);
+    assert_eq!(fresh.plan(&ferry_request(now + 3, goal2, 0.003), &NoOverlay).err(), Some(PlanError::NoPath));
+    // and the ride itself is a route: the same request to the shore plans aboard
+    let shore = nav.plan(&ferry_request(now + 3, GOAL, 0.0), &NoOverlay).expect("the ride");
+    assert!(shore.legs.iter().any(|l| l.vehicle == Some(FERRY) && l.seat == Some(1)), "{:?}", modes(&shore));
+}
