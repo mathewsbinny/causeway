@@ -252,9 +252,11 @@ CW7: a `WaterBlocker` piece, solid for boat classes only, never merged with othe
 ### 6.3.3 Source hash
 
 `FNV-1a-128("causeway-bake\0" || len64 || baker version || len64 || scene file bytes)` with
-`BAKER_VERSION = "causeway-build <crate version> navmesh-2 hpa-1 cache-3 water-1"` (CW1: `raster-1`; CW2: `navmesh-1`;
+`BAKER_VERSION = "causeway-build <crate version> navmesh-3 hpa-1 cache-3 water-1 tact-1"` (CW1: `raster-1`; CW2: `navmesh-1`;
 CW3: `hpa-1`; CW5: `cache-2`; CW7: `navmesh-2` (fine-height climb test, boat layers), `cache-3` (fine coarse records,
-water blockers), `water-1` (`WATR`)). The scene bytes hold the classes and bake settings,
+water blockers), `water-1` (`WATR`); BOT-PERF-2: `navmesh-3` (a lone span with no same-key neighbour merges into a
+neighbouring region of another part or posture, so a one-cell doorway no longer cuts a room off; jump links when a
+class sets `jump_mm`)). The scene bytes hold the classes and bake settings,
 so the hash covers scene + settings + baker. The algorithm tag is bumped whenever the baker's output bytes change.
 A scene with air classes (CW8) adds the air tag after the baker version (`... || len64 || "air-1" || len64 || scene
 bytes`); ground-only scenes hash as before, so their goldens did not change. A scene with ground cover (BOT-17)
@@ -431,8 +433,9 @@ accepts a record only if its CRC, payload version, layout and key check out and 
 `name [u8; 16]` (zero-padded UTF-8), `id u16, domain u8 (0 foot, 1 ground vehicle, 2 boat, 3 rotary wing,
 4 fixed wing), flags u8, radius_mm, height_mm, crouch_height_mm, step_mm, slope_cdeg, water_mm (wade / ford depth
 or draft), turn_radius_mm, speed_mmps, cell_mm, cell_h_mm` (u32 each), `tile_cells u16, layer u16,
-origin_mm [i32; 3], reserved u32`. Integers (millimetres, centidegrees) so settings hash and bake exactly. Ids are
-unique; cell sizes and tile size non-zero.
+origin_mm [i32; 3], jump_mm u32` (foot classes: the jump's lift, 0 = none; round BOT-PERF-2, the field was reserved
+and zero before). Integers (millimetres, centidegrees) so settings hash and bake exactly. Ids are unique; cell sizes
+and tile size non-zero.
 
 ### 6.4.2 `PART`: the destruction graph
 

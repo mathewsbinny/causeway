@@ -9,6 +9,10 @@
 //!   enough for the class (2 r). `reference` is the part index; the link lives in the tile holding the part's
 //!   centre. The planner may route through it when the agent can destroy the part; a rebuild after the part is
 //!   destroyed makes it real ground.
+//! - **Jump** links (round BOT-PERF-2): for a foot class with a jump, straight over a low obstacle from one walkable
+//!   region of the tile to another ([`jumps`]); baked like authored links, so a rebuild keeps them.
+
+use std::collections::BTreeMap;
 
 use causeway_format::brch::BreachRecord;
 use causeway_format::common::NONE_U16;
@@ -16,6 +20,7 @@ use causeway_format::nav::{LINK_BIDIR, LINK_INACTIVE, LinkKind, OffMeshLink};
 use causeway_format::scene::{PieceKind, SceneView};
 
 use crate::pipeline::compact::Compact;
+use crate::pipeline::field::SpanField;
 use crate::pipeline::params::ClassParams;
 
 /// Global cell of a world coordinate along axis 0 / 1 (floor).
@@ -257,4 +262,126 @@ pub fn breach(
         });
     }
     out
+}
+
+/// The thickest obstacle a jump link crosses, mm (a sandbag wall, a low wall, a crate).
+pub const JUMP_MAX_THICK_MM: u32 = 1200;
+
+/// A column and span of a tile's compact heightfield: (x, y, span).
+type Cell = (i32, i32, usize);
+
+/// Jump links over low obstacles (round BOT-PERF-2): for a foot class with a jump (`jump_mm` > 0), from the edge of
+/// one walkable region of the tile window straight across (along x or y) to another region the tile's flood fill
+/// does not join it to, when each column between holds a solid top the class can get over (its highest top no
+/// higher above the take-off floor than the jump plus the class's step, no lower than a step below it, with crouch
+/// clearance above it; one of them higher than a step: an obstacle, not a gap) and the landing is walkable within
+/// that height of the take-off. The crossing spans at most the class's diameter plus [`JUMP_MAX_THICK_MM`]. One link
+/// per pair of regions (the thinnest crossing, then the first in scan order), both ways, `JumpUp`, `reference`
+/// `u32::MAX`; it lives in the tile holding its take-off. `ch` is the tile's compact heightfield and `f` the span
+/// field it was built from (border included): the compact one keeps walkable floors only, the obstacle's top is
+/// in the field.
+pub fn jumps(
+    p: &ClassParams,
+    (jump_mm, radius_mm, step_mm): (u32, u32, u32),
+    ch: &Compact,
+    f: &SpanField,
+) -> Vec<OffMeshLink> {
+    use crate::pipeline::compact::{DX, DY};
+    use causeway_format::nav::{AREA_NULL, AREA_WATER_SURFACE};
+    if jump_mm == 0 || !p.foot || ch.n == 0 || f.n != ch.n {
+        return Vec::new();
+    }
+    let clear = ((jump_mm + step_mm) / p.cell_h_mm) as i32;
+    let pass_h = if p.crouch > 0 { p.crouch } else { p.stand };
+    // the class's diameter (both sides' erosion) and the obstacle, plus a cell each side for rounding
+    let reach = (2 * radius_mm + JUMP_MAX_THICK_MM).div_ceil(p.cell_mm) as i32 + 2;
+    let walk = |i: usize| ch.spans[i].area != AREA_NULL;
+    // regions: walkable spans joined through their connections
+    let mut comp = vec![u32::MAX; ch.spans.len()];
+    let mut next = 0u32;
+    for s0 in 0..ch.spans.len() {
+        if comp[s0] != u32::MAX || !walk(s0) {
+            continue;
+        }
+        comp[s0] = next;
+        let mut stack = vec![s0];
+        while let Some(i) = stack.pop() {
+            for d in 0..4 {
+                if let Some(j) = ch.nei(i, d)
+                    && walk(j)
+                    && comp[j] == u32::MAX
+                {
+                    comp[j] = next;
+                    stack.push(j);
+                }
+            }
+        }
+        next += 1;
+    }
+    // regions too small to keep (the mesh drops them: a wall's top, a post) neither take off nor land
+    let mut size = vec![0i32; next as usize];
+    for &c in comp.iter().filter(|&&c| c != u32::MAX) {
+        size[c as usize] += 1;
+    }
+    let kept = |i: usize| comp[i] != u32::MAX && size[comp[i] as usize] >= p.min_region.max(1);
+    // (region pair) -> (columns crossed, take-off column and span, landing column and span)
+    let mut best: BTreeMap<(u32, u32), (i32, Cell, Cell)> = BTreeMap::new();
+    let (lo, hi) = (p.border, ch.n - p.border);
+    for y in lo..hi {
+        for x in lo..hi {
+            for i in ch.col(x, y) {
+                if !kept(i) {
+                    continue;
+                }
+                let z = ch.spans[i].y;
+                for d in 0..4 {
+                    if ch.nei(i, d).is_some_and(walk) {
+                        continue; // not the region's edge this way
+                    }
+                    let mut obstacle = false;
+                    for k in 1..=reach {
+                        let (cx, cy) = (x + DX[d] * k, y + DY[d] * k);
+                        if cx < 0 || cy < 0 || cx >= ch.n || cy >= ch.n {
+                            break;
+                        }
+                        // a landing: walkable, in another region, within the jump's height of the take-off
+                        if k >= 2
+                            && let Some(j) = ch.col(cx, cy).filter(|&j| kept(j) && comp[j] != comp[i]).find(|&j| {
+                                let dz = ch.spans[j].y - z;
+                                dz <= clear && dz >= -clear
+                            })
+                            && obstacle
+                        {
+                            let key = (comp[i].min(comp[j]), comp[i].max(comp[j]));
+                            let cand = (k, (x, y, i), (cx, cy, j));
+                            if best.get(&key).is_none_or(|b| k < b.0) {
+                                best.insert(key, cand);
+                            }
+                            break;
+                        }
+                        // else a column to get over: its highest solid top within the jump's reach, room above it
+                        let col = f.column((cy * f.n + cx) as usize);
+                        let solid = || col.iter().filter(|s| s.area != AREA_WATER_SURFACE);
+                        let top = solid().map(|s| s.smax).filter(|&t| t - z <= clear).max();
+                        let Some(top) = top.filter(|&t| t - z >= -p.climb) else { break };
+                        if solid().any(|s| s.smax > top && s.smin < top + pass_h) {
+                            break;
+                        }
+                        obstacle |= top - z > p.climb;
+                    }
+                }
+            }
+        }
+    }
+    let end = |(fx, fy, i): (i32, i32, usize)| [fx - p.border, fy - p.border, ch.spans[i].y];
+    best.into_values()
+        .map(|(_, a, b)| OffMeshLink {
+            a: end(a),
+            b: end(b),
+            radius: 1,
+            kind: LinkKind::JumpUp as u8,
+            flags: LINK_BIDIR,
+            reference: u32::MAX,
+        })
+        .collect()
 }

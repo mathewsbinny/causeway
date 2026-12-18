@@ -95,8 +95,10 @@ crate::record! {
         layer: u16,
         /// World position of the grid origin (cell 0, 0, z 0), mm.
         origin_mm: [i32; 3],
-        /// Reserved, zero.
-        reserved: u32,
+        /// Foot classes: how high a jump lifts the feet, mm (BFBC2's soldier `JumpStateData.JumpHeight`, 0.95 m);
+        /// the bake places jump links over obstacles up to this plus the step above the floor (round BOT-PERF-2).
+        /// 0 = no jumps (files before the round).
+        jump_mm: u32,
     }
 }
 

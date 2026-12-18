@@ -30,13 +30,13 @@ use causeway_format::{FormatError, OwnedTileRecord};
 use crate::links::{self, BreachCandidate};
 use crate::pipeline::field::{FineGrid, PartStates, coarse_cache, has_parts, has_water};
 use crate::pipeline::params::ClassParams;
-use crate::pipeline::{Source, TileStats, tile_from_cache};
+use crate::pipeline::{Source, TileStats, field_of, tile_from_cache};
 use crate::raster::{Grid, Tri, rasterise_tile, scene_tris};
 use crate::tactical;
 
 /// The baker's identity, part of every `.cwnav` source hash: bump the algorithm tag when output bytes change.
 pub const BAKER_VERSION: &str =
-    concat!("causeway-build ", env!("CARGO_PKG_VERSION"), " navmesh-2 hpa-1 cache-3 water-1 tact-1");
+    concat!("causeway-build ", env!("CARGO_PKG_VERSION"), " navmesh-3 hpa-1 cache-3 water-1 tact-1");
 
 /// Bake options.
 #[derive(Clone, Copy, Debug)]
@@ -297,6 +297,13 @@ fn class_tile(
         ),
     };
     tile.links = links::authored(p, s, tx, ty, tile.header.origin_z);
+    let c = &job.class;
+    if c.jump_mm > 0
+        && let Some(b) = &built
+        && let Some(f) = field_of(p, job.src, tx, ty, PartStates(states))
+    {
+        tile.links.extend(links::jumps(p, (c.jump_mm, c.radius_mm, c.step_mm), &b.compact, &f));
+    }
     if let (Some(b), Some(cands)) = (&built, job.breach.get(&(tx, ty)))
         && let Some(open) = tile_from_cache(p, job.src, tx, ty, PartStates(open_states))
     {

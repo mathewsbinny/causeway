@@ -306,6 +306,28 @@ fn merge_and_filter(p: &ClassParams, ch: &Compact, keys: &[u32], reg: &mut [u16]
                     best = Some((info[ci].spans, c));
                 }
             }
+            // Round BOT-PERF-2: a lone span with no same-key neighbour (a one-cell doorway whose lintel makes it
+            // crouch-only, or a floor seam between two parts) has no contour of its own, so it would leave a hole
+            // that cuts the rooms either side apart; it joins a neighbour of another key, the same part first.
+            if best.is_none() && info[r].spans == 1 {
+                let part = info[r].key >> 16;
+                let mut any: Option<(bool, i32, u16)> = None;
+                for &c0 in &info[r].conn {
+                    let c = find(&mut parent, c0);
+                    let ci = c as usize;
+                    if ci == r || info[ci].spans == 0 || floors.contains(&c) {
+                        continue;
+                    }
+                    if info[ci].floors.iter().any(|&x| find(&mut parent, x) == r as u16) {
+                        continue;
+                    }
+                    let cand = (info[ci].key >> 16 != part, info[ci].spans, c);
+                    if any.is_none_or(|a| cand < a) {
+                        any = Some(cand);
+                    }
+                }
+                best = any.map(|(_, s, c)| (s, c));
+            }
             let Some((_, t)) = best else { continue };
             let t = t as usize;
             parent[r] = t as u16;

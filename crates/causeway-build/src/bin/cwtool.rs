@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cwtool corpus <dir>                          write the synthetic corpus as <dir>/<name>.cwscene
-//! cwtool bake <in.cwscene> <out.cwnav> [--threads N]
+//! cwtool bake <in.cwscene> <out.cwnav> [--threads N] [--foot-jump-mm N]
 //! cwtool json <file> [--full]                  .cwscene / .cwnav -> JSON on stdout
 //! cwtool obj <file> [--spans]                  .cwscene / .cwnav -> OBJ on stdout
 //! cwtool check <file>                          validate, print a one-line summary
@@ -30,7 +30,7 @@ use causeway_format::{NavView, SceneView, nav, scene};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: cwtool corpus <dir> | bake <in.cwscene> <out.cwnav> [--threads N] | json <file> [--full] | \
+        "usage: cwtool corpus <dir> | bake <in.cwscene> <out.cwnav> [--threads N] [--foot-jump-mm N] | json <file> [--full] | \
          obj <file> [--spans] | check <file> | bench [--runs N] [--threads N] | \
          qbench [<file.cwnav>] [--grid M] [--pairs N] [--threads N] [--class ID] [--seed S] | \
          dynbench <in.cwscene> [--nav <file.cwnav>] [--threads N] [--no-verify] [--churn N] |          tbench [<in.cwscene>] [--threads N] [--runs N] [--out <file.cwnav>]"
@@ -92,7 +92,17 @@ fn run(args: &[String]) -> Result<(), String> {
                 .and_then(|k| args.get(k + 1))
                 .map_or(Ok(1), |v| v.parse::<usize>())
                 .map_err(|e| e.to_string())?;
-            let (bytes, report) = bake(&read(i)?, BakeOptions { threads }).map_err(|e| format!("{i}: {e}"))?;
+            let mut sb = read(i)?;
+            // --foot-jump-mm N (round BOT-PERF-2): the foot classes' jump, for a scene written before the field
+            if args.iter().any(|a| a == "--foot-jump-mm") {
+                let jump = num("--foot-jump-mm", 0)? as u32;
+                let mut sc = scene::Scene::from_bytes(&sb).map_err(|e| format!("{i}: {e}"))?;
+                for c in sc.classes.iter_mut().filter(|c| c.domain == causeway_format::Domain::Foot as u8) {
+                    c.jump_mm = jump;
+                }
+                sb = sc.to_bytes();
+            }
+            let (bytes, report) = bake(&sb, BakeOptions { threads }).map_err(|e| format!("{i}: {e}"))?;
             std::fs::write(o, &bytes).map_err(|e| format!("{o}: {e}"))?;
             println!("{o}: {} bytes, {}", bytes.len(), report.line());
         }

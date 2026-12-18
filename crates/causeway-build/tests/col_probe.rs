@@ -1,0 +1,91 @@
+//! Round BOT-PERF-2 probe (off unless `CW_COL_NAV` names a `.cwnav`): the foot class's columns along a line,
+//! rebuilt from the bake's tile cache: compact floors (height, area, part, links of the four directions) and the
+//! span field's solids, so a jump or a gap can be read cell by cell. `CW_COL_PT` = "x,y" (causeway frame),
+//! `CW_COL_DIR` = 0..3 (compact direction), `CW_COL_LEN` = cells.
+
+use std::collections::BTreeMap;
+
+use causeway_build::bake::class_plan;
+use causeway_build::links;
+use causeway_build::pipeline::field::PartStates;
+use causeway_build::pipeline::{Source, build_tile_from, compact, field_of};
+use causeway_format::NavView;
+use causeway_format::tiles::TileKey;
+
+#[test]
+fn col_probe() {
+    let Ok(path) = std::env::var("CW_COL_NAV") else { return };
+    let nav = std::fs::read(&path).expect("nav");
+    let v = NavView::open(&nav).expect("open");
+    let w = causeway_runtime::World::load(&nav).expect("world");
+    let classes = w.classes().to_vec();
+    let pt: Vec<f64> = std::env::var("CW_COL_PT").expect("pt").split(',').map(|s| s.trim().parse().unwrap()).collect();
+    let dir: usize = std::env::var("CW_COL_DIR").map(|s| s.parse().unwrap()).unwrap_or(0);
+    let len: i32 = std::env::var("CW_COL_LEN").map(|s| s.parse().unwrap()).unwrap_or(20);
+    let (c, p, _) = class_plan(&classes).into_iter().find(|(c, p, l)| p.foot && c.id == l.id).expect("foot");
+    let cell = |v: f64, o: i32| ((v * 1000.0 - o as f64) / p.cell_mm as f64).floor() as i32;
+    let (gx, gy) = (cell(pt[0], p.origin_mm[0]), cell(pt[1], p.origin_mm[1]));
+    let (tx, ty) = (gx.div_euclid(p.tile), gy.div_euclid(p.tile));
+    let ct = v.cache_tile(TileKey { layer: p.layer, tx, ty }).expect("cache").expect("decode");
+    let map: BTreeMap<(i32, i32), _> = [((tx, ty), &ct)].into_iter().collect();
+    let f = field_of(&p, Source::Own(&map), tx, ty, PartStates(&[])).expect("field");
+    let ch = compact::build(&p, &f);
+    let b = build_tile_from(&p, &f, ch.clone());
+    let reg = causeway_build::pipeline::region::build(&p, &b.compact);
+    let cont = causeway_build::pipeline::contour::build(
+        &b.compact,
+        &reg,
+        causeway_build::pipeline::params::MAX_ERROR_TENTHS,
+        p.max_edge,
+    );
+    println!("cw-col contours {} regions {}", cont.len(), reg.iter().max().unwrap_or(&0));
+    let ch_m = p.cell_h_mm as f64 / 1000.0;
+    let z0 = p.origin_mm[2] as f64 / 1000.0 + ch.origin_z as f64 * ch_m;
+    println!(
+        "cw-col tile ({tx},{ty}) n={} border={} class r={} jump={} climb={} crouch={} stand={} min_region={} z0={z0:.2}",
+        ch.n, ch.border, c.radius_mm, c.jump_mm, p.climb, p.crouch, p.stand, p.min_region
+    );
+    let (dx, dy) = (compact::DX[dir], compact::DY[dir]);
+    let (bx, by) = (gx - tx * p.tile + ch.border, gy - ty * p.tile + ch.border);
+    let mut line_regs = std::collections::BTreeSet::new();
+    for k in 0..len {
+        let (x, y) = (bx + dx * k, by + dy * k);
+        if x < 0 || y < 0 || x >= ch.n || y >= ch.n {
+            break;
+        }
+        let fl: Vec<String> = ch
+            .col(x, y)
+            .map(|i| {
+                let s = ch.spans[i];
+                let e = b.compact.spans[i];
+                line_regs.insert(reg[i]);
+                format!("{:.2}/a{}/e{}/p{}/r{}", z0 + s.y as f64 * ch_m, s.area, e.area, s.part, reg[i])
+            })
+            .collect();
+        let so: Vec<String> = f
+            .column((y * f.n + x) as usize)
+            .iter()
+            .map(|s| format!("[{:.2},{:.2} a{}]", z0 + s.smin as f64 * ch_m, z0 + s.smax as f64 * ch_m, s.area))
+            .collect();
+        println!("cw-col k={k} ({x},{y}) floors {fl:?} solids {}", so.join(""));
+    }
+    for c in cont.iter().filter(|c| line_regs.contains(&c.reg)) {
+        println!("cw-col contour reg {} part {} verts {:?}", c.reg, c.key >> 16, c.verts);
+    }
+    println!("cw-col line regions {line_regs:?}");
+    // polygons whose plan bounds hold any probed cell (verts are tile-local cells: x, y, height)
+    let cells: Vec<(i32, i32)> = (0..len).map(|k| (bx + dx * k - ch.border, by + dy * k - ch.border)).collect();
+    for (pi, q) in b.tile.polys.iter().enumerate() {
+        let vs: Vec<[u16; 3]> = (0..q.vert_count as usize).map(|e| b.tile.verts[q.verts[e] as usize]).collect();
+        let (x0, x1) = (vs.iter().map(|v| v[0] as i32).min().unwrap(), vs.iter().map(|v| v[0] as i32).max().unwrap());
+        let (y0, y1) = (vs.iter().map(|v| v[1] as i32).min().unwrap(), vs.iter().map(|v| v[1] as i32).max().unwrap());
+        if cells.iter().any(|&(x, y)| x >= x0 && x <= x1 && y >= y0 && y <= y1) {
+            println!("cw-col poly {pi} part {} verts {vs:?} neis {:?}", q.part, &q.neis[..q.vert_count as usize]);
+        }
+    }
+    let jl = links::jumps(&p, (950, c.radius_mm, c.step_mm), &b.compact, &f);
+    println!("cw-col jumps(950) in tile: {}", jl.len());
+    for l in jl {
+        println!("cw-col jump {:?} -> {:?}", l.a, l.b);
+    }
+}

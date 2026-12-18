@@ -360,6 +360,21 @@ impl<'a> World<'a> {
         self.link_rec_usable(&le.rec)
     }
 
+    /// Every off-mesh link of a class's live tiles with its ends as resolved (round BOT-PERF-2, a diagnostic): the
+    /// record, the start and end (snapped onto the mesh where a polygon was near, else as baked) and each end's
+    /// island (`None`: no polygon near, the link is unusable).
+    pub fn link_report(&self, class: AgentClassId) -> Vec<(OffMeshLink, [Vec3; 2], [Option<u32>; 2])> {
+        let Ok(ci) = self.class_index(class) else { return Vec::new() };
+        let m = &self.meshes[ci];
+        let island = |g: u32| if g == NONE { None } else { m.island.get(g as usize).copied().filter(|&i| i != NONE) };
+        m.slots
+            .iter()
+            .filter(|s| s.live)
+            .flat_map(|s| s.links.iter())
+            .map(|l| (l.rec, [to32(l.a), to32(l.b)], [island(l.a_gid), island(l.b_gid)]))
+            .collect()
+    }
+
     pub(crate) fn link_rec_usable(&self, rec: &OffMeshLink) -> bool {
         mesh::link_active(rec, &|p| self.breached.contains(&p), &|d| self.closed_doors.contains(&d))
     }

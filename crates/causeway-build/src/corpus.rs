@@ -60,7 +60,7 @@ pub fn default_classes() -> Vec<AgentClass> {
             tile_cells: 128,
             layer: id,
             origin_mm: [0, 0, 0],
-            reserved: 0,
+            jump_mm: 0,
         }
     }
     vec![
