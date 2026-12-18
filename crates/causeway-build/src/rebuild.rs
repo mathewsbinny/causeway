@@ -69,6 +69,12 @@ impl Rebuilder {
             let cands: Vec<BreachCandidate> = breach.iter().map(BreachCandidate::from_record).collect();
             b.tile.links = links::breach(p, c.radius_mm, &cands, &b.compact, &open);
         }
+        // jump links on the current geometry, as the bake places them (review BP2 S2); before the breach links
+        // in the bake's order is irrelevant here: the world keeps them apart
+        if c.jump_mm > 0 {
+            let jumps = links::jumps(p, (c.jump_mm, c.radius_mm, c.step_mm), &b.compact, &f);
+            b.tile.links.splice(0..0, jumps);
+        }
         Some(b)
     }
 }

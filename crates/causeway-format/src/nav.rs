@@ -226,6 +226,15 @@ pub const LINK_BIDIR: u8 = 1;
 /// Link flag: inactive until an event activates it (breach links).
 pub const LINK_INACTIVE: u8 = 2;
 
+/// `reference` of a link the baker generated from the geometry (round BOT-PERF-2: jump links), not authored in the
+/// scene: a tile rebuild computes these again instead of keeping the baked ones.
+pub const LINK_REF_GENERATED: u32 = u32::MAX;
+
+/// Whether a link is a generated jump link ([`LINK_REF_GENERATED`], kind [`LinkKind::JumpUp`]).
+pub fn generated_jump(kind: u8, reference: u32) -> bool {
+    kind == LinkKind::JumpUp as u8 && reference == LINK_REF_GENERATED
+}
+
 crate::record! {
     /// An off-mesh link (32 bytes); ends in tile-local cells (they may lie outside the tile).
     pub struct OffMeshLink(32) {

@@ -111,7 +111,12 @@ first stages (4 threads), so a coarser infantry grid buys nothing worth the lost
 - **Climb** is rounded **up** to whole cell heights (CW14): DICE's 0.28 m infantry step read as 0.2 m at 0.1 m cells,
   so a 0.28 m door threshold closed a barrack holding an M-COM on Valparaiso.
 - **Links:** authored ladders / jumps / drops / doors (foot only); breach links per non-ruin part as in 3.4, with
-  the part at least max(1 m, 2 r) wide. Auto-generated jump / drop links from ledges are not built yet.
+  the part at least max(1 m, 2 r) wide. Generated jump links (BOT-PERF-2, classes with `jump_mm`, BFBC2's
+  `JumpHeight` 0.95 m; BFBC2 has no vault) cross at most 2 r + 1.2 m of low obstacles straight along x or y between
+  two kept regions the tile does not join. Each direction is judged alone: the highest top and the far floor at
+  most the jump (rounded up, as climb) above the take-off, the drop from that top at most 2 m; standing room above
+  both floors and every crossed top. Legal both ways: one two-way link; one way: a one-way link. Generated
+  drop-only links off ledges with no obstacle are not built.
 - **Not yet:** min-region keep-if-linked (the 8 m^2 rule drops small linked areas), Recast's border-vertex
   removal, area costs by material, dynamic blockers (CW5).
 

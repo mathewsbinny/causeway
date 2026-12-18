@@ -3,8 +3,6 @@
 //! region changes (so two regions get the same shared edge), long wall edges split at 12 m, holes (a pillar inside
 //! a region) spliced into their outline. Output contours run counter-clockwise seen from above (+z).
 
-use std::collections::BTreeMap;
-
 use super::compact::{Compact, DX, DY};
 use super::region::BORDER_REG;
 
@@ -349,42 +347,7 @@ fn merge_holes(outline: &mut Vec<CVert>, mut holes: Vec<Vec<CVert>>) {
 /// The contours of every non-border region of a compact heightfield.
 pub fn build(ch: &Compact, reg: &[u16], max_error_tenths: i32, max_edge: i32) -> Vec<Contour> {
     let ns = ch.spans.len();
-    let span_keys: Vec<u32> = (0..ns).map(|i| ch.key(i)).collect();
-    // Each region's key is its spans' most common key (round BOT-PERF-2: a lone span merged in from another part or
-    // posture takes its region's key); a region of one key, every region before that merge, is unchanged.
-    let mut first = vec![0u32; u16::MAX as usize + 1];
-    let mut mixed: BTreeMap<u16, BTreeMap<u32, u32>> = BTreeMap::new();
-    for i in 0..ns {
-        let (r, k) = (reg[i] as usize, span_keys[i]);
-        if k == 0 || r == 0 {
-            continue;
-        }
-        if first[r] == 0 {
-            first[r] = k;
-        } else if first[r] != k {
-            mixed.entry(reg[i]).or_default();
-        }
-    }
-    if !mixed.is_empty() {
-        for i in 0..ns {
-            if span_keys[i] != 0
-                && let Some(c) = mixed.get_mut(&reg[i])
-            {
-                *c.entry(span_keys[i]).or_default() += 1;
-            }
-        }
-        for (&r, c) in &mixed {
-            let mut best = (0u32, 0u32);
-            for (&k, &n) in c {
-                if n > best.0 {
-                    best = (n, k);
-                }
-            }
-            first[r as usize] = best.1;
-        }
-    }
-    let keys: Vec<u32> =
-        (0..ns).map(|i| if span_keys[i] == 0 || reg[i] == 0 { span_keys[i] } else { first[reg[i] as usize] }).collect();
+    let keys: Vec<u32> = (0..ns).map(|i| ch.key(i)).collect();
     let mut flags = vec![0u8; ns];
     for i in 0..ns {
         let r = reg[i];
@@ -402,6 +365,12 @@ pub fn build(ch: &Compact, reg: &[u16], max_error_tenths: i32, max_edge: i32) ->
         }
         flags[i] = same ^ 0xF;
     }
+    let mut region_spans = vec![0u32; u16::MAX as usize + 1];
+    for &r in reg {
+        if r != 0 && r & BORDER_REG == 0 {
+            region_spans[r as usize] += 1;
+        }
+    }
     let max_error = max_error_tenths as f64 / 10.0;
     let mut raw: Vec<CVert> = Vec::new();
     // (region, key, simplified vertices, signed area)
@@ -409,8 +378,11 @@ pub fn build(ch: &Compact, reg: &[u16], max_error_tenths: i32, max_edge: i32) ->
     for y in 0..ch.n {
         for x in 0..ch.n {
             for i in ch.col(x, y) {
-                // Nothing to walk, or a lone span with no same-region neighbour (Recast skips those too).
-                if flags[i] == 0 || flags[i] == 0xF {
+                // Nothing to walk, or a lone span with no same-region neighbour (Recast skips those too) - unless it
+                // is its region's only span (round BOT-PERF-2): a one-cell doorway whose posture or part differs
+                // from both rooms' is a region of its own, and skipping it cut the rooms apart. Its own square
+                // keeps its posture (a crouch-only lintel), part and area.
+                if flags[i] == 0 || (flags[i] == 0xF && region_spans[reg[i] as usize] != 1) {
                     flags[i] = 0;
                     continue;
                 }

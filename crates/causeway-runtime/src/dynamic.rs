@@ -501,11 +501,15 @@ impl<'a> World<'a> {
             },
             ..NavTile::default()
         });
+        // the build's own links: breach links, and the jump links computed on the current geometry (review BP2
+        // S2: rubble or a wreck on a landing ends a baked jump)
         let breach = core::mem::take(&mut tile.links);
         if let Some(base) = self.view.tile(key) {
             let dz = base.header.origin_z - tile.header.origin_z;
             for l in base.links.iter() {
-                if LinkKind::from_u8(l.kind) == Some(LinkKind::Breach) {
+                if LinkKind::from_u8(l.kind) == Some(LinkKind::Breach)
+                    || causeway_format::nav::generated_jump(l.kind, l.reference)
+                {
                     continue;
                 }
                 let mut l = l;
@@ -514,6 +518,7 @@ impl<'a> World<'a> {
                 tile.links.push(l);
             }
         }
+        tile.links.extend(breach.iter().filter(|l| causeway_format::nav::generated_jump(l.kind, l.reference)).copied());
         tile.links.extend(breach.into_iter().filter(|l| LinkKind::from_u8(l.kind) == Some(LinkKind::Breach)));
         let current = self.tile_revision(key);
         if current.is_none() && tile.polys.is_empty() && tile.links.is_empty() {

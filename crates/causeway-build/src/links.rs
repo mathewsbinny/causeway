@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use causeway_format::brch::BreachRecord;
 use causeway_format::common::NONE_U16;
-use causeway_format::nav::{LINK_BIDIR, LINK_INACTIVE, LinkKind, OffMeshLink};
+use causeway_format::nav::{LINK_BIDIR, LINK_INACTIVE, LINK_REF_GENERATED, LinkKind, OffMeshLink};
 use causeway_format::scene::{PieceKind, SceneView};
 
 use crate::pipeline::compact::Compact;
@@ -267,19 +267,37 @@ pub fn breach(
 /// The thickest obstacle a jump link crosses, mm (a sandbag wall, a low wall, a crate).
 pub const JUMP_MAX_THICK_MM: u32 = 1200;
 
-/// A column and span of a tile's compact heightfield: (x, y, span).
-type Cell = (i32, i32, usize);
+/// The furthest a jump link drops from the obstacle's top to the landing, mm. BFBC2's soldier physics at hand
+/// (`DefaultSoldierPhysics`: `JumpHeight` 0.95 m, `StepHeight` 0.3 m) gives no fall-damage height; 2 m is well
+/// inside what a soldier drops off without harm and keeps a link from leaving a bot on a ledge it cannot leave.
+pub const JUMP_MAX_DROP_MM: u32 = 2000;
 
-/// Jump links over low obstacles (round BOT-PERF-2): for a foot class with a jump (`jump_mm` > 0), from the edge of
-/// one walkable region of the tile window straight across (along x or y) to another region the tile's flood fill
-/// does not join it to, when each column between holds a solid top the class can get over (its highest top no
-/// higher above the take-off floor than the jump plus the class's step, no lower than a step below it, with crouch
-/// clearance above it; one of them higher than a step: an obstacle, not a gap) and the landing is walkable within
-/// that height of the take-off. The crossing spans at most the class's diameter plus [`JUMP_MAX_THICK_MM`]. One link
-/// per pair of regions (the thinnest crossing, then the first in scan order), both ways, `JumpUp`, `reference`
-/// `u32::MAX`; it lives in the tile holding its take-off. `ch` is the tile's compact heightfield and `f` the span
-/// field it was built from (border included): the compact one keeps walkable floors only, the obstacle's top is
-/// in the field.
+/// A floor cell of a tile window: (x, y, floor height), window cells.
+type Cell = (i32, i32, i32);
+
+/// A crossing on offer: (one way only, columns crossed), start, end.
+type Crossing = ((bool, i32), Cell, Cell);
+
+/// Jump links over low obstacles (round BOT-PERF-2): for a foot class with a jump (`jump_mm` > 0, BFBC2's
+/// `JumpHeight`), from the edge of one walkable region of the tile window straight across (along x or y) to another
+/// region the tile's flood fill does not join it to, over columns that each hold a solid top (none lower than a step
+/// below the lower floor: no gap; one higher than a step above it: a wall or a ledge) with a standing soldier's
+/// height free above it. The crossing spans at most the class's diameter plus [`JUMP_MAX_THICK_MM`].
+///
+/// Each direction is judged on its own (review BP2 B1): going from floor `a` to floor `b`, the highest top is at
+/// most the jump above `a` (BFBC2 has no vault: the jump alone clears it), `b` is at most the jump above `a`, and the
+/// drop from the highest top to `b` is at most [`JUMP_MAX_DROP_MM`]. Both floors have standing room (one jumps from
+/// standing). A crossing legal both ways is one `LINK_BIDIR` link; legal one way only, a one-way link from the
+/// side it can be jumped from. One link per region pair and direction, the thinnest crossing first (a two-way
+/// crossing before one-way ones), kind `JumpUp`, `reference` [`LINK_REF_GENERATED`]; it lives in the tile holding
+/// its start. `ch` is the tile's compact heightfield and `f` the span field it was built from (border included):
+/// the compact one keeps walkable floors only, the obstacle's top is in the field.
+///
+/// A crossing over the tile's edge lands in the border, where the compact field's floor is eroded from the window's
+/// edge: there the landing is read from the span field, a floor the class's radius past the obstacle (or at the
+/// window's last column; its end snaps onto the far tile's mesh when the link resolves). A one-way crossing is kept
+/// by the tile holding its start, a two-way one by the tile on the low side of the edge (its landing past the high
+/// edge). Such crossings are found while the obstacle ends inside the border.
 pub fn jumps(
     p: &ClassParams,
     (jump_mm, radius_mm, step_mm): (u32, u32, u32),
@@ -288,11 +306,14 @@ pub fn jumps(
 ) -> Vec<OffMeshLink> {
     use crate::pipeline::compact::{DX, DY};
     use causeway_format::nav::{AREA_NULL, AREA_WATER_SURFACE};
+    let _ = step_mm; // the class's step is `p.climb`
     if jump_mm == 0 || !p.foot || ch.n == 0 || f.n != ch.n {
         return Vec::new();
     }
-    let clear = ((jump_mm + step_mm) / p.cell_h_mm) as i32;
-    let pass_h = if p.crouch > 0 { p.crouch } else { p.stand };
+    // rounded up, as the class's step is (CW14): the field's tops are rounded up to the cell height
+    let jump = jump_mm.div_ceil(p.cell_h_mm) as i32;
+    let drop = (JUMP_MAX_DROP_MM / p.cell_h_mm) as i32;
+    let stand = p.stand;
     // the class's diameter (both sides' erosion) and the obstacle, plus a cell each side for rounding
     let reach = (2 * radius_mm + JUMP_MAX_THICK_MM).div_ceil(p.cell_mm) as i32 + 2;
     let walk = |i: usize| ch.spans[i].area != AREA_NULL;
@@ -324,13 +345,37 @@ pub fn jumps(
         size[c as usize] += 1;
     }
     let kept = |i: usize| comp[i] != u32::MAX && size[comp[i] as usize] >= p.min_region.max(1);
-    // (region pair) -> (columns crossed, take-off column and span, landing column and span)
-    let mut best: BTreeMap<(u32, u32), (i32, Cell, Cell)> = BTreeMap::new();
+    // one way legal from floor `za` to floor `zb` over tops up to `tmax`
+    let legal = |za: i32, zb: i32, tmax: i32| tmax - za <= jump && zb - za <= jump && tmax - zb <= drop;
+    // (from region, to region) -> the best crossing (two-way before one-way, then the shortest)
+    // the region key of a landing in the border, by direction (no region of the window reaches it)
+    const OUTSIDE: u32 = u32::MAX - 1;
+    let mut best: BTreeMap<(u32, u32), Crossing> = BTreeMap::new();
     let (lo, hi) = (p.border, ch.n - p.border);
+    let inside = |(fx, fy, _): Cell| (lo..hi).contains(&fx) && (lo..hi).contains(&fy);
+    // a crossing over a tile edge is found from both tiles (review BP2 N1): a one-way link is kept only by the tile
+    // holding its start, a two-way one only by the tile on the low side of the edge (its far end past the high edge)
+    let ahead = |(fx, fy, _): Cell| fx >= hi || fy >= hi;
+    let mut offer = |from: u32, to: u32, rank: (bool, i32), a: Cell, b: Cell| {
+        let ours = if rank.0 { inside(a) } else { (inside(a) && (inside(b) || ahead(b))) || (inside(b) && ahead(a)) };
+        if ours && best.get(&(from, to)).is_none_or(|o| rank < o.0) {
+            best.insert((from, to), (rank, a, b));
+        }
+    };
+    // a crossing from floor `a` (region `ra`) to floor `b` (region `rb`) over tops up to `tmax`, `k` columns long
+    let mut cross = |ra: u32, rb: u32, a: Cell, b: Cell, tmax: i32, k: i32| {
+        let (fwd, back) = (legal(a.2, b.2, tmax), legal(b.2, a.2, tmax));
+        if fwd {
+            offer(ra, rb, (!back, k), a, b);
+        }
+        if back {
+            offer(rb, ra, (!fwd, k), b, a);
+        }
+    };
     for y in lo..hi {
         for x in lo..hi {
             for i in ch.col(x, y) {
-                if !kept(i) {
+                if !kept(i) || ch.spans[i].h < stand {
                     continue;
                 }
                 let z = ch.spans[i].y;
@@ -338,50 +383,89 @@ pub fn jumps(
                     if ch.nei(i, d).is_some_and(walk) {
                         continue; // not the region's edge this way
                     }
-                    let mut obstacle = false;
+                    // the crossed columns' highest and lowest tops; in the border, the run of floor columns (count,
+                    // height) past the obstacle
+                    let (mut tmax, mut tmin) = (i32::MIN, i32::MAX);
+                    let (mut run, mut run_z) = (0i32, i32::MIN);
                     for k in 1..=reach {
                         let (cx, cy) = (x + DX[d] * k, y + DY[d] * k);
                         if cx < 0 || cy < 0 || cx >= ch.n || cy >= ch.n {
                             break;
                         }
-                        // a landing: walkable, in another region, within the jump's height of the take-off
+                        // a landing: walkable with standing room, in another region, over an obstacle
                         if k >= 2
                             && let Some(j) = ch.col(cx, cy).filter(|&j| kept(j) && comp[j] != comp[i]).find(|&j| {
-                                let dz = ch.spans[j].y - z;
-                                dz <= clear && dz >= -clear
+                                let zb = ch.spans[j].y;
+                                ch.spans[j].h >= stand && (legal(z, zb, tmax) || legal(zb, z, tmax))
                             })
-                            && obstacle
                         {
-                            let key = (comp[i].min(comp[j]), comp[i].max(comp[j]));
-                            let cand = (k, (x, y, i), (cx, cy, j));
-                            if best.get(&key).is_none_or(|b| k < b.0) {
-                                best.insert(key, cand);
+                            let zb = ch.spans[j].y;
+                            // no gap below the lower floor, and something to get over (or onto) above it
+                            if tmin >= z.min(zb) - p.climb && tmax > z.min(zb) + p.climb {
+                                cross(comp[i], comp[j], (x, y, z), (cx, cy, zb), tmax, k);
                             }
                             break;
                         }
-                        // else a column to get over: its highest solid top within the jump's reach, room above it
+                        // else a column to get over: its highest solid top within the jump's reach of the take-off
+                        // (or the drop below it), standing room above it
                         let col = f.column((cy * f.n + cx) as usize);
                         let solid = || col.iter().filter(|s| s.area != AREA_WATER_SURFACE);
-                        let top = solid().map(|s| s.smax).filter(|&t| t - z <= clear).max();
-                        let Some(top) = top.filter(|&t| t - z >= -p.climb) else { break };
-                        if solid().any(|s| s.smax > top && s.smin < top + pass_h) {
+                        let top = solid().map(|s| s.smax).filter(|&t| t - z <= jump).max();
+                        let Some(top) = top.filter(|&t| z - t <= drop) else { break };
+                        if solid().any(|s| s.smax > top && s.smin < top + stand) {
                             break;
                         }
-                        obstacle |= top - z > p.climb;
+                        // a landing in the border: walkable floor columns, the class's radius past the obstacle
+                        let floor = solid().any(|s| s.smax == top && s.area != AREA_NULL);
+                        if !inside((cx, cy, 0)) && k >= 2 && tmax > top + p.climb && floor {
+                            if run > 0 && (top - run_z).abs() <= p.climb {
+                                run += 1;
+                            } else {
+                                (run, run_z) = (1, top);
+                            }
+                            let zb = top;
+                            // or the window's last column (the floor goes on past the window)
+                            let (nx, ny) = (cx + DX[d], cy + DY[d]);
+                            let last = k == reach || nx < 0 || ny < 0 || nx >= ch.n || ny >= ch.n;
+                            if (run > p.radius || last)
+                                && tmin >= z.min(zb) - p.climb
+                                && tmax > z.min(zb) + p.climb
+                                && (legal(z, zb, tmax) || legal(zb, z, tmax))
+                            {
+                                // the far tile's floor begins the class's radius past the obstacle: the end
+                                // goes there, past the window when it ends first
+                                let on = (p.radius + 1 - run).max(0);
+                                let b = (cx + DX[d] * on, cy + DY[d] * on, zb);
+                                cross(comp[i], OUTSIDE - d as u32, (x, y, z), b, tmax, k);
+                                break;
+                            }
+                            continue;
+                        }
+                        run = 0;
+                        tmax = tmax.max(top);
+                        tmin = tmin.min(top);
                     }
                 }
             }
         }
     }
-    let end = |(fx, fy, i): (i32, i32, usize)| [fx - p.border, fy - p.border, ch.spans[i].y];
-    best.into_values()
-        .map(|(_, a, b)| OffMeshLink {
+    let end = |(fx, fy, fz): Cell| [fx - p.border, fy - p.border, fz];
+    let mut out = Vec::new();
+    let mut two_way_done = std::collections::BTreeSet::new();
+    for (&(from, to), &((one_way, _), a, b)) in &best {
+        // a two-way crossing: once per region pair, starting inside the tile
+        if !one_way && !two_way_done.insert((from.min(to), from.max(to))) {
+            continue;
+        }
+        let (a, b) = if inside(a) { (a, b) } else { (b, a) };
+        out.push(OffMeshLink {
             a: end(a),
             b: end(b),
             radius: 1,
             kind: LinkKind::JumpUp as u8,
-            flags: LINK_BIDIR,
-            reference: u32::MAX,
-        })
-        .collect()
+            flags: if one_way { 0 } else { LINK_BIDIR },
+            reference: LINK_REF_GENERATED,
+        });
+    }
+    out
 }

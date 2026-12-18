@@ -200,7 +200,10 @@ Semantics as baked by CW2's ground pipeline (`causeway_build::pipeline`):
 - BV tree: bounds in tile cells over polygon and detail vertices; median split on the longest axis.
 - Links: authored ladders / jumps / drops / doors (foot classes only) in the tile holding their start `a`,
   `reference` = the scene link id, `radius` = half the authored width. Breach links (`kind 4`, flags both ways +
-  inactive, `reference` = part index) in the tile holding the part's centre.
+  inactive, `reference` = part index) in the tile holding the part's centre. Generated jump links (`kind 2`,
+  `reference` = `u32::MAX`, `radius` 1; classes with `jump_mm`) over low obstacles, judged each way: flags both ways
+  when legal both ways, else 0 (one way, from `a`); in the tile holding `a` (a two-way link over a tile edge: the
+  tile on the low side). Rebuilt tiles recompute them.
 
 ### 6.3.2 Tile-cache payload (`TCAC` record, payload version 1 and 2, compressed)
 
@@ -254,9 +257,9 @@ CW7: a `WaterBlocker` piece, solid for boat classes only, never merged with othe
 `FNV-1a-128("causeway-bake\0" || len64 || baker version || len64 || scene file bytes)` with
 `BAKER_VERSION = "causeway-build <crate version> navmesh-3 hpa-1 cache-3 water-1 tact-1"` (CW1: `raster-1`; CW2: `navmesh-1`;
 CW3: `hpa-1`; CW5: `cache-2`; CW7: `navmesh-2` (fine-height climb test, boat layers), `cache-3` (fine coarse records,
-water blockers), `water-1` (`WATR`); BOT-PERF-2: `navmesh-3` (a lone span with no same-key neighbour merges into a
-neighbouring region of another part or posture, so a one-cell doorway no longer cuts a room off; jump links when a
-class sets `jump_mm`)). The scene bytes hold the classes and bake settings,
+water blockers), `water-1` (`WATR`); BOT-PERF-2: `navmesh-3` (a region of one span gets its own contour, keeping its
+posture, part and area, so a one-cell crouch doorway no longer cuts a room off; jump links when a class sets
+`jump_mm`)). The scene bytes hold the classes and bake settings,
 so the hash covers scene + settings + baker. The algorithm tag is bumped whenever the baker's output bytes change.
 A scene with air classes (CW8) adds the air tag after the baker version (`... || len64 || "air-1" || len64 || scene
 bytes`); ground-only scenes hash as before, so their goldens did not change. A scene with ground cover (BOT-17)
