@@ -177,6 +177,10 @@ pub struct RebuildReport {
     /// Time spent swapping them in (connections per tile; the abstract graph and the islands once per call),
     /// microseconds.
     pub swap_us: u64,
+    /// Of `swap_us`, the abstract graph's refresh and the islands' (round BOT-PERF-2), microseconds.
+    pub hpa_us: u64,
+    /// See `hpa_us`.
+    pub islands_us: u64,
     /// Classes compacted.
     pub compacted: u32,
 }
@@ -538,17 +542,43 @@ impl<'a> World<'a> {
             rep.build_us += (t1 - t0).as_micros() as u64;
             rep.swap_us += t1.elapsed().as_micros() as u64;
         }
+        self.end_batch(&mut rep, budget.compact);
+        rep
+    }
+
+    /// Swap in tiles built elsewhere (round BOT-PERF-2: a host's worker thread ran [`TileBuilder::build`] on jobs
+    /// from [`Self::next_job`]), in order, as [`Self::rebuild`] does after its builds: each tile's baked links, the
+    /// swap, then the islands and the abstract graph once for all of them (and a compaction if `compact` and due).
+    /// A job whose tile was queued again meanwhile is swapped all the same; its newer job follows.
+    pub fn swap_built(&mut self, done: Vec<(RebuildJob, Option<NavTile>)>, compact: bool) -> RebuildReport {
+        let mut rep = RebuildReport::default();
+        self.dynamic.defer = true;
+        for (job, built) in done {
+            let t = Instant::now();
+            if let Ok(Some(_)) = self.finish_job(&job, built) {
+                rep.rebuilt.push(job.key);
+            }
+            rep.swap_us += t.elapsed().as_micros() as u64;
+        }
+        self.end_batch(&mut rep, compact);
+        rep
+    }
+
+    /// The end of a batch of swaps: the deferred abstract graph and islands, a compaction when due.
+    fn end_batch(&mut self, rep: &mut RebuildReport, compact: bool) {
         self.dynamic.defer = false;
         let t = Instant::now();
         for (ci, tiles) in core::mem::take(&mut self.dynamic.hpa_dirty) {
             let tiles: Vec<(i32, i32)> = tiles.into_iter().collect();
             self.refresh_hpa(ci, &tiles);
         }
+        rep.hpa_us = t.elapsed().as_micros() as u64;
         for ci in core::mem::take(&mut self.dynamic.islands_dirty) {
             self.refresh_islands(ci);
         }
+        rep.islands_us = t.elapsed().as_micros() as u64 - rep.hpa_us;
         rep.swap_us += t.elapsed().as_micros() as u64;
-        if budget.compact {
+        if compact {
             for ci in 0..self.meshes.len() {
                 let (live, dead) = poly_counts(&self.meshes[ci]);
                 if dead > live && dead > COMPACT_MIN {
@@ -559,7 +589,6 @@ impl<'a> World<'a> {
             }
         }
         rep.pending = self.dynamic.dirty.len();
-        rep
     }
 
     /// Renumber every class's live polygons densely, drop retired slots and swapped records no slot uses. Bumps

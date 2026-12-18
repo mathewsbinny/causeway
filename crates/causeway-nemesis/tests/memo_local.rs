@@ -212,3 +212,31 @@ fn a_no_path_is_kept_over_a_far_rebuild_sliced_over_ticks() {
     assert_eq!(nav.plan(&req(40, jitter), &NoOverlay).err(), Some(PlanError::NoPath));
     assert_eq!((nav.failures_reused(), nav.failures_fresh()), (1, 1));
 }
+
+#[test]
+fn a_worker_thread_rebuilds_the_tiles_and_swaps_them_in_on_observe() {
+    // Round BOT-PERF-2: the pen's wall falls; the worker builds its tiles off the calling thread, observe swaps them
+    // in; the bot then plans out over the rubble as with tiles built in-line, and the world matches.
+    let classes = World::load(nav_bytes()).expect("world").classes().to_vec();
+    let mut nav = CausewayNav::new(nav_bytes(), BridgeOptions::default())
+        .expect("bridge")
+        .with_rebuild_worker(std::sync::Arc::new(Rebuilder::new(&classes)));
+    assert_eq!(nav.plan(&req(1, IN_PEN), &NoOverlay).err(), Some(PlanError::NoPath));
+    fall(&mut nav, 400);
+    assert!(nav.counters().pending > 0, "queued, not rebuilt in apply_event");
+    let mut t = 2;
+    while nav.counters().pending > 0 || nav.rebuilds_in_flight() > 0 {
+        nav.observe(Tick(t), &[]);
+        t += 1;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(t < 20_000, "the worker never finished");
+    }
+    let out = nav.plan(&req(t, IN_PEN), &NoOverlay).expect("out of the pen");
+    let mut inline = bridge();
+    fall(&mut inline, 400);
+    let p = inline.plan(&req(t, IN_PEN), &NoOverlay).expect("out of the pen, in-line");
+    assert_eq!(nav.counters().tiles_rebuilt, inline.counters().tiles_rebuilt);
+    assert_eq!(out.legs.len(), p.legs.len());
+    assert!((out.eta_s - p.eta_s).abs() < 1e-3, "{} {}", out.eta_s, p.eta_s);
+    drop(nav); // joins the worker
+}

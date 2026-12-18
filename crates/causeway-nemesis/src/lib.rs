@@ -36,6 +36,8 @@ pub mod concealment;
 pub mod sim;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::mpsc;
 
 use causeway_format::TileKey;
 use causeway_format::nav::LinkKind;
@@ -48,8 +50,8 @@ use causeway_runtime::multimodal::{
 };
 use causeway_runtime::tact::{CROUCH, CoverQuery, Tactical, VantageQuery};
 use causeway_runtime::{
-    AgentClassId, AreaCosts, CostModel, NavEvent as CwEvent, PlanOptions, PolyRef, RebuildBudget, Shape, TileBuilder,
-    WaypointKind, World,
+    AgentClassId, AreaCosts, CostModel, NavEvent as CwEvent, PlanOptions, PolyRef, RebuildBudget, RebuildJob, Shape,
+    TileBuilder, WaypointKind, World,
 };
 use nemesis_nav::{
     CostOverlay, LegMode, LegTransition, LegWaypoint, NavCaps, NavChange, NavCover, NavCoverQuery, NavEvent, NavLane,
@@ -209,6 +211,51 @@ impl Default for BridgeOptions {
     }
 }
 
+/// A tile rebuilder on its own thread (round BOT-PERF-2, [`CausewayNav::with_rebuild_worker`]): jobs go out in
+/// queue order, built tiles come back in the same order.
+struct RebuildWorker {
+    jobs: Option<mpsc::Sender<RebuildJob>>,
+    built: mpsc::Receiver<(RebuildJob, Option<causeway_format::nav::NavTile>)>,
+    in_flight: usize,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RebuildWorker {
+    fn start(builder: Arc<dyn TileBuilder + Send + Sync>) -> std::io::Result<Self> {
+        let (jobs, rx) = mpsc::channel::<RebuildJob>();
+        let (tx, built) = mpsc::channel();
+        let thread =
+            std::thread::Builder::new().name("causeway-rebuild".into()).stack_size(8 << 20).spawn(move || {
+                for job in rx {
+                    let tile = builder.build(&job);
+                    if tx.send((job, tile)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self { jobs: Some(jobs), built, in_flight: 0, thread: Some(thread) })
+    }
+}
+
+impl Drop for RebuildWorker {
+    fn drop(&mut self) {
+        // the thread ends after the job in hand once its queue is closed
+        self.jobs = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// A shared builder run in-line.
+struct SharedBuilder(Arc<dyn TileBuilder + Send + Sync>);
+
+impl TileBuilder for SharedBuilder {
+    fn build(&self, job: &RebuildJob) -> Option<causeway_format::nav::NavTile> {
+        self.0.build(job)
+    }
+}
+
 /// causeway as a nemesis `NavWorld` (see the crate documentation).
 pub struct CausewayNav {
     world: World<'static>,
@@ -222,6 +269,8 @@ pub struct CausewayNav {
     now_ms: u64,
     version: u64,
     builder: Option<Box<dyn TileBuilder>>,
+    /// Round BOT-PERF-2: tiles built on a worker thread instead ([`Self::with_rebuild_worker`]).
+    worker: Option<RebuildWorker>,
     /// (objective seed, lane end) and (spawn seed, lane start) of the tactical layer's lanes.
     objectives: Vec<(u32, [f32; 3])>,
     spawns: Vec<(u32, [f32; 3])>,
@@ -477,6 +526,7 @@ impl CausewayNav {
             now_ms: 0,
             version: 0,
             builder: None,
+            worker: None,
             objectives,
             spawns,
             host_objectives: Vec::new(),
@@ -513,6 +563,69 @@ impl CausewayNav {
     /// [`ISLET_OBJECTIVE_REACH`]. Replaces the host's earlier set.
     pub fn set_objectives(&mut self, objectives: &[([f32; 3], f32)]) {
         self.host_objectives = objectives.to_vec();
+    }
+
+    /// Builds destroyed tiles on a worker thread with this builder (round BOT-PERF-2: one MP_012GR / MP_005 tile
+    /// takes 20-50 ms to build, more than a frame). Each tick `observe` swaps in the tiles built since (at most
+    /// [`BridgeOptions::rebuild_budget`]'s tile count, one without a budget) and sends the next queued ones out, at
+    /// most one more than that in flight; the server thread keeps only the job's set-up, the swap (connections,
+    /// islands, abstract graph) and the tactical refresh. Takes over from [`Self::with_rebuilder`]; `apply_event`
+    /// never rebuilds at once with it. Tiles swap in a tick or more later than a builder in-line would, by when the
+    /// worker is done: not deterministic. Without a thread (`spawn` failed) the builder runs in-line.
+    pub fn with_rebuild_worker(mut self, builder: Arc<dyn TileBuilder + Send + Sync>) -> Self {
+        self.set_rebuild_worker(builder);
+        self
+    }
+
+    /// [`Self::with_rebuild_worker`] on a bridge in place.
+    pub fn set_rebuild_worker(&mut self, builder: Arc<dyn TileBuilder + Send + Sync>) {
+        match RebuildWorker::start(Arc::clone(&builder)) {
+            Ok(w) => {
+                self.worker = Some(w);
+                self.builder = None;
+                if self.opts.rebuild_budget.is_none() {
+                    self.opts.rebuild_budget = Some(RebuildBudget::tiles(1));
+                }
+            }
+            Err(_) => self.builder = Some(Box::new(SharedBuilder(builder))),
+        }
+    }
+
+    /// One tick of the worker (round BOT-PERF-2): swap in what it built (up to `swaps` tiles), send out new jobs.
+    /// Returns the tiles swapped in.
+    fn worker_step(&mut self, swaps: u32) -> Vec<TileKey> {
+        let Some(w) = self.worker.as_mut() else { return Vec::new() };
+        let done: Vec<_> = w.built.try_iter().take(swaps.max(1) as usize).collect();
+        w.in_flight -= done.len();
+        let mut rebuilt = Vec::new();
+        if !done.is_empty() {
+            let rep = self.world.swap_built(done, true);
+            self.tiles_rebuilt += rep.rebuilt.len() as u64;
+            if let Some(t) = self.tact.as_mut()
+                && !rep.rebuilt.is_empty()
+            {
+                t.refresh(&self.world, &rep.rebuilt);
+            }
+            rebuilt = rep.rebuilt;
+        }
+        let Some(w) = self.worker.as_mut() else { return rebuilt };
+        while w.in_flight <= swaps.max(1) as usize {
+            let Some(job) = self.world.next_job() else { break };
+            match w.jobs.as_ref().map(|tx| tx.send(job).is_ok()) {
+                Some(true) => w.in_flight += 1,
+                // the thread is gone (it panicked): build in-line from now on
+                _ => {
+                    self.worker = None;
+                    break;
+                }
+            }
+        }
+        rebuilt
+    }
+
+    /// Tiles a worker is building now (round BOT-PERF-2).
+    pub fn rebuilds_in_flight(&self) -> usize {
+        self.worker.as_ref().map_or(0, |w| w.in_flight)
     }
 
     /// Registers (or replaces) a vehicle entity's causeway description.
@@ -753,7 +866,7 @@ impl CausewayNav {
     /// the version moves when any was, so executors whose corridor changed replan. `observe` calls it with
     /// [`BridgeOptions::rebuild_budget`] once a tick; a host may call it itself (a level load, a worker's slice).
     pub fn rebuild_step(&mut self, budget: RebuildBudget) -> usize {
-        let tiles = self.rebuild_with(budget);
+        let tiles = if self.worker.is_some() { self.worker_step(budget.tiles) } else { self.rebuild_with(budget) };
         if !tiles.is_empty() {
             self.version += 1;
             self.world_changed(&tiles);
@@ -1438,7 +1551,7 @@ impl NavWorld for CausewayNav {
         let changed = !inv.tiles.is_empty() || !inv.links.is_empty() || !inv.uncached.is_empty();
         if changed {
             let mut tiles: Vec<TileKey> = inv.tiles.iter().chain(&inv.links).chain(&inv.uncached).copied().collect();
-            if self.opts.rebuild_budget.is_none() {
+            if self.opts.rebuild_budget.is_none() && self.worker.is_none() {
                 tiles.extend(self.rebuild_all());
             }
             self.version += 1;
