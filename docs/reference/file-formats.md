@@ -434,7 +434,9 @@ accepts a record only if its CRC, payload version, layout and key check out and 
 ### 6.4.1 `AgentClass` (80 B)
 
 `name [u8; 16]` (zero-padded UTF-8), `id u16, domain u8 (0 foot, 1 ground vehicle, 2 boat, 3 rotary wing,
-4 fixed wing), flags u8, radius_mm, height_mm, crouch_height_mm, step_mm, slope_cdeg, water_mm (wade / ford depth
+4 fixed wing), flags u8 (1 = the class can lie prone: the bake keeps floors with only prone clearance as prone
+areas; without it such floors are not walkable, as for the Bad Company soldier; round BOT-PERF-2, the byte was
+reserved and zero before), radius_mm, height_mm, crouch_height_mm, step_mm, slope_cdeg, water_mm (wade / ford depth
 or draft), turn_radius_mm, speed_mmps, cell_mm, cell_h_mm` (u32 each), `tile_cells u16, layer u16,
 origin_mm [i32; 3], jump_mm u32` (foot classes: the jump's lift, 0 = none; round BOT-PERF-2, the field was reserved
 and zero before). Integers (millimetres, centidegrees) so settings hash and bake exactly. Ids are unique; cell sizes

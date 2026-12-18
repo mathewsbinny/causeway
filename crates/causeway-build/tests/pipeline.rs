@@ -12,6 +12,7 @@ use causeway_build::pipeline::{Source, tile_from_cache};
 use causeway_build::vcorpus;
 use causeway_build::{BakeOptions, bake};
 use causeway_format::NavView;
+use causeway_format::common::CLASS_PRONE;
 use causeway_format::nav::{
     AREA_GROUND, AREA_SHALLOW, CacheTile, LINK_INACTIVE, LinkKind, NavTile, NavTileView, POLY_CROUCH, POLY_PRONE,
     POLY_STAND,
@@ -163,14 +164,21 @@ fn postures_follow_the_clearance() {
         let x = 2.0 + k as f32 * 9.0;
         b.add_box([x, 2.0, z], [x + 6.0, 8.0, z + 0.2], PieceKind::Static);
     }
-    let (nav, _) = bake(&b.scene.to_bytes(), BakeOptions::default()).unwrap();
-    let v = NavView::open(&nav).unwrap();
-    let g = graph(&v, INFANTRY, true);
-    let flags = |x: f32| g.locate([x, 5.0, 0.0], 0.3).map(|i| g.polys[i].flags);
-    assert_eq!(flags(1.0), Some(POLY_STAND));
-    assert_eq!(flags(5.0), Some(POLY_CROUCH));
-    assert_eq!(flags(14.0), Some(POLY_PRONE));
-    assert_eq!(flags(23.0), None);
+    // A class that cannot lie prone (the corpus default, as the Bad Company soldier; round BOT-PERF-2) gets no floor
+    // under the 0.8 m slab: a crawlspace it cannot enter must not catch its snap. With CLASS_PRONE it lies there.
+    for (prone, under) in [(false, None), (true, Some(POLY_PRONE))] {
+        for c in b.scene.classes.iter_mut() {
+            c.flags = if prone { c.flags | CLASS_PRONE } else { c.flags & !CLASS_PRONE };
+        }
+        let (nav, _) = bake(&b.scene.to_bytes(), BakeOptions::default()).unwrap();
+        let v = NavView::open(&nav).unwrap();
+        let g = graph(&v, INFANTRY, true);
+        let flags = |x: f32| g.locate([x, 5.0, 0.0], 0.3).map(|i| g.polys[i].flags);
+        assert_eq!(flags(1.0), Some(POLY_STAND));
+        assert_eq!(flags(5.0), Some(POLY_CROUCH));
+        assert_eq!(flags(14.0), under, "prone {prone}");
+        assert_eq!(flags(23.0), None);
+    }
 }
 
 fn covering(t: &NavTile, p: &ClassParams, x: f32, y: f32) -> Vec<(usize, f64)> {

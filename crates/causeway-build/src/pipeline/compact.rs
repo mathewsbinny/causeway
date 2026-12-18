@@ -348,14 +348,14 @@ pub fn chamfer(ch: &Compact, boundary: impl Fn(usize) -> bool) -> Vec<u16> {
 }
 
 fn erode(p: &ClassParams, ch: &mut Compact) {
-    if p.radius <= 0 {
+    if p.erode_thr == 0 {
         return;
     }
     let dist = chamfer(ch, |i| {
         let s = &ch.spans[i];
         s.area == AREA_NULL || (0..4).any(|d| ch.nei(i, d).is_none_or(|k| ch.spans[k].area == AREA_NULL))
     });
-    let thr = (p.radius * 2) as u16;
+    let thr = p.erode_thr;
     for (s, d) in ch.spans.iter_mut().zip(dist) {
         if d < thr {
             s.area = AREA_NULL;

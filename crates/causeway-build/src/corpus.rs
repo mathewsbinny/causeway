@@ -25,6 +25,7 @@ pub const NAMES: [&str; 7] =
     ["stairs", "house", "bridge", "destructible_wall", "ladder", "shore", "destructible_bridge"];
 
 /// The agent classes of docs/explanation/techniques.md 3.1 with their bake settings (estimates marked [E] there).
+/// None sets `CLASS_PRONE`: like the Bad Company soldier, the corpus infantry cannot lie prone.
 pub fn default_classes() -> Vec<AgentClass> {
     #[allow(clippy::too_many_arguments)]
     fn c(
@@ -130,6 +131,20 @@ impl SceneBuilder {
     pub fn add_box(&mut self, lo: [f32; 3], hi: [f32; 3], kind: PieceKind) {
         let t = self.scene.tris.len();
         self.box_tris(lo, hi);
+        self.piece(t, kind, NONE_U32, 0);
+    }
+
+    /// A box of half extents `half` turned by `yaw` radians about the vertical through `centre`, as its own piece.
+    pub fn add_turned_box(&mut self, centre: [f32; 3], half: [f32; 3], yaw: f32, kind: PieceKind) {
+        let t = self.scene.tris.len();
+        self.box_tris([-half[0], -half[1], -half[2]], half);
+        let (s, c) = causeway_runtime::vehicle::fmath::sin_cos(yaw as f64);
+        let (s, c) = (s as f32, c as f32);
+        let first = self.scene.verts.len() - 8;
+        for v in &mut self.scene.verts[first..] {
+            let (x, y) = (v[0], v[1]);
+            *v = [centre[0] + x * c - y * s, centre[1] + x * s + y * c, centre[2] + v[2]];
+        }
         self.piece(t, kind, NONE_U32, 0);
     }
 

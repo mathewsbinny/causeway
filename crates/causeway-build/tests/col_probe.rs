@@ -45,6 +45,57 @@ fn col_probe() {
         "cw-col tile ({tx},{ty}) n={} border={} class r={} jump={} climb={} crouch={} stand={} min_region={} z0={z0:.2}",
         ch.n, ch.border, c.radius_mm, c.jump_mm, p.climb, p.crouch, p.stand, p.min_region
     );
+    // Plan view (`CW_COL_MAP` = "zlo,zhi,half"): per cell around the point, the floor in [zlo, zhi]:
+    // '.' kept stand, 'c' kept crouch, 'p' kept prone, 'e' eroded, 'r' cut out (ledge/steep), '#' solid there,
+    // ' ' nothing. The point is '@'; rows print from high y to low y.
+    if let Ok(m) = std::env::var("CW_COL_MAP") {
+        let m: Vec<f64> = m.split(',').map(|s| s.trim().parse().unwrap()).collect();
+        let (zlo, zhi, half) = (m[0], m[1], m[2] as i32);
+        let (bx, by) = (gx - tx * p.tile + ch.border, gy - ty * p.tile + ch.border);
+        for y in (by - half..=by + half).rev() {
+            let mut row = String::new();
+            for x in bx - half..=bx + half {
+                if x < 0 || y < 0 || x >= ch.n || y >= ch.n {
+                    row.push('?');
+                    continue;
+                }
+                let mut ch_ = ' ';
+                for i in ch.col(x, y) {
+                    let z = z0 + ch.spans[i].y as f64 * ch_m;
+                    if z < zlo || z > zhi {
+                        continue;
+                    }
+                    let (s, e) = (ch.spans[i], b.compact.spans[i]);
+                    ch_ = if s.area == 0 {
+                        'r'
+                    } else if e.area == 0 {
+                        'e'
+                    } else if e.flags & 1 != 0 {
+                        '.'
+                    } else if e.flags & 2 != 0 {
+                        'c'
+                    } else {
+                        'p'
+                    };
+                }
+                if ch_ == ' ' {
+                    let solid = f.column((y * f.n + x) as usize).iter().any(|s| {
+                        let (a, b2) = (z0 + s.smin as f64 * ch_m, z0 + s.smax as f64 * ch_m);
+                        b2 > zlo && a < zhi
+                    });
+                    if solid {
+                        ch_ = '#';
+                    }
+                }
+                if x == bx && y == by {
+                    ch_ = '@';
+                }
+                row.push(ch_);
+            }
+            println!("cw-map y{:>4} {row}", y - ch.border + ty * p.tile);
+        }
+        return;
+    }
     let (dx, dy) = (compact::DX[dir], compact::DY[dir]);
     let (bx, by) = (gx - tx * p.tile + ch.border, gy - ty * p.tile + ch.border);
     let mut line_regs = std::collections::BTreeSet::new();

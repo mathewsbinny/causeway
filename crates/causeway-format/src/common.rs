@@ -14,6 +14,10 @@ pub const META: ChunkId = ChunkId(*b"META");
 
 /// "No index" in a `u32` reference field.
 pub const NONE_U32: u32 = u32::MAX;
+/// [`AgentClass`] flag: a foot class that can lie prone, so the bake keeps floors whose clearance fits only a prone
+/// body (0.6 m) as `POLY_PRONE` areas. Without it such floors are not walkable: the Bad Company games have no prone,
+/// and a crawlspace an agent cannot enter must not take a bot's snap (round BOT-PERF-2: MP_012GR objective 0).
+pub const CLASS_PRONE: u8 = 1;
 /// "No index" in a `u16` reference field.
 pub const NONE_U16: u16 = u16::MAX;
 
@@ -67,7 +71,7 @@ crate::record! {
         id: u16,
         /// [`Domain`] as a byte.
         domain: u8,
-        /// Flags (reserved, zero).
+        /// Flags: [`CLASS_PRONE`]; other bits reserved, zero.
         flags: u8,
         /// Radius, mm.
         radius_mm: u32,

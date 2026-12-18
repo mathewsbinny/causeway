@@ -72,8 +72,12 @@ Parameters (the design values; 3.2.1 lists the values as built):
 
 The 0.2 m choice: Recast's rule of thumb `cs = r / 2 .. r / 3` gives 0.13-0.2 m for r = 0.4 m (DICE's infantry
 radius: NavKit's fit puts DICE's nodes 0.35-0.45 m from collision, KYG); DICE's own detailed sectors use 0.2 m
-(KYG-DET-1). With r = 0.4 m, erosion takes 2 cells (0.4 m) each side, so a 1.0 m opening keeps one cell; at 0.25 m
-it would take 2 cells (0.5 m) each side and close it. Measurements on BFBC2 levels found 0.2 m everywhere at 1-2.3 s per level for the
+(KYG-DET-1). Foot classes keep a floor when its cell centre is at least `r` from the nearest blocked cell (chamfer
+threshold `2 r / cs - 1`, round BOT-PERF-2): with r = 0.4 m that takes 2 cells (0.4 m) each side along a grid axis,
+so a 1.0 m opening keeps one cell, and keeps the cells diagonal to an edge cell (Recast's `2 ceil(r / cs)` dropped
+them too, which left a 1.3 m doorway in a diagonal wall as a chain of cells touching only at corners: MP_012GR's
+objective 3). At 0.25 m cells it would take 2 cells (0.5 m) each side and close a 1.0 m opening. Vehicles keep
+Recast's threshold. Measurements on BFBC2 levels found 0.2 m everywhere at 1-2.3 s per level for the
 first stages (4 threads), so a coarser infantry grid buys nothing worth the lost openings.
 
 ### 3.2.1 As built
@@ -91,8 +95,9 @@ first stages (4 threads), so a coarser infantry grid buys nothing worth the lost
 - **Slope** comes from triangle normals for the rasterising class; coarser classes check the heightfield
   gradient (central difference, `tan(slope)`) and skip Recast's neighbour-spread test, which with a one-cell step
   marks every gentle slope steep.
-- **Postures:** one polygon flag (stand >= 1.8 m, crouch >= 1.2 m, prone >= 0.6 m; prone is a build constant, the
-  class record has no prone field). Regions never cross a change of (area, posture, part), so polygons are uniform.
+- **Postures:** one polygon flag (stand >= 1.8 m, crouch >= 1.2 m, prone >= 0.6 m; the prone height is a build
+  constant, and only classes flagged as able to lie prone get prone areas: the Bad Company games have no prone, and a
+  0.7 m crawlspace under MP_012GR's objective 0 slab took bots' snaps as a prone island, round BOT-PERF-2). Regions never cross a change of (area, posture, part), so polygons are uniform.
 - **Water:** water surfaces are marker spans in the cache; a floor under more than the wading / fording depth is
   removed before erosion (so agents keep their radius from deep water), shallower water is area 3.
 - **Regions:** watershed only; the layer partition's guarantee (no region holds two floors of one column) is the

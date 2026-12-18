@@ -1,11 +1,11 @@
 //! Per-class pipeline settings in cells, derived from an [`AgentClass`] (docs/explanation/techniques.md 3.1 / 3.2).
 
-use causeway_format::common::{AgentClass, Domain};
+use causeway_format::common::{AgentClass, CLASS_PRONE, Domain};
 
 use crate::raster::det_cos;
 
 /// Prone clearance of foot classes, mm (docs/explanation/techniques.md 3.1: 0.6 m [E]). `AgentClass` has no prone
-/// field; a foot class with a crouch height gets prone areas too.
+/// height; a foot class with a crouch height and the [`CLASS_PRONE`] flag gets prone areas too.
 pub const PRONE_HEIGHT_MM: u32 = 600;
 /// Minimum island area of foot classes, mm^2 (docs/explanation/techniques.md 3.2: 8 m^2).
 pub const MIN_REGION_FOOT_MM2: u64 = 8_000_000;
@@ -60,6 +60,13 @@ pub struct ClassParams {
     pub water: Option<WaterParams>,
     /// Erosion radius, cells (ceil).
     pub radius: i32,
+    /// Erosion threshold, chamfer units (2 per cell): a floor is kept when its centre is at least the class radius
+    /// from the nearest blocked cell, i.e. its chamfer distance from the edge cell (whose centre is half a cell in) is
+    /// at least `2 r / cell - 1` (round BOT-PERF-2). Rounding the radius up to whole cells first (Recast's
+    /// `2 ceil(r / cell)`) kept centres half a cell further out on top of the rasteriser's own widening of the walls,
+    /// and closed a 1.3 m doorway in a diagonal wall to the infantry's 0.4 m radius (MP_012GR objective 3). Foot
+    /// classes only; vehicles keep `2 ceil(r / cell)`.
+    pub erode_thr: u16,
     /// Wading / fording depth, cell heights (floor).
     pub wade: i32,
     /// Foot class (walk-only areas walkable, postures).
@@ -115,7 +122,11 @@ impl ClassParams {
         } else {
             0
         };
-        let prone = if crouch > 0 && PRONE_HEIGHT_MM < c.crouch_height_mm { ceil_h(PRONE_HEIGHT_MM) } else { 0 };
+        let prone = if crouch > 0 && c.flags & CLASS_PRONE != 0 && PRONE_HEIGHT_MM < c.crouch_height_mm {
+            ceil_h(PRONE_HEIGHT_MM)
+        } else {
+            0
+        };
         let cell_area = cell as u64 * cell as u64;
         let min_area = if foot { MIN_REGION_FOOT_MM2 } else { MIN_REGION_VEHICLE_MM2 };
         // Boats: the water is flat; no slope check, and levels within one cell height connect (a surface's fine
@@ -150,6 +161,14 @@ impl ClassParams {
             fine_h_mm,
             water,
             radius: c.radius_mm.div_ceil(cell) as i32,
+            erode_thr: if c.radius_mm == 0 {
+                0
+            } else if foot {
+                ((2 * c.radius_mm).div_ceil(cell).max(2) - 1) as u16
+            } else {
+                // vehicles keep Recast's whole-cell margin: their coarse cells' extra half cell is steering room
+                (2 * c.radius_mm.div_ceil(cell)) as u16
+            },
             wade: (c.water_mm / ch) as i32,
             foot,
             slope_tan_milli,
