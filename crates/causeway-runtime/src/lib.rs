@@ -338,7 +338,14 @@ impl<'a> World<'a> {
             let active = |le: &LinkEnds| self.link_usable(le);
             mesh::islands(&self.meshes[ci], &active)
         };
+        let mut size = vec![0u32; isl.len()];
+        for &i in &isl {
+            if let Some(n) = size.get_mut(i as usize) {
+                *n += 1;
+            }
+        }
         self.meshes[ci].island = isl;
+        self.meshes[ci].island_size = size;
     }
 
     /// Whether an off-mesh link may be traversed now (breach links once their part is breached, doors while
@@ -487,6 +494,38 @@ impl<'a> World<'a> {
     pub fn island(&self, p: PolyRef) -> Option<u32> {
         let m = self.meshes.get(p.class as usize)?;
         m.island.get(p.id as usize).copied().filter(|&i| i != NONE)
+    }
+
+    /// How many polygons an island of a class has (0 for an unknown island).
+    pub fn island_size(&self, class: AgentClassId, island: u32) -> u32 {
+        let Ok(ci) = self.class_index(class) else { return 0 };
+        self.meshes[ci].island_size.get(island as usize).copied().unwrap_or(0)
+    }
+
+    /// The island of a class with the most polygons (the lowest id of the largest ones), if it has any.
+    pub fn largest_island(&self, class: AgentClassId) -> Option<u32> {
+        let ci = self.class_index(class).ok()?;
+        let s = &self.meshes[ci].island_size;
+        (0..s.len()).filter(|&i| s[i] > 0).max_by(|&a, &b| s[a].cmp(&s[b]).then(b.cmp(&a))).map(|i| i as u32)
+    }
+
+    /// The nearest navmesh point on one island: [`World::nearest_in`] restricted to the island's polygons
+    /// (round BOT-PERF-1: a goal that snaps onto an islet next to the island its agent stands on).
+    pub fn nearest_on_island(
+        &self,
+        class: AgentClassId,
+        p: Vec3,
+        ext: Vec3,
+        island: u32,
+    ) -> Result<NavPoint, QueryError> {
+        let ci = self.class_index(class)?;
+        let mut c = Vec::new();
+        query::candidates(self, ci, to64(p), [ext[0] as f64, ext[0] as f64, ext[2] as f64], &mut c);
+        let isl = &self.meshes[ci].island;
+        c.iter()
+            .find(|c| isl.get(c.gid as usize) == Some(&island))
+            .map(|c| NavPoint { pos: to32(c.point), poly: PolyRef { class: ci as u16, id: c.gid } })
+            .ok_or(QueryError::OffMesh)
     }
 
     /// The live polygons of a class, in id order.

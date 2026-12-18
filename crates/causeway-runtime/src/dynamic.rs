@@ -604,6 +604,7 @@ impl<'a> World<'a> {
         for m in &self.meshes {
             n += m.slots.capacity() * size_of::<crate::mesh::Slot<'_>>()
                 + m.island.capacity() * 4
+                + m.island_size.capacity() * 4
                 + m.by_tile.len() * 24;
             for s in &m.slots {
                 n += s.conn_first.capacity() * 4
@@ -666,4 +667,5 @@ fn compact_mesh(m: &mut ClassMesh<'_>, owned_map: &[usize]) {
     m.slots = slots;
     m.poly_total = next;
     m.island = Vec::new();
+    m.island_size = Vec::new();
 }

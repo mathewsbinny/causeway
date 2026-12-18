@@ -44,10 +44,10 @@ pub mod reserve;
 pub mod search;
 
 pub use danger::{Danger, ExposureDanger, ModeExposure, NoDanger, Zone, ZoneDanger};
-pub use env::{AirSet, MmEnv};
+pub use env::{AirSet, CrossingCache, MmEnv};
 pub use refine::LegRefiner;
 pub use reserve::{Claim, Denied, Lost, Reservations, Token};
-pub use search::{MmPlanner, ReachKey};
+pub use search::{EXPLORED_REACH, KeyDiff, MmPlanner, MmSearch, ReachKey, touches_explored};
 
 use causeway_format::TileKey;
 

@@ -31,12 +31,14 @@ pub mod concealment;
 
 use std::collections::BTreeMap;
 
+use causeway_format::TileKey;
 use causeway_format::nav::LinkKind;
 use causeway_format::tact::{COVER_FULL, COVER_HALF, ROLE_AT, ROLE_MG, ROLE_SNIPER};
 use causeway_runtime::multimodal::refine::actions_of;
 use causeway_runtime::multimodal::{
-    Action, Agent, AirSet, Claim, Danger, Geometry, Leg, LegRefiner, MmEnv, MmError, MmOptions, MmPlan, MmPlanner,
-    Mode, PlanRequest, ReachKey, Replan, Reservations, SeatInfo, SeatRole as CwSeatRole, Start, Vehicle, VehicleKind,
+    Action, Agent, AirSet, Claim, CrossingCache, Danger, Geometry, KeyDiff, Leg, LegRefiner, MmEnv, MmError, MmOptions,
+    MmPlan, MmPlanner, MmSearch, Mode, PlanRequest, ReachKey, Replan, Reservations, SeatInfo, SeatRole as CwSeatRole,
+    Start, Vehicle, VehicleKind, touches_explored,
 };
 use causeway_runtime::tact::{CROUCH, CoverQuery, Tactical, VantageQuery};
 use causeway_runtime::{
@@ -55,6 +57,11 @@ pub use causeway_runtime::Vec3;
 /// How far from a goal off the walkable surface the bridge looks for a walkable point instead: metres in plan
 /// (the first value; the second is unused) and in height.
 pub const GOAL_REACH: [f32; 3] = [12.0, 12.0, 20.0];
+
+/// How far from a goal on an islet (an island smaller than the agent's own) the bridge looks for a point on the
+/// agent's island instead: metres in plan (the first value; the second is unused) and in height (about two storeys:
+/// MP_012GR's cut-off objectives are 4-5 m below or above the main island's nearest polygon).
+pub const ISLET_REACH: [f32; 3] = [12.0, 12.0, 6.0];
 
 fn v3(p: NVec3) -> [f32; 3] {
     [p.x, p.y, p.z]
@@ -147,6 +154,11 @@ pub struct BridgeOptions {
     /// `apply_event` (none, the default: CW12's behaviour). A game host sets a tile budget (deterministic) so one
     /// collapse never stalls a frame.
     pub rebuild_budget: Option<RebuildBudget>,
+    /// Search work (expansions) all plans of one tick may spend together (round BOT-PERF-1; none, the default: every
+    /// plan runs to its end in its call). A plan that runs out is kept and answered `PlanError::WorkLimit`; the same
+    /// agent asking again (nemesis asks the next tick) goes on with it. A game host sets it so no frame pays for many
+    /// long searches at once.
+    pub plan_budget: Option<u64>,
 }
 
 impl Default for BridgeOptions {
@@ -160,6 +172,7 @@ impl Default for BridgeOptions {
             moved_m: 12.0,
             lanes: true,
             rebuild_budget: None,
+            plan_budget: None,
         }
     }
 }
@@ -188,6 +201,63 @@ pub struct CausewayNav {
     failed: BTreeMap<u32, Failed>,
     failures_reused: u64,
     failures_fresh: u64,
+    /// Round BOT-PERF-1: each fresh failure by cause ([`MISS_CAUSES`]).
+    miss_causes: [u64; MISS_CAUSES.len()],
+    /// Round BOT-PERF-1: remembered `NoPath`s kept over a world change outside their explored tiles.
+    failures_kept: u64,
+    /// Round BOT-PERF-1: island crossings found, by world epoch, lent to every plan.
+    crossings: CrossingCache,
+    /// Round BOT-PERF-1 ([`BridgeOptions::plan_budget`]): searches the budget cut short, kept per agent and continued
+    /// when the agent asks again.
+    pending: BTreeMap<u32, Pending>,
+    /// The tick (host milliseconds) the budget's work counts for, and the work spent in it.
+    tick_work: (u64, u64),
+    plans_deferred: u64,
+}
+
+/// What a fresh failure is put down to (round BOT-PERF-1), in [`BridgeCounters::miss_causes`] order:
+/// - `first`: the agent had no remembered failure (its first, or the first after a plan);
+/// - `world`: the world changed near what the failed search explored (or the failure was not localised);
+/// - `start`, `goal`: the start or goal point moved to another polygon (or snap);
+/// - `seats`: a usable vehicle's free seats changed (occupants, others' claims);
+/// - `vehicles`: a usable vehicle's board, own, stop or flight points moved, or a vehicle came or went;
+/// - `unkeyed`: the planner's outcome depends on a time the key leaves out (a ride's driver due late);
+/// - `other`: the failure changed kind (`NoPath` / `OffMesh`) or options changed.
+pub const MISS_CAUSES: [&str; 8] = ["first", "world", "start", "goal", "seats", "vehicles", "unkeyed", "other"];
+
+const CAUSE_FIRST: usize = 0;
+const CAUSE_WORLD: usize = 1;
+const CAUSE_START: usize = 2;
+const CAUSE_GOAL: usize = 3;
+const CAUSE_UNKEYED: usize = 6;
+const CAUSE_OTHER: usize = 7;
+
+fn cause_of(d: KeyDiff) -> usize {
+    match d {
+        KeyDiff::World => CAUSE_WORLD,
+        KeyDiff::Start => CAUSE_START,
+        KeyDiff::Goal => CAUSE_GOAL,
+        KeyDiff::Seats => 4,
+        KeyDiff::VehiclePoints | KeyDiff::Same => 5,
+    }
+}
+
+/// A search cut short by the per-tick budget (round BOT-PERF-1).
+struct Pending {
+    search: MmSearch,
+    /// The set-up's reach key: the agent's next request continues this search when its set-up gives the same.
+    key: ReachKey,
+    version: u64,
+    /// The cause put down if it ends in a failure.
+    cause: usize,
+    /// The held seats as read at the start (stored with a `NoPath`).
+    holders: Vec<(u32, u8, Claim)>,
+}
+
+impl std::fmt::Debug for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pending").field("search", &self.search).field("version", &self.version).finish_non_exhaustive()
+    }
 }
 
 /// An agent's last failed plan (rounds BOT-PERF-0, BOT-PERF-0b).
@@ -206,8 +276,13 @@ pub struct CausewayNav {
 ///   planner's snap, set-up fails on the goal before it reads the start, so the start is left out of the key and
 ///   a bot moving or jittering keeps the answer (MP_005: 21 of 31 bots, BOT-PERF-0b).
 #[derive(Clone, Debug)]
+///
+/// Round BOT-PERF-1: a `NoPath` keeps the tiles its search explored ([`MmPlanner::explored_tiles`]). A world change
+/// whose tiles all lie beyond [`causeway_runtime::multimodal::EXPLORED_REACH`] of them keeps it (its key rebased onto
+/// the new epoch, [`ReachKey::rebased`]); any other change, a compaction, or a search that was not localised drops
+/// it. The raw request is never carried over a change (set-up may read a changed island), only the reach key.
 enum Failed {
-    NoPath { version: u64, key: ReachKey, raw: Box<RawKey> },
+    NoPath { version: u64, key: ReachKey, raw: Box<RawKey>, explored: Option<Vec<TileKey>>, generation: u64 },
     OffMesh(Box<OffKey>),
 }
 
@@ -286,6 +361,14 @@ pub struct BridgeCounters {
     pub failures_reused: u64,
     /// Failed plans that ran their search (round BOT-PERF-0b).
     pub failures_fresh: u64,
+    /// The fresh failures by cause, in [`MISS_CAUSES`] order (round BOT-PERF-1).
+    pub miss_causes: [u64; 8],
+    /// Remembered `NoPath`s kept over a world change outside their explored tiles (round BOT-PERF-1).
+    pub failures_kept: u64,
+    /// Plans answered `WorkLimit` by the per-tick budget, to go on next tick (round BOT-PERF-1).
+    pub plans_deferred: u64,
+    /// Island crossings answered from the cache (round BOT-PERF-1).
+    pub crossing_hits: u64,
 }
 
 impl CausewayNav {
@@ -330,6 +413,12 @@ impl CausewayNav {
             failed: BTreeMap::new(),
             failures_reused: 0,
             failures_fresh: 0,
+            miss_causes: [0; MISS_CAUSES.len()],
+            failures_kept: 0,
+            crossings: CrossingCache::new(),
+            pending: BTreeMap::new(),
+            tick_work: (u64::MAX, 0),
+            plans_deferred: 0,
         })
     }
 
@@ -363,6 +452,11 @@ impl CausewayNav {
     /// the host's team need. Replaces the previous list.
     pub fn set_vehicle_values(&mut self, values: &[(EntityId, u32)]) {
         self.opts.mm.vehicle_time_permille = values.iter().map(|&(e, w)| (e.index(), w)).collect();
+    }
+
+    /// Sets [`BridgeOptions::plan_budget`] (round BOT-PERF-1); searches kept under the old budget go on.
+    pub fn set_plan_budget(&mut self, work: Option<u64>) {
+        self.opts.plan_budget = work;
     }
 
     /// The causeway world.
@@ -406,6 +500,10 @@ impl CausewayNav {
             pending: self.world.pending_rebuilds(),
             failures_reused: self.failures_reused,
             failures_fresh: self.failures_fresh,
+            miss_causes: self.miss_causes,
+            failures_kept: self.failures_kept,
+            plans_deferred: self.plans_deferred,
+            crossing_hits: self.crossings.hits(),
         }
     }
 
@@ -540,14 +638,14 @@ impl CausewayNav {
         }
     }
 
-    fn rebuild_all(&mut self) {
-        self.rebuild_with(RebuildBudget { tiles: u32::MAX, time: None, compact: false });
+    fn rebuild_all(&mut self) -> Vec<TileKey> {
+        self.rebuild_with(RebuildBudget { tiles: u32::MAX, time: None, compact: false })
     }
 
-    fn rebuild_with(&mut self, budget: RebuildBudget) -> usize {
-        let Some(b) = self.builder.as_deref() else { return 0 };
+    fn rebuild_with(&mut self, budget: RebuildBudget) -> Vec<TileKey> {
+        let Some(b) = self.builder.as_deref() else { return Vec::new() };
         if self.world.pending_rebuilds() == 0 {
-            return 0;
+            return Vec::new();
         }
         let rep = self.world.rebuild(budget, b);
         self.tiles_rebuilt += rep.rebuilt.len() as u64;
@@ -556,18 +654,43 @@ impl CausewayNav {
         {
             t.refresh(&self.world, &rep.rebuilt);
         }
-        rep.rebuilt.len()
+        rep.rebuilt
     }
 
     /// Rebuilds queued tiles under `budget` (none queued, or no builder: nothing). Returns the tiles swapped in;
     /// the version moves when any was, so executors whose corridor changed replan. `observe` calls it with
     /// [`BridgeOptions::rebuild_budget`] once a tick; a host may call it itself (a level load, a worker's slice).
     pub fn rebuild_step(&mut self, budget: RebuildBudget) -> usize {
-        let n = self.rebuild_with(budget);
-        if n > 0 {
+        let tiles = self.rebuild_with(budget);
+        if !tiles.is_empty() {
             self.version += 1;
+            self.world_changed(&tiles);
         }
-        n
+        tiles.len()
+    }
+
+    /// The world changed in `tiles` and the version moved (round BOT-PERF-1): each remembered `NoPath` whose explored
+    /// tiles are all beyond reach of them is kept for the new version and epoch; every other remembered failure goes.
+    fn world_changed(&mut self, tiles: &[TileKey]) {
+        let (version, epoch, generation) = (self.version, self.world.epoch(), self.world.generation());
+        let mut kept = 0u64;
+        // the others stay with their old version: never matched again, they put the next miss down to the world
+        for f in self.failed.values_mut() {
+            if let Failed::NoPath { version: v, key, raw, explored: Some(ex), generation: g } = f
+                && *g == generation
+                && *v + 1 == version
+                && !touches_explored(ex, tiles)
+            {
+                *v = version;
+                *key = key.clone().rebased(epoch);
+                // the raw request is answered only through a new set-up after a change
+                raw.epoch = u64::MAX;
+                kept += 1;
+            }
+        }
+        self.failures_kept += kept;
+        // a search the budget cut short starts again on the new world anyway
+        self.pending.clear();
     }
 
     fn nearest_objective(&self, p: [f32; 3], within: f32) -> Option<u32> {
@@ -588,6 +711,35 @@ impl CausewayNav {
                 }
             }
         }
+    }
+
+    /// A goal's replacement when it lies on an islet (round BOT-PERF-1, P1): when the goal's walkable point is on
+    /// another island than the start's, the nearest point within [`ISLET_REACH`] of the goal on the start's island
+    /// or else on the level's largest island, whichever has more polygons than the goal's island. `None` keeps the
+    /// goal (the start's own island, a larger island than both, or no such point near enough).
+    fn islet_goal(&self, start: &Start, goal: [f64; 3]) -> Option<[f64; 3]> {
+        let foot = self.opts.foot;
+        let f32s = |p: [f64; 3]| [p[0] as f32, p[1] as f32, p[2] as f32];
+        let island = |p: [f64; 3], ext: [f32; 3]| {
+            self.world.nearest_in(foot, f32s(p), ext).ok().and_then(|n| self.world.island(n.poly))
+        };
+        let to = island(goal, [4.0, 4.0, 2.0]).or_else(|| island(goal, GOAL_REACH))?;
+        let at = match *start {
+            Start::Foot(p) | Start::Swimming(p) | Start::InVehicle { pos: p, .. } => Some(p),
+            Start::Falling { .. } => None,
+        };
+        // the start's own island first, then the level's largest (a start in the water or on another islet)
+        let from = at.and_then(|p| island(p, [4.0, 4.0, 2.0]));
+        if from == Some(to) {
+            return None;
+        }
+        let size = |i: u32| self.world.island_size(foot, i);
+        [from, self.world.largest_island(foot)]
+            .into_iter()
+            .flatten()
+            .filter(|&i| i != to && size(i) > size(to))
+            .find_map(|i| self.world.nearest_on_island(foot, f32s(goal), ISLET_REACH, i).ok())
+            .map(|n| [f64::from(n.pos[0]), f64::from(n.pos[1]), f64::from(n.pos[2])])
     }
 }
 
@@ -669,6 +821,13 @@ impl NavWorld for CausewayNav {
         {
             goal = [f64::from(n.pos[0]), f64::from(n.pos[1]), f64::from(n.pos[2])];
         }
+        // A goal that snaps onto an islet next to the agent's island (round BOT-PERF-1, P1: three of MP_012GR's
+        // eight objectives sit on 8-25-polygon islands cut off from the level's main island by a step or a wall
+        // edge, 0.7-3 m away from it in plan, so every spawn's plan to them failed): the nearest point on the
+        // agent's own, larger island within the islet redirect's reach.
+        if let Some(g) = self.islet_goal(&start, goal) {
+            goal = g;
+        }
         // A new plan replaces the agent's earlier ones (and their seat claims).
         self.release_agent_plans(agent_id);
         let epoch = self.world.epoch();
@@ -703,9 +862,24 @@ impl NavWorld for CausewayNav {
             self.failures_reused += 1;
             return Err(PlanError::NoPath);
         }
+        // The per-tick search budget (round BOT-PERF-1): once this tick's work is spent, later plans wait a tick.
+        let budget = match self.opts.plan_budget {
+            Some(b) => {
+                if self.tick_work.0 != self.now_ms {
+                    self.tick_work = (self.now_ms, 0);
+                }
+                let left = b.saturating_sub(self.tick_work.1);
+                if left == 0 {
+                    self.plans_deferred += 1;
+                    return Err(PlanError::WorkLimit);
+                }
+                Some(left)
+            }
+            None => None,
+        };
         let danger = OverlayDanger(cost);
-        let env = MmEnv::new(&self.air, &danger);
-        let mut planner = match MmPlanner::new(&self.world, &env, &self.reservations, creq) {
+        let env = MmEnv::new(&self.air, &danger).with_crossings(&self.crossings);
+        let planner = match MmPlanner::new(&self.world, &env, &self.reservations, creq) {
             Ok(p) => p,
             Err(e) => {
                 let e = match e {
@@ -713,7 +887,24 @@ impl NavWorld for CausewayNav {
                     MmError::NoPath => PlanError::NoPath,
                     MmError::WorkLimit => PlanError::WorkLimit,
                 };
+                self.pending.remove(&agent_id);
                 self.failures_fresh += 1;
+                let cause = match self.failed.get(&agent_id) {
+                    None => CAUSE_FIRST,
+                    Some(Failed::NoPath { .. }) => CAUSE_OTHER,
+                    Some(Failed::OffMesh(k)) => {
+                        if k.epoch != epoch || k.version != version {
+                            CAUSE_WORLD
+                        } else if k.goal != goal {
+                            CAUSE_GOAL
+                        } else if k.start.is_some_and(|s| s != start) {
+                            CAUSE_START
+                        } else {
+                            CAUSE_OTHER
+                        }
+                    }
+                };
+                self.miss_causes[cause] += 1;
                 // the planner's own first step (its goal snap, MmPlanner::init): when it fails, set-up never read
                 // the start or a vehicle, so the answer holds for any start, in a vehicle too (re-review N1)
                 let o = &self.opts.mm;
@@ -737,37 +928,87 @@ impl NavWorld for CausewayNav {
             }
         };
         let reach = planner.reach_key();
-        if let (Some(r), Some(Failed::NoPath { version: v, key, raw })) = (&reach, self.failed.get_mut(&agent_id))
+        if let (Some(r), Some(Failed::NoPath { version: v, key, raw, .. })) = (&reach, self.failed.get_mut(&agent_id))
             && *v == version
             && key == r
         {
             // Debug builds check the key's contract (re-review S2): the search it stands for must fail too. An
             // edge added to MmPlanner::expand that the key does not record (a position, distance or time gate)
-            // shows up here in every debug test run instead of as a stale NoPath in live play.
+            // shows up here in every debug test run instead of as a stale NoPath in live play. Round BOT-PERF-1:
+            // the same check covers a key kept over a world change outside the explored tiles.
             // this request next time without a set-up
             **raw = RawKey { epoch, req: planner.request().clone(), holders };
             #[cfg(debug_assertions)]
             {
+                let mut planner = planner;
                 let r = planner.run(&self.world);
                 debug_assert!(
                     matches!(r, Err(MmError::NoPath | MmError::WorkLimit)),
                     "reach key hit for agent {agent_id}, but the search finds {r:?}"
                 );
             }
+            self.pending.remove(&agent_id);
             self.failures_reused += 1;
             return Err(PlanError::NoPath);
         }
+        // What a failure of this search is put down to (round BOT-PERF-1).
+        let mut cause = match self.failed.get(&agent_id) {
+            None => CAUSE_FIRST,
+            Some(Failed::OffMesh(_)) => CAUSE_OTHER,
+            Some(Failed::NoPath { version: v, key, .. }) => {
+                if *v != version {
+                    CAUSE_WORLD
+                } else {
+                    reach.as_ref().map_or(CAUSE_UNKEYED, |r| cause_of(key.diff(r)))
+                }
+            }
+        };
         self.failed.remove(&agent_id);
-        let plan = match planner.run(&self.world) {
-            Ok(p) => p,
-            Err(MmError::WorkLimit) => return Err(PlanError::WorkLimit),
-            Err(e) => {
+        // The agent's search the budget cut short goes on when its set-up is the same graph (round BOT-PERF-1).
+        let mut refining = false;
+        let mut planner = match (self.pending.remove(&agent_id), &reach) {
+            (Some(p), Some(r)) if p.version == version && p.key == *r && p.search.epoch() == epoch => {
+                cause = p.cause;
+                holders = p.holders;
+                refining = p.search.refining();
+                p.search.attach(&env)
+            }
+            _ => planner,
+        };
+        let before = planner.work;
+        let result = match budget {
+            // a search keyed on nothing (a ride's late driver) cannot be matched again, and a resumed refinement
+            // would start its leg again: both run to their end
+            Some(b) if reach.is_some() && !refining => planner.step(&self.world, b),
+            _ => Some(planner.run(&self.world)),
+        };
+        if budget.is_some() {
+            self.tick_work.1 += planner.work - before;
+        }
+        let plan = match result {
+            None => {
+                let search = planner.detach();
+                let key = reach.expect("a budgeted search is keyed");
+                self.pending.insert(agent_id, Pending { search, key, version, cause, holders });
+                self.plans_deferred += 1;
+                return Err(PlanError::WorkLimit);
+            }
+            Some(Ok(p)) => p,
+            // the planner's own work limit: under a tick budget WorkLimit means "ask again next tick", so a search
+            // that hit the limit reports no path (not remembered)
+            Some(Err(MmError::WorkLimit)) => {
+                return Err(if budget.is_some() { PlanError::NoPath } else { PlanError::WorkLimit });
+            }
+            Some(Err(e)) => {
                 self.failures_fresh += 1;
+                self.miss_causes[cause] += 1;
                 if e == MmError::NoPath
                     && let Some(key) = reach
                 {
+                    let explored = planner.explored_tiles(&self.world);
                     let raw = Box::new(RawKey { epoch, req: planner.request().clone(), holders });
-                    self.failed.insert(agent_id, Failed::NoPath { version, key, raw });
+                    let generation = self.world.generation();
+                    self.failed.insert(agent_id, Failed::NoPath { version, key, raw, explored, generation });
                 }
                 return Err(match e {
                     MmError::NoPath => PlanError::NoPath,
@@ -918,10 +1159,12 @@ impl NavWorld for CausewayNav {
         let inv = self.world.apply(&cw);
         let changed = !inv.tiles.is_empty() || !inv.links.is_empty() || !inv.uncached.is_empty();
         if changed {
+            let mut tiles: Vec<TileKey> = inv.tiles.iter().chain(&inv.links).chain(&inv.uncached).copied().collect();
             if self.opts.rebuild_budget.is_none() {
-                self.rebuild_all();
+                tiles.extend(self.rebuild_all());
             }
             self.version += 1;
+            self.world_changed(&tiles);
         }
         NavChange { world_changed: changed, vehicles_changed: false }
     }

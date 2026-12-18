@@ -168,6 +168,8 @@ pub struct ClassMesh<'a> {
     pub poly_total: u32,
     /// Island id per polygon id (`NONE` for retired slots).
     pub island: Vec<u32>,
+    /// Polygons per island, by island id (an island's id is its lowest polygon id).
+    pub island_size: Vec<u32>,
 }
 
 /// A view with no data (an unreadable swapped record; never expected).
@@ -235,6 +237,7 @@ impl<'a> ClassMesh<'a> {
             by_tile: BTreeMap::new(),
             poly_total: 0,
             island: Vec::new(),
+            island_size: Vec::new(),
         }
     }
 

@@ -83,6 +83,14 @@ beach, dock, take off, land, parachute, swim). `CostOverlay` is how nemesis's le
 - **Plans:** the multimodal planner ([techniques](techniques.md) 3.8.1) with nemesis's `CostOverlay` as the danger
   term, per mode and point. The first leg is refined at once; later legs are refined by `refine_leg` from the
   agent's position. Seat claims are reserved when a plan is made; a seat the agent got into stops being a claim.
+- **Goals:** a goal off the walkable surface moves to the nearest walkable point within `GOAL_REACH`; a goal on an
+  islet (an island smaller than the start's, or than the level's largest) moves to the nearest point of the larger
+  island within `ISLET_REACH` (round BOT-PERF-1: MP_012GR's three cut-off objectives).
+- **Failed plans:** a `NoPath` is remembered per agent and answered again without a search while the request's
+  reach key holds; a world change keeps it when no rebuilt tile lies within `EXPLORED_REACH` tiles of what the
+  failed search explored. `BridgeOptions::plan_budget` caps the search work per host tick: a search cut short
+  answers `WorkLimit` (nemesis asks again next tick) and goes on where it stopped. `BridgeCounters` reports each
+  miss's cause (`MISS_CAUSES`), kept failures and deferred plans.
 - **Vehicles:** the host registers each vehicle entity once (`VehicleTemplate`: class, kind, team, seats). Poses come
   from `observe`; occupancy and destruction come from `SeatOccupancy` / `VehicleGone` events, so a replay rebuilds
   them.

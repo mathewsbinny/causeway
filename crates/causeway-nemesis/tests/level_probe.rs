@@ -1,4 +1,4 @@
-﻿//! A baked level's foot plans through the bridge, as a host asks for them (round FIX-T5-NAV): every soldier spawn to
+//! A baked level's foot plans through the bridge, as a host asks for them (round FIX-T5-NAV): every soldier spawn to
 //! every objective of the level's `.cwscene`, and any extra start points (a host log's stall positions), planned with
 //! `NavWorld::plan` from a foot start. Off unless `CW_PROBE_NAV` names a `.cwnav` (its `.cwscene` beside it);
 //! `CW_PROBE_POINTS` may name a text file of extra starts, one `x y z` per line in Frostbite's Y-up frame. One
@@ -105,22 +105,30 @@ fn probe_a_baked_level() {
     let mut fails: BTreeMap<String, u32> = BTreeMap::new();
     let mut shapes: BTreeMap<String, u32> = BTreeMap::new();
     let mut spawn_ok = vec![0u32; spawns.len()];
+    let mut obj_res: Vec<BTreeMap<String, u32>> = vec![BTreeMap::new(); objectives.len()];
     let clock = std::time::Instant::now();
     for (si, &(team, sp)) in spawns.iter().enumerate() {
-        for &ob in &objectives {
+        for (oi, &ob) in objectives.iter().enumerate() {
             tried += 1;
             match plan(&mut nav, team, sp, ob) {
                 Ok(p) => {
                     found += 1;
                     spawn_ok[si] += 1;
+                    *obj_res[oi].entry("ok".into()).or_default() += 1;
                     if swim_m(&p) > 0.0 {
                         swims.push(swim_m(&p));
                     }
                     *shapes.entry(modes(&p)).or_default() += 1;
                 }
-                Err(e) => *fails.entry(err_name(e)).or_default() += 1,
+                Err(e) => {
+                    *fails.entry(err_name(e)).or_default() += 1;
+                    *obj_res[oi].entry(format!("t{team}:{}", err_name(e))).or_default() += 1;
+                }
             }
         }
+    }
+    for (oi, r) in obj_res.iter().enumerate() {
+        eprintln!("cw-probe-objective-plans {{\"i\":{oi},\"results\":{r:?}}}");
     }
     let plan_ms = clock.elapsed().as_secs_f64() * 1000.0 / f64::from(tried.max(1));
     swims.sort_by(f32::total_cmp);
@@ -130,6 +138,91 @@ fn probe_a_baked_level() {
     for (si, _) in spawn_ok.iter().enumerate().filter(|&(_, &k)| k == 0) {
         let (team, sp) = spawns[si];
         eprintln!("cw-probe-stranded {{\"team\":{team},\"fb\":[{:.1},{:.1},{:.1}]}}", sp.x, sp.z, sp.y);
+    }
+    // Round BOT-PERF-1 (P1): why a spawn cannot reach an objective. Per objective: where its goal snaps (the
+    // planner's own 4 m / 2 m, else the bridge's GOAL_REACH), the island it lands on and that island's size; per
+    // spawn, its island; then the spawn x objective outcomes by island pair.
+    {
+        let w = nav.world();
+        let mut size: BTreeMap<u32, usize> = BTreeMap::new();
+        for p in w.polys(foot) {
+            if let Some(i) = w.island(p) {
+                *size.entry(i).or_default() += 1;
+            }
+        }
+        let mut big: Vec<(usize, u32)> = size.iter().map(|(&i, &n)| (n, i)).collect();
+        big.sort_unstable_by(|a, b| b.cmp(a));
+        eprintln!(
+            "cw-probe-islands {{\"count\":{},\"largest\":{:?}}}",
+            big.len(),
+            big.iter().take(8).map(|&(n, i)| (i, n)).collect::<Vec<_>>()
+        );
+        let isl = |p: Vec3, ext: [f32; 3]| {
+            w.nearest_in(foot, [p.x, p.y, p.z], ext).ok().map(|np| {
+                let d = ((np.pos[0] - p.x).powi(2) + (np.pos[1] - p.y).powi(2)).sqrt();
+                (w.island(np.poly), d, np.pos[2] - p.z)
+            })
+        };
+        for (oi, &ob) in objectives.iter().enumerate() {
+            let near = isl(ob, [4.0, 4.0, 2.0]);
+            let reach = isl(ob, causeway_nemesis::GOAL_REACH);
+            let wide = isl(ob, [30.0, 30.0, 60.0]);
+            let island = near.or(reach).and_then(|x| x.0);
+            let walk_ok = spawns
+                .iter()
+                .filter(|&&(_, sp)| isl(sp, [4.0, 4.0, 2.0]).and_then(|x| x.0) == island && island.is_some())
+                .count();
+            eprintln!(
+                "cw-probe-objective {{\"i\":{oi},\"fb\":[{:.1},{:.1},{:.1}],\"snap_4m\":{},\"snap_goal_reach\":{},\"snap_30m\":{},\
+                 \"island\":{:?},\"island_polys\":{},\"spawns_on_island\":{walk_ok}}}",
+                ob.x,
+                ob.z,
+                ob.y,
+                near.map_or("null".into(), |x| format!("[{:?},{:.1},{:.1}]", x.0, x.1, x.2)),
+                reach.map_or("null".into(), |x| format!("[{:?},{:.1},{:.1}]", x.0, x.1, x.2)),
+                wide.map_or("null".into(), |x| format!("[{:?},{:.1},{:.1}]", x.0, x.1, x.2)),
+                island,
+                island.and_then(|i| size.get(&i)).copied().unwrap_or(0),
+            );
+        }
+        // An objective off the largest island: how far the largest island's nearest polygon is, and the small
+        // island's extent (is it a platform, a room, a crate top?).
+        let main = big.first().map(|&(_, i)| i);
+        let polys = w.polys(foot);
+        for (oi, &ob) in objectives.iter().enumerate() {
+            let Some(island) = isl(ob, causeway_nemesis::GOAL_REACH).and_then(|x| x.0) else { continue };
+            if Some(island) == main {
+                continue;
+            }
+            let (mut best, mut lo, mut hi) = ((f32::MAX, 0.0f32), [f32::MAX; 3], [f32::MIN; 3]);
+            for &p in &polys {
+                let Some(c) = w.poly_center(p) else { continue };
+                let i = w.island(p);
+                if i == main {
+                    let d = ((c[0] - ob.x).powi(2) + (c[1] - ob.y).powi(2)).sqrt();
+                    if d < best.0 {
+                        best = (d, c[2] - ob.z);
+                    }
+                } else if i == Some(island) {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(c[k]);
+                        hi[k] = hi[k].max(c[k]);
+                    }
+                }
+            }
+            eprintln!(
+                "cw-probe-off-main {{\"i\":{oi},\"island\":{island},\"main_nearest_m\":{:.1},\"main_dz\":{:.1},\"small_lo\":[{:.1},{:.1},{:.1}],\"small_hi\":[{:.1},{:.1},{:.1}],\"goal\":[{:.1},{:.1},{:.1}]}}",
+                best.0, best.1, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], ob.x, ob.y, ob.z
+            );
+        }
+        let mut by_island: BTreeMap<String, u32> = BTreeMap::new();
+        for &(team, sp) in &spawns {
+            let s = isl(sp, [4.0, 4.0, 2.0]).and_then(|x| x.0);
+            *by_island
+                .entry(format!("t{team}:{s:?}:{}", s.and_then(|i| size.get(&i)).copied().unwrap_or(0)))
+                .or_default() += 1;
+        }
+        eprintln!("cw-probe-spawn-islands {by_island:?}");
     }
     let mut extra_rows = Vec::new();
     let (mut extra_ok, mut extra_tried) = (0u32, 0u32);
