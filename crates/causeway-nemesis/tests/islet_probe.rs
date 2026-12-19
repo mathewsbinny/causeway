@@ -58,6 +58,13 @@ fn probe_objective_islets() {
     println!("cw-link-kinds {kinds:?}");
     let scene_bytes = std::fs::read(path.with_extension("cwscene")).expect("scene");
     let scene = SceneView::open(&scene_bytes).expect("scene");
+    // round NM-AAA-5: the level loads with a foot mesh and has objectives to look at
+    assert!(!w.polys(foot).is_empty(), "no foot polygons");
+    assert!(w.island_size(foot, largest) > 0, "the largest island is empty");
+    let objectives = (0..scene.seeds.len())
+        .filter(|&i| scene.seeds.get(i).is_some_and(|s| s.kind == SeedKind::Objective as u8))
+        .count();
+    assert!(objectives > 0, "the scene has no objective seed");
     for i in 0..scene.seeds.len() {
         let s = scene.seeds.get(i).expect("seed");
         if s.kind != SeedKind::Objective as u8 {

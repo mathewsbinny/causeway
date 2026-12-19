@@ -28,6 +28,9 @@ fn an_attacker_reaches_the_mcom_and_holds_the_input() {
     let starts: Vec<Vec3> =
         std::env::var("CW_MCOM_STARTS").unwrap_or_default().split(';').filter(|s| !s.is_empty()).map(v3).collect();
     let secs: f32 = std::env::var("CW_MCOM_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(60.0);
+    // round NM-AAA-5: a run with no start proves nothing (the check below would hold vacuously)
+    assert!(!starts.is_empty(), "CW_MCOM_STARTS names no start (x,y,z;x,y,z;...)");
+    assert!(secs > 0.0, "CW_MCOM_SECS {secs}: no ticks to run");
     let mut unused = Vec::new();
     for &start in &starts {
         for facing in

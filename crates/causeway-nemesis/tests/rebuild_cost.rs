@@ -29,6 +29,8 @@ fn rebuild_cost_on_a_baked_level() {
     let b = Rebuilder::new(&w.classes().to_vec());
     let mut tact = Tactical::load(&w);
     let objects: Vec<u32> = w.file().parts.objects.iter().map(|o| o.object_ref).collect();
+    // round NM-AAA-5: a level with nothing to destroy measures nothing
+    assert!(!objects.is_empty(), "the level has no destructible object");
     let n: usize = std::env::var("CW_PROBE_OBJECTS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
     let (mut job, mut build, mut swap, mut tail, mut refresh, mut per_obj, mut tiles) =
         (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
@@ -77,4 +79,10 @@ fn rebuild_cost_on_a_baked_level() {
         stats(&mut hpa),
         stats(&mut isl)
     );
+    // round NM-AAA-5: something was measured, and a destroyed object's whole rebuild stays within a generous bound
+    // (a stall of seconds on the server thread is the regression this probe exists to catch)
+    assert!(!per_obj.is_empty(), "no object was destroyed");
+    assert!(tiles.iter().sum::<f64>() > 0.0, "no destroyed object rebuilt a tile");
+    let worst = per_obj.iter().copied().fold(0.0f64, f64::max);
+    assert!(worst.is_finite() && worst < 10_000.0, "one object's rebuild took {worst:.1} ms");
 }

@@ -123,6 +123,10 @@ fn probe_a_baked_level() {
             .map(|l| ((l.end.x - l.start.x).powi(2) + (l.end.y - l.start.y).powi(2)).sqrt())
             .sum()
     };
+    // round NM-AAA-5: the level loads with a foot mesh, and there is something to plan between
+    assert!(!nav.world().polys(foot).is_empty(), "no foot polygons");
+    assert!(!spawns.is_empty(), "the scene has no soldier spawn");
+    assert!(!objectives.is_empty(), "the scene has no objective");
     let mut swims: Vec<f32> = Vec::new();
     let (mut tried, mut found) = (0u32, 0u32);
     let mut fails: BTreeMap<String, u32> = BTreeMap::new();
@@ -286,4 +290,9 @@ fn probe_a_baked_level() {
     for r in extra_rows {
         eprintln!("cw-probe-point {r}");
     }
+    // round NM-AAA-5: plans were found, most spawns reach something, and a plan's mean cost stays bounded
+    assert_eq!(tried, (spawns.len() * objectives.len()) as u32);
+    assert!(found > 0, "no spawn reaches any objective ({fails:?})");
+    assert!(stranded < spawns.len(), "every spawn is stranded");
+    assert!(plan_ms.is_finite() && plan_ms < 5_000.0, "mean plan {plan_ms:.1} ms");
 }
