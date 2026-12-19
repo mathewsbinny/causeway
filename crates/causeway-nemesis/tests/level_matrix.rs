@@ -45,7 +45,8 @@ fn fb(p: Vec3) -> String {
     format!("[{:.1},{:.1},{:.1}]", p.x, p.z, p.y)
 }
 
-/// The level's spawns with air drops moved to the floor they land on (more than 30 m above the top floor below).
+/// The level's spawns with air spawns moved to the floor they land on: a spawn off the foot mesh more than 2 m above
+/// the top floor below falls (or parachutes) there; `level_probe` counts only drops of more than 30 m.
 fn landed_spawns(l: &RealLevel, terrain: &LevelTerrain) -> (Vec<LevelPoint>, usize) {
     let mut drops = 0;
     let spawns = l
@@ -54,7 +55,7 @@ fn landed_spawns(l: &RealLevel, terrain: &LevelTerrain) -> (Vec<LevelPoint>, usi
         .map(|s| {
             let mut s = *s;
             if terrain.ground_near(s.pos.x, s.pos.y, s.pos.z).is_none()
-                && let Some(g) = terrain.ground_z(s.pos.x, s.pos.y).filter(|&g| s.pos.z - g > 30.0)
+                && let Some(g) = terrain.ground_z(s.pos.x, s.pos.y).filter(|&g| s.pos.z - g > 2.0)
             {
                 s.pos.z = g;
                 drops += 1;
@@ -198,7 +199,7 @@ fn drive(
     let n = corridor.points.len();
     let gyaw = if n >= 2 {
         let (a, b) = (corridor.points[n - 2].pos, corridor.points[n - 1].pos);
-        f64::from(b[1] - a[1]).atan2(f64::from(b[0] - a[0]))
+        causeway_runtime::vehicle::fmath::atan2(f64::from(b[1] - a[1]), f64::from(b[0] - a[0]))
     } else {
         start.yaw
     };
@@ -409,7 +410,8 @@ fn sim_section(l: &RealLevel, mode: &str, out: &mut Vec<String>) -> f32 {
                 let mut p = UsePoint::new(ZoneId(100 + k as u32), o.pos, FactionId(1), UseKind::Arm, 2.0);
                 p.radius_m = Some(2.0);
                 p.angle_deg = Some(120.0);
-                p.facing = Some(Vec3::new(o.yaw.cos(), o.yaw.sin(), 0.0));
+                let (sy, cy) = causeway_runtime::vehicle::fmath::sin_cos(f64::from(o.yaw));
+                p.facing = Some(Vec3::new(cy as f32, sy as f32, 0.0));
                 p
             })
             .collect()

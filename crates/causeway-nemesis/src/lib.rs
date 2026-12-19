@@ -87,6 +87,10 @@ const ISLET_Z_WEIGHT: f64 = 3.0;
 /// A polygon id with no strong component (retired): [`causeway_runtime::mesh::NONE`].
 const NO_LABEL: u32 = causeway_runtime::mesh::NONE;
 
+/// The foot class's strong components at one world epoch: (epoch, label by polygon id, size by label, the largest
+/// label).
+type StrongCache = (u64, Vec<u32>, Vec<u32>, Option<u32>);
+
 fn v3(p: NVec3) -> [f32; 3] {
     [p.x, p.y, p.z]
 }
@@ -331,7 +335,7 @@ pub struct CausewayNav {
     last_ask: Option<(Start, [f64; 3], bool)>,
     /// Round CW-V1-NAV: the foot class's strong components by world epoch: (epoch, label by polygon id, size by
     /// label, the largest label), computed when an islet check first needs them.
-    strong: std::cell::RefCell<(u64, Vec<u32>, Vec<u32>, Option<u32>)>,
+    strong: std::cell::RefCell<StrongCache>,
 }
 
 /// What a fresh failure is put down to (round BOT-PERF-1), in [`BridgeCounters::miss_causes`] order:

@@ -157,7 +157,7 @@ fn scene_near() {
             let Some(t) = s.tris.get(t as usize) else { continue };
             let v = [verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]];
             let c = [0, 1, 2].map(|k| (v[0][k] + v[1][k] + v[2][k]) / 3.0);
-            if (c[0] - q[0]).hypot(c[1] - q[1]) > q[3] || (c[2] - q[2]).abs() > q[4] {
+            if ((c[0] - q[0]).powi(2) + (c[1] - q[1]).powi(2)).sqrt() > q[3] || (c[2] - q[2]).abs() > q[4] {
                 continue;
             }
             n += 1;
