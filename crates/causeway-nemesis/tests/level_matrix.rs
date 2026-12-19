@@ -283,10 +283,16 @@ fn vehicle_section(l: &RealLevel, out: &mut Vec<String>) -> Vec<String> {
             }
             _ => continue,
         };
-        let Ok(st) = world.nearest_in(class, [s.pos.x, s.pos.y, s.pos.z], [10.0, 10.0, 6.0]) else {
+        // a spawner placed above the ground (Vietnam's are up to ~11 m up) drops its vehicle onto what lies below;
+        // the runtime plans from the vehicle's own pose, so the start is the mesh under a high spawner
+        let st = world
+            .nearest_in(class, [s.pos.x, s.pos.y, s.pos.z], [10.0, 10.0, 6.0])
+            .or_else(|_| world.nearest_in(class, [s.pos.x, s.pos.y, s.pos.z - 15.0], [10.0, 10.0, 15.0]));
+        let Ok(st) = st else {
             let r = rows.entry(label.into()).or_default();
             r.1 += 1;
-            let why = format!("{label} spawner {} at {} has no {label} mesh within 10 m", s.id, fb(s.pos));
+            let why =
+                format!("{label} spawner {} at {} has no {label} mesh within 10 m (nor 30 m below)", s.id, fb(s.pos));
             failures.push(why.clone());
             detail.push(format!("\"{why}\""));
             continue;
