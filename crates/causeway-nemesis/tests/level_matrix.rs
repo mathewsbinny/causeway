@@ -2,12 +2,13 @@
 //! a `.cwnav`, its `.cwscene` beside it; level bakes are EA-derived and never committed).
 //!
 //! - **foot**: every soldier spawn (an air-drop spawn from the floor it lands on, as `level_probe` does) to every
-//!   objective, planned through the bridge as a host asks (`CW_MATRIX_REACH`, default 2 m: the M-COM's
-//!   `UseWithinRadius`). A level without objectives (Squad Deathmatch) plans each spawn to up to 12 spawns of the
-//!   other teams. Off-mesh spawns (no foot polygon within 4 m in plan and 2 m in height) and stranded spawns (no plan)
-//!   are named.
-//! - **vehicles**: every vehicle spawner of a ground class drives to every objective that has that class's mesh within
-//!   30 m in plan (the rest are not vehicle objectives: inside buildings, on roofs), and every boat spawner to the
+//!   objective, planned through the bridge with the objective reaches bfo's host sends (M-COMs 2 m, their
+//!   `UseWithinRadius`; capture points 12 m; `CW_MATRIX_REACH` overrides). A level without objectives (Squad
+//!   Deathmatch) plans each spawn to up to 12 other spawns more than 20 m away (squads share the spawn points).
+//!   Off-mesh spawns (no foot polygon within 4 m in plan and 2 m in height) and stranded spawns (no plan) are named.
+//! - **vehicles**: every vehicle spawner of a ground class drives to every objective that has the spawner's strong
+//!   component of that class's mesh within 30 m in plan (the multimodal planner's dismount: the rest of the way is on
+//!   foot; objectives with none are `no_drivable_within_reach`), and every boat spawner to the
 //!   other boat spawners and docks, with the hull planner a host drives by (`VehiclePlanner` windows: corridor, then
 //!   the heading-aware lattice): `reached`, `stuck` (a window that gets nowhere) or `no_path`.
 //! - **sim** (`CW_MATRIX_MODE` `rush` | `conquest` | `sdm`, `CW_MATRIX_SECS`, default 300; `CW_MATRIX_BOTS` per team,
@@ -87,11 +88,17 @@ fn spread(pts: &[Vec3], n: usize) -> Vec<Vec3> {
     out
 }
 
-fn foot_section(l: &RealLevel, out: &mut Vec<String>) -> (u32, u32) {
+/// An objective's islet reach as bfo's host sends it (`opfor_nemesis`: a capture area's `FLAG_ISLET_REACH_M` 12 m,
+/// an M-COM's arming radius 2 m); `CW_MATRIX_REACH` overrides.
+fn objective_reach(mode: &str) -> f32 {
+    env_f("CW_MATRIX_REACH", if mode == "conquest" { 12.0 } else { 2.0 })
+}
+
+fn foot_section(l: &RealLevel, mode: &str, out: &mut Vec<String>) -> (u32, u32) {
     let terrain = l.terrain().expect("terrain");
     let (spawns, drops) = landed_spawns(l, &terrain);
     let mut nav = l.bridge(l.bridge_options()).expect("bridge");
-    let reach = env_f("CW_MATRIX_REACH", 2.0);
+    let reach = objective_reach(mode);
     let objectives: Vec<Vec3> = l.objectives.iter().map(|o| o.pos).collect();
     if !objectives.is_empty() {
         let pts: Vec<([f32; 3], f32)> = objectives.iter().map(|o| ([o.x, o.y, o.z], reach)).collect();
@@ -110,7 +117,14 @@ fn foot_section(l: &RealLevel, out: &mut Vec<String>) -> (u32, u32) {
             off_mesh.push(format!("{{\"team\":{},\"fb\":{}}}", s.team, fb(s.pos)));
         }
         let targets: Vec<Vec3> = if objectives.is_empty() {
-            let enemy: Vec<Vec3> = spawns.iter().filter(|o| o.team != s.team).map(|o| o.pos).collect();
+            // Squad Deathmatch is squad against squad on shared spawn points: every other spawn
+            // (on the foot mesh: an unlanded air spawn is no place to go)
+            let enemy: Vec<Vec3> = spawns
+                .iter()
+                .filter(|o| flat(o.pos, s.pos) > 20.0)
+                .filter(|o| world.nearest_in(foot, [o.pos.x, o.pos.y, o.pos.z], [4.0, 4.0, 2.0]).is_ok())
+                .map(|o| o.pos)
+                .collect();
             spread(&enemy, 12)
         } else {
             objectives.clone()
@@ -198,8 +212,17 @@ fn drive(
         squeezed += u32::from(plan.squeezed);
         if plan.status == Status::None || plan.points.len() < 2 {
             return Err(format!(
-                "stuck: window {k} has no start cell at [{:.1},{:.1},{:.1}]",
-                pose.pos[0], pose.pos[1], pose.pos[2]
+                "stuck: window {k} {:?} with {} points ({} expansions, {} window polys, squeezed {}) at \
+                 [{:.1},{:.1},{:.1}] yaw {:.2}",
+                plan.status,
+                plan.points.len(),
+                plan.expansions,
+                plan.window_polys,
+                plan.squeezed,
+                pose.pos[0],
+                pose.pos[1],
+                pose.pos[2],
+                pose.yaw
             ));
         }
         if plan.reaches_goal {
@@ -231,6 +254,8 @@ fn vehicle_section(l: &RealLevel, out: &mut Vec<String>) -> Vec<String> {
     let mut detail = Vec::new();
     let mut heli = 0u32;
     let mut done = 0usize;
+    let mut strong: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
+    let mut spawner_fragments: Vec<String> = Vec::new();
     let objectives: Vec<Vec3> = l.objectives.iter().map(|o| o.pos).collect();
     let boat_targets: Vec<Vec3> = l
         .sites
@@ -267,6 +292,25 @@ fn vehicle_section(l: &RealLevel, out: &mut Vec<String>) -> Vec<String> {
         };
         let start =
             Pose { pos: [f64::from(st.pos[0]), f64::from(st.pos[1]), f64::from(st.pos[2])], yaw: f64::from(s.yaw) };
+        // the goal is the nearest point of the start's strong component (the multimodal planner's dismount: a
+        // vehicle drives as near the objective as its mesh from the spawner allows, the rest is on foot)
+        let labels = strong.entry(s.class).or_insert_with(|| world.strong_components(class));
+        let Some(&from) = labels.get(st.poly.id as usize) else { continue };
+        let comp_size = labels.iter().filter(|&&l| l == from).count();
+        let largest = {
+            let mut n: BTreeMap<u32, usize> = BTreeMap::new();
+            for &l in labels.iter().filter(|&&l| l != causeway_runtime::mesh::NONE) {
+                *n.entry(l).or_default() += 1;
+            }
+            n.values().copied().max().unwrap_or(0)
+        };
+        if comp_size * 4 < largest {
+            spawner_fragments.push(format!(
+                "{{\"class\":\"{label}\",\"spawner\":{},\"fb\":{},\"component\":{comp_size},\"largest\":{largest}}}",
+                s.id,
+                fb(s.pos)
+            ));
+        }
         let targets: Vec<Vec3> = if boat {
             boat_targets.iter().copied().filter(|t| flat(*t, s.pos) > 30.0).collect()
         } else {
@@ -277,7 +321,7 @@ fn vehicle_section(l: &RealLevel, out: &mut Vec<String>) -> Vec<String> {
                 break;
             }
             let ext = if boat { [60.0, 60.0, 10.0] } else { [30.0, 30.0, 10.0] };
-            let Ok(g) = world.nearest_in(class, [t.x, t.y, t.z], ext) else {
+            let Ok(g) = world.nearest_labelled(class, [t.x, t.y, t.z], ext, labels, from, 1.0) else {
                 rows.entry(label.into()).or_default().3 += 1;
                 continue;
             };
@@ -311,17 +355,35 @@ fn vehicle_section(l: &RealLevel, out: &mut Vec<String>) -> Vec<String> {
     let rows: Vec<String> = rows
         .iter()
         .map(|(k, (a, b, c, d))| {
-            format!("\"{k}\":{{\"reached\":{a},\"stuck\":{b},\"no_path\":{c},\"not_vehicle_objective\":{d}}}")
+            format!("\"{k}\":{{\"reached\":{a},\"stuck\":{b},\"no_path\":{c},\"no_drivable_within_reach\":{d}}}")
         })
         .collect();
     out.push(format!(
-        "\"vehicles\":{{{}{}\"air_spawners\":{heli},\"drives\":{done},\"failures\":[{}]}}",
+        "\"vehicles\":{{{}{}\"air_spawners\":{heli},\"drives\":{done},\"spawner_fragments\":[{}],\"failures\":[{}]}}",
         rows.join(","),
         if rows.is_empty() { "" } else { "," },
+        spawner_fragments.join(","),
         detail.join(",")
     ));
     failures
 }
+
+/// Offsets round a spawn point, nearest first, metres.
+const RING: [(f32, f32); 13] = [
+    (0.0, 0.0),
+    (1.0, 0.0),
+    (-1.0, 0.0),
+    (0.0, 1.0),
+    (0.0, -1.0),
+    (1.0, 1.0),
+    (-1.0, 1.0),
+    (1.0, -1.0),
+    (-1.0, -1.0),
+    (2.0, 0.0),
+    (-2.0, 0.0),
+    (0.0, 2.0),
+    (0.0, -2.0),
+];
 
 fn sim_section(l: &RealLevel, mode: &str, out: &mut Vec<String>) -> f32 {
     let per_team = env_f("CW_MATRIX_BOTS", 16.0) as usize;
@@ -330,7 +392,13 @@ fn sim_section(l: &RealLevel, mode: &str, out: &mut Vec<String>) -> f32 {
     let (spawns, _) = landed_spawns(l, &terrain);
     let mut a = l.arena().expect("arena").with_ceilings();
     let mut mgr = TacticalAgentManager::new(l.bounds, 2.0, 0.5, 0.0, SensorConfig::default(), TelemetryMask::NONE);
-    mgr.set_nav_world(Box::new(l.bridge(l.bridge_options()).expect("bridge")));
+    let mut nav = l.bridge(l.bridge_options()).expect("bridge");
+    if !l.objectives.is_empty() {
+        let reach = objective_reach(mode);
+        let pts: Vec<([f32; 3], f32)> = l.objectives.iter().map(|o| ([o.pos.x, o.pos.y, o.pos.z], reach)).collect();
+        nav.set_objectives(&pts);
+    }
+    mgr.set_nav_world(Box::new(nav));
     let objectives: Vec<LevelPoint> = l.objectives.clone();
     let rush = mode == "rush";
     let points: Vec<UsePoint> = if rush {
@@ -349,22 +417,68 @@ fn sim_section(l: &RealLevel, mode: &str, out: &mut Vec<String>) -> f32 {
         Vec::new()
     };
     mgr.set_use_points(&points);
-    let teams: Vec<u8> = {
-        let mut t: Vec<u8> = spawns.iter().map(|s| s.team).filter(|&t| t != 0).collect();
-        t.sort_unstable();
-        t.dedup();
-        t
+    // a spawn's soldier stands on the foot floor within 2 m in plan and 3 m in height of the point (DICE's spawn
+    // points sit off a floor's eroded edge, or over a dock the terrain lies under)
+    let stand = |s: &LevelPoint| {
+        RING.iter().find_map(|&(dx, dy)| {
+            let (x, y) = (s.pos.x + dx, s.pos.y + dy);
+            terrain.ground_near(x, y, s.pos.z).filter(|z| (s.pos.z - z).abs() <= 3.0).map(|z| Vec3::new(x, y, z))
+        })
     };
+    let sdm = mode == "sdm";
+    // Squad Deathmatch: four squads share the level's spawn points (DICE's SDM levels place most as team 0); squad
+    // k takes every fourth standing spawn and hunts at the others
+    let mut team_ids: Vec<u8> = spawns.iter().map(|s| s.team).filter(|&t| t != 0).collect();
+    team_ids.sort_unstable();
+    team_ids.dedup();
+    // a level whose teams' own spawns do not stand (headquarters air drops) or are all team 0 (capture points'
+    // spawns: who holds the point spawns there) splits its standing spawns in two halves along their widest axis
+    let halves = !sdm
+        && (team_ids.len() < 2 || team_ids.iter().any(|&t| !spawns.iter().any(|s| s.team == t && stand(s).is_some())));
+    let mut pool: Vec<Vec3> = if sdm || halves { spawns.iter().filter_map(stand).collect() } else { Vec::new() };
+    if halves {
+        let span = |k: usize| {
+            let v: Vec<f32> = pool.iter().map(|p| if k == 0 { p.x } else { p.y }).collect();
+            v.iter().copied().fold(f32::MIN, f32::max) - v.iter().copied().fold(f32::MAX, f32::min)
+        };
+        let k = usize::from(span(1) > span(0));
+        pool.sort_by(|a, b| if k == 0 { a.x.total_cmp(&b.x) } else { a.y.total_cmp(&b.y) });
+    }
+    let teams: Vec<u8> = if sdm {
+        vec![1, 2, 3, 4]
+    } else if halves {
+        vec![1, 2]
+    } else {
+        team_ids
+    };
+    let half = pool.len() / 2;
+    if std::env::var_os("CW_MATRIX_DEBUG").is_some() {
+        for sp in spawns.iter().take(8) {
+            let g = terrain.ground_near(sp.pos.x, sp.pos.y, sp.pos.z);
+            eprintln!("cw-debug spawn team {} at {:?} ground_near {g:?} stand {:?}", sp.team, sp.pos, stand(sp));
+        }
+        eprintln!("cw-debug teams {teams:?} pool {} halves {halves}", pool.len());
+    }
     let mut bots: Vec<(EntityId, u8, usize)> = Vec::new();
-    let enemy_of =
-        |team: u8| -> Vec<Vec3> { spawns.iter().filter(|s| s.team != team && s.team != 0).map(|s| s.pos).collect() };
+    let enemy_of = |team: u8| -> Vec<Vec3> {
+        if sdm {
+            pool.iter().enumerate().filter(|(i, _)| i % 4 != usize::from(team - 1)).map(|(_, p)| *p).collect()
+        } else if halves {
+            if team == 1 { pool[half..].to_vec() } else { pool[..half].to_vec() }
+        } else {
+            spawns.iter().filter(|s| s.team != team && s.team != 0).map(|s| s.pos).collect()
+        }
+    };
     for &team in &teams {
-        let mine: Vec<Vec3> = spawns
-            .iter()
-            .filter(|s| s.team == team)
-            .filter(|s| terrain.ground_near(s.pos.x, s.pos.y, s.pos.z).is_some_and(|z| (s.pos.z - z).abs() <= 3.0))
-            .map(|s| s.pos)
-            .collect();
+        let mine: Vec<Vec3> = if sdm {
+            let own: Vec<Vec3> =
+                pool.iter().enumerate().filter(|(i, _)| i % 4 == usize::from(team - 1)).map(|(_, p)| *p).collect();
+            if own.is_empty() { pool.clone() } else { own }
+        } else if halves {
+            if team == 1 { pool[..half].to_vec() } else { pool[half..].to_vec() }
+        } else {
+            spawns.iter().filter(|s| s.team == team).filter_map(stand).collect()
+        };
         let n = if mode == "sdm" { per_team.min(4) } else { per_team };
         for k in 0..n {
             let Some(&p) = mine.get(k % mine.len().max(1)) else { break };
@@ -480,7 +594,7 @@ fn sim_section(l: &RealLevel, mode: &str, out: &mut Vec<String>) -> f32 {
             }
         }
     }
-    let share = if samples == 0 { 1.0 } else { planned_total as f32 / samples as f32 };
+    let share = if samples == 0 { 0.0 } else { planned_total as f32 / samples as f32 };
     let mut hot: Vec<(u32, String)> = unplanned_at.into_iter().map(|(k, v)| (v, k)).collect();
     hot.sort_unstable_by(|x, y| y.cmp(x));
     let objs: Vec<String> =
@@ -510,7 +624,7 @@ fn a_levels_navigation_matrix() {
     let mut out = vec![format!("\"level\":\"{}\"", l.name)];
     let clock = std::time::Instant::now();
     if std::env::var("CW_MATRIX_FOOT").as_deref() != Ok("0") {
-        foot_section(&l, &mut out);
+        foot_section(&l, std::env::var("CW_MATRIX_MODE").as_deref().unwrap_or("rush"), &mut out);
     }
     if std::env::var("CW_MATRIX_VEH").as_deref() != Ok("0") {
         vehicle_section(&l, &mut out);

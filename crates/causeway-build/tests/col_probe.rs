@@ -140,3 +140,51 @@ fn col_probe() {
         println!("cw-col jump {:?} -> {:?}", l.a, l.b);
     }
 }
+
+/// Round CW-V1-NAV probe (off unless `CW_SCENE` names a `.cwscene`): the scene's pieces with a triangle near a point,
+/// `CW_SCENE_PT` = "x,y,z,r,dz" (causeway frame, metres; a triangle counts when its centroid is within `r` in plan
+/// and `dz` in height): kind, body, material, part / state, triangles near, and their height and plan extent.
+#[test]
+fn scene_near() {
+    let Ok(path) = std::env::var("CW_SCENE") else { return };
+    let bytes = std::fs::read(&path).expect("scene");
+    let s = causeway_format::SceneView::open(&bytes).expect("open");
+    let q: Vec<f32> = std::env::var("CW_SCENE_PT").expect("pt").split(',').map(|s| s.trim().parse().unwrap()).collect();
+    let verts: Vec<[f32; 3]> = s.verts.iter().collect();
+    for (i, p) in s.pieces.iter().enumerate() {
+        let (mut n, mut lo, mut hi) = (0u32, [f32::MAX; 3], [f32::MIN; 3]);
+        for t in p.tri_first..p.tri_first + p.tri_count {
+            let Some(t) = s.tris.get(t as usize) else { continue };
+            let v = [verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]];
+            let c = [0, 1, 2].map(|k| (v[0][k] + v[1][k] + v[2][k]) / 3.0);
+            if (c[0] - q[0]).hypot(c[1] - q[1]) > q[3] || (c[2] - q[2]).abs() > q[4] {
+                continue;
+            }
+            n += 1;
+            for w in v {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(w[k]);
+                    hi[k] = hi[k].max(w[k]);
+                }
+            }
+        }
+        if n > 0 {
+            println!(
+                "cw-scene piece {i} kind {} body {} material {} part {} state {} tris {}/{} x {:.1}..{:.1} y {:.1}..{:.1} z {:.1}..{:.1}",
+                p.kind,
+                p.body,
+                p.material,
+                p.part as i64,
+                p.state,
+                n,
+                p.tri_count,
+                lo[0],
+                hi[0],
+                lo[1],
+                hi[1],
+                lo[2],
+                hi[2]
+            );
+        }
+    }
+}
