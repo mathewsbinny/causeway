@@ -71,6 +71,7 @@ world. `TacticalAgentManager::set_nav_world` takes a `Box<dyn NavWorld>`; withou
 | `refine_leg`, `check_plan` | fill a lazy leg from the agent's position; report a `ReplanReason` when the world changed under a plan |
 | `NavLeg` | one mode, one vehicle and seat, one controller: start, end, waypoints, entry and exit transitions, timing, danger |
 | `nearest`, `raycast`, `avoid` | snap a point, test a straight move, ORCA avoidance |
+| `posture_at` | the posture the polygon under a point needs: crouch on a crouch-only polygon, prone on a prone-only one (round BOT-PERF-2) |
 | `cover`, `visible`, `exposure`, `perches`, `perch_valid`, `lanes` | the tactical layer |
 | `reserve`, `release_seat` | seat reservations |
 | `observe`, `apply_event` | vehicle poses per tick; navigation events (`NavEvent`, recorded in nemesis replays as `WorldEvent::Nav`) |

@@ -34,6 +34,10 @@ fn an_attacker_reaches_the_mcom_and_holds_the_input() {
             [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, -1.0, 0.0)]
         {
             let mut a = l.arena().expect("arena");
+            // low ceilings stop a soldier who does not crouch under them (CW_CEILINGS=0: off)
+            if std::env::var("CW_CEILINGS").as_deref() != Ok("0") {
+                a = a.with_ceilings();
+            }
             let bot = a.soldier(FactionId(1), start);
             let mut mgr =
                 TacticalAgentManager::new(l.bounds, 2.0, 0.5, 0.0, SensorConfig::default(), TelemetryMask::NONE);
@@ -64,7 +68,7 @@ fn an_attacker_reaches_the_mcom_and_holds_the_input() {
             let goal = nav.as_ref().and_then(|n| n.goal);
             eprintln!(
                 "cw-mcom {{\"start\":[{:.1},{:.1}],\"facing\":[{},{}],\"uses_started\":{},\"claims\":{},\"timeouts\":{},\
-                 \"first_use_s\":{},\"end\":[{:.2},{:.2},{:.2}],\"end_flat_m\":{flat:.2},\"plans\":{plans},\"failures\":{failures},\"last_failure\":\"{last:?}\",\"goal\":\"{goal:?}\"}}",
+                 \"first_use_s\":{},\"end\":[{:.2},{:.2},{:.2}],\"end_flat_m\":{flat:.2},\"plans\":{plans},\"failures\":{failures},\"last_failure\":\"{last:?}\",\"goal\":\"{goal:?}\",\"ceiling_stops\":{}}}",
                 start.x,
                 start.y,
                 facing.x,
@@ -75,7 +79,8 @@ fn an_attacker_reaches_the_mcom_and_holds_the_input() {
                 first_use.map_or("null".to_string(), |t| format!("{t:.1}")),
                 end.x,
                 end.y,
-                end.z
+                end.z,
+                a.ceiling_stops
             );
             if s.uses_started == 0 {
                 unused.push((start, facing, flat));

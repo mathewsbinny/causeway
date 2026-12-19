@@ -30,7 +30,7 @@ use causeway_format::FormatError;
 use causeway_runtime::multimodal::{SeatRole, VehicleKind};
 use causeway_runtime::tact::Tactical;
 use causeway_runtime::{AgentClassId, NavEvent as CwEvent, RebuildBudget, Shape, TileBuilder, World};
-use nemesis_nav::NavEvent;
+use nemesis_nav::{NavEvent, NavPosture};
 use nemesis_proto::{
     ActionFlags, EntityId, EntitySpawn, EntityStateFlags, EntityUpdate, FactionId, LocomotionDomain, SeatCommand, Tick,
     Transform, Vec3, WorldEvent, WorldStepInput, WorldStepOutput,
@@ -196,6 +196,12 @@ pub struct Arena {
     pub fall_deaths: u32,
     /// The tick of the last input.
     pub tick: u64,
+    /// Whether low ceilings stop soldiers (round BOT-PERF-2; off by default, the goldens predate it): a soldier
+    /// whose command does not crouch (go prone) does not step onto a crouch-only (prone-only) polygon, as a
+    /// standing soldier's body stops at a ceiling's edge in the game.
+    pub ceilings: bool,
+    /// Steps a low ceiling stopped ([`Self::ceilings`]).
+    pub ceiling_stops: u32,
 }
 
 impl std::fmt::Debug for Arena {
@@ -246,6 +252,8 @@ impl Arena {
             chute_deploys: 0,
             fall_deaths: 0,
             tick: 0,
+            ceilings: false,
+            ceiling_stops: 0,
         })
     }
 
@@ -254,6 +262,13 @@ impl Arena {
     #[must_use]
     pub fn with_rebuilder(mut self, builder: Box<dyn TileBuilder>) -> Self {
         self.builder = Some(builder);
+        self
+    }
+
+    /// Low ceilings stop soldiers who do not crouch under them ([`Self::ceilings`]).
+    #[must_use]
+    pub fn with_ceilings(mut self) -> Self {
+        self.ceilings = true;
         self
     }
 
@@ -672,6 +687,24 @@ impl Arena {
                 // Kept on the foot mesh: a step off it comes back to the nearest point (sliding along walls; a step
                 // is 0.3 m at most, far less than any wall's hole in the mesh, so nobody slips through).
                 p = self.snap(p).unwrap_or(b.pos);
+            }
+            if self.ceilings && p != b.pos {
+                let need = self
+                    .world
+                    .nearest_in(self.foot, cw(p), crate::POSTURE_EXT)
+                    .ok()
+                    .and_then(|n| self.world.poly_attrs(n.poly))
+                    .map_or(NavPosture::Stand, |a| crate::posture_of(a.flags));
+                let flags = c.map_or(0, |c| c.actions.0);
+                let fits = match need {
+                    NavPosture::Stand => true,
+                    NavPosture::Crouch => flags & (ActionFlags::CROUCH.0 | ActionFlags::PRONE.0) != 0,
+                    NavPosture::Prone => flags & ActionFlags::PRONE.0 != 0,
+                };
+                if !fits {
+                    p = b.pos;
+                    self.ceiling_stops += 1;
+                }
             }
             let vel = (p - b.pos).scale(1.0 / dt);
             if let Some(s) = self.bodies.get_mut(&id) {

@@ -44,6 +44,10 @@ fn planned_share_over_a_rush_stage() {
         .collect();
     let terrain = l.terrain().expect("terrain");
     let mut a = l.arena().expect("arena");
+    // low ceilings stop a soldier who does not crouch under them (CW_CEILINGS=0: off)
+    if std::env::var("CW_CEILINGS").as_deref() != Ok("0") {
+        a = a.with_ceilings();
+    }
     let mut mgr = TacticalAgentManager::new(l.bounds, 2.0, 0.5, 0.0, SensorConfig::default(), TelemetryMask::NONE);
     mgr.set_nav_world(Box::new(l.bridge(l.bridge_options()).expect("bridge")));
     mgr.set_use_points(&points);
@@ -75,6 +79,7 @@ fn planned_share_over_a_rush_stage() {
     }
     let mut rt = NemesisRuntime::new(RuntimeConfig { seed: WorldSeed(4), ..RuntimeConfig::default() });
     let ticks = (secs / a.dt) as u64;
+    let trace: Option<usize> = std::env::var("CW_RUSH_TRACE").ok().and_then(|s| s.parse().ok());
     let every = (10.0 / a.dt) as u64;
     let (mut samples, mut planned_total) = (0u32, 0u32);
     let mut prev_fail: BTreeMap<u32, u32> = BTreeMap::new();
@@ -82,6 +87,37 @@ fn planned_share_over_a_rush_stage() {
         let input = a.input(Tick(t));
         let out = rt.step(&input, &mut mgr);
         a.apply(&out);
+        // CW_RUSH_TRACE=<k>: the claimant of the k-th point every second (its plan's leg and points, bodies near it)
+        if let Some(k) = trace
+            && t % (1.0 / a.dt).round() as u64 == 0
+            && let Some(p) = points.get(k)
+            && let Some((who, _, using)) = mgr.use_board().claim_state(p.zone)
+            && let Some(b) = bots.iter().find(|b| b.index() == who.index())
+        {
+            let at = a.body(*b).pos;
+            let crowd = bots.iter().filter(|o| o.index() != b.index() && (a.body(**o).pos - at).length() < 1.5).count();
+            let n = mgr.nav_status(who);
+            let leg = n.as_ref().and_then(|n| n.current_leg.clone());
+            eprintln!(
+                "cw-rush-trace t={:.0} bot={} pos=[{:.2},{:.2},{:.2}] using={using} crowd={crowd} phase={:?} leg={:?} \
+                 end={:?} pts={:?} stats={:?}",
+                t as f32 * a.dt,
+                who.index(),
+                at.x,
+                at.y,
+                at.z,
+                n.as_ref().map(|n| n.phase),
+                n.as_ref().map(|n| n.leg_index),
+                leg.as_ref().map(|l| [l.end.x, l.end.y, l.end.z]),
+                leg.as_ref().map(|l| l.points.iter().take(6).map(|w| [w.pos.x, w.pos.y]).collect::<Vec<_>>()),
+                n.as_ref().map(|n| (
+                    n.stats.plans,
+                    n.stats.replans_stuck,
+                    n.stats.stuck_sidesteps,
+                    n.stats.stuck_blocks
+                )),
+            );
+        }
         if t % every != 0 {
             continue;
         }
@@ -117,16 +153,46 @@ fn planned_share_over_a_rush_stage() {
         samples += with_goal;
         planned_total += planned;
         let u = mgr.use_board().stats;
+        // each claimed point: where its claimant is, how far off, where it stands, its plan
+        let claims: Vec<String> = points
+            .iter()
+            .filter_map(|p| {
+                let (who, stand, using) = mgr.use_board().claim_state(p.zone)?;
+                let at = bots.iter().find(|b| b.index() == who.index()).map(|b| a.body(*b).pos)?;
+                let n = mgr.nav_status(who);
+                Some(format!(
+                    "{{\"zone\":{},\"bot\":{},\"pos\":[{:.1},{:.1},{:.1}],\"flat_m\":{:.2},\"stand\":{:?},\
+                     \"using\":{using},\"goal\":{:?},\"legs\":{},\"last\":\"{:?}\"}}",
+                    p.zone.0,
+                    who.index(),
+                    at.x,
+                    at.y,
+                    at.z,
+                    ((at.x - p.position.x).powi(2) + (at.y - p.position.y).powi(2)).sqrt(),
+                    stand.map(|v| [v.x, v.y, v.z]),
+                    n.as_ref().and_then(|n| n.goal).map(|v| [v.x, v.y, v.z]),
+                    n.as_ref().map_or(0, |n| n.legs.len()),
+                    n.as_ref().and_then(|n| n.stats.last_failure),
+                ))
+            })
+            .collect();
         eprintln!(
             "cw-rush-sample {{\"t\":{:.0},\"with_goal\":{with_goal},\"planned\":{planned},\"new_failures\":{kinds:?},\
-             \"claims\":{},\"uses\":{},\"timeouts\":{},\"unplanned\":[{}]}}",
+             \"claims\":{},\"uses\":{},\"timeouts\":{},\"claimed\":[{}],\"unplanned\":[{}]}}",
             t as f32 * a.dt,
             u.claims,
             u.uses_started,
             u.timeouts,
+            claims.join(","),
             unplanned.join(",")
         );
     }
     let share = if samples == 0 { 1.0 } else { planned_total as f32 / samples as f32 };
-    eprintln!("cw-rush {{\"bots\":{},\"samples\":{samples},\"planned_share\":{share:.3}}}", bots.len());
+    let u = mgr.use_board().stats;
+    eprintln!(
+        "cw-rush {{\"bots\":{},\"samples\":{samples},\"planned_share\":{share:.3},\"uses\":{},\"ceiling_stops\":{}}}",
+        bots.len(),
+        u.uses_started,
+        a.ceiling_stops
+    );
 }

@@ -55,8 +55,8 @@ use causeway_runtime::{
 };
 use nemesis_nav::{
     CostOverlay, LegMode, LegTransition, LegWaypoint, NavCaps, NavChange, NavCover, NavCoverQuery, NavEvent, NavLane,
-    NavLeg, NavPath, NavPerch, NavPlan, NavPlanRequest, NavStart, NavVehicleState, NavWorld, PerchQuery, PerchRole,
-    PlanError, PlanId, ReplanReason, SeatRole, WaypointAction,
+    NavLeg, NavPath, NavPerch, NavPlan, NavPlanRequest, NavPosture, NavStart, NavVehicleState, NavWorld, PerchQuery,
+    PerchRole, PlanError, PlanId, ReplanReason, SeatRole, WaypointAction,
 };
 use nemesis_proto::{EntityId, LocomotionDomain, Tick, Vec3 as NVec3};
 
@@ -1402,6 +1402,25 @@ impl CausewayNav {
     }
 }
 
+/// How far [`NavWorld::posture_at`] looks for the surface round its point (half extents, metres): a step's width
+/// across, a storey's height up and down.
+pub const POSTURE_EXT: [f32; 3] = [0.3, 0.3, 1.0];
+
+/// The posture a polygon's flags leave room for (round BOT-PERF-2): crouch on a crouch-only polygon, prone on a
+/// prone-only one, else stand.
+pub fn posture_of(flags: u16) -> NavPosture {
+    use causeway_format::nav::{POLY_CROUCH, POLY_PRONE, POLY_STAND};
+    if flags & POLY_STAND != 0 {
+        NavPosture::Stand
+    } else if flags & POLY_CROUCH != 0 {
+        NavPosture::Crouch
+    } else if flags & POLY_PRONE != 0 {
+        NavPosture::Prone
+    } else {
+        NavPosture::Stand
+    }
+}
+
 impl NavWorld for CausewayNav {
     fn is_traversable(&self, point: NVec3, domain: LocomotionDomain) -> bool {
         self.world.nearest(self.class_for(domain), v3(point), 1.0).is_ok()
@@ -1437,6 +1456,15 @@ impl NavWorld for CausewayNav {
 
     fn nearest(&self, point: NVec3, domain: LocomotionDomain, max_dist: f32) -> Option<NVec3> {
         self.world.nearest(self.class_for(domain), v3(point), max_dist).ok().map(|n| n3(n.pos))
+    }
+
+    fn posture_at(&self, point: NVec3, domain: LocomotionDomain) -> NavPosture {
+        let class = self.class_for(domain);
+        self.world
+            .nearest_in(class, v3(point), POSTURE_EXT)
+            .ok()
+            .and_then(|n| self.world.poly_attrs(n.poly))
+            .map_or(NavPosture::Stand, |a| posture_of(a.flags))
     }
 
     fn raycast(&self, from: NVec3, to: NVec3, domain: LocomotionDomain) -> Option<NVec3> {
