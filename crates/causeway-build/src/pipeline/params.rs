@@ -164,19 +164,14 @@ impl ClassParams {
             erode_thr: if c.radius_mm == 0 {
                 0
             } else if foot {
-                // Along a grid axis this keeps centres at least r from the blocked cell only when frac(r / cell) is
-                // 0 or over 1/2 (review BP3 NIT1): at cell 300 / r 400 a 1.22 m axis door would open with centres
-                // 0.25 m off. Every shipped foot class is 400 / 200. Convex corners keep centres 0.34-0.39 m off at
-                // 400 / 200 (the voxelised jamb's whole cell counts as wall); measuring to the true wall needs the
-                // obstacle's extent inside each cell (follow-up CW-SUBCELL-1).
-                debug_assert!(
-                    c.radius_mm.is_multiple_of(cell) || 2 * (c.radius_mm % cell) > cell,
-                    "foot class {}: radius {} mm over cell {} mm has a fraction in (0, 1/2]",
-                    c.id,
-                    c.radius_mm,
-                    cell
-                );
-                ((2 * c.radius_mm).div_ceil(cell).max(2) - 1) as u16
+                // 2 ceil(r / cell) - 1: the same as 9119531's ceil(2 r / cell) - 1 when frac(r / cell) is 0 or over 1/2
+                // (every shipped foot class is 400 / 200); for a fraction in (0, 1/2] that rule kept centres under r
+                // from the wall along a grid axis (review BP3 NIT1: at cell 300 / r 400 a 1.22 m axis door opened
+                // with centres 0.25 m off), so such a class from any .cwnav gets one more cell instead (review BP4
+                // N4: no panic on data). Convex corners keep centres 0.34-0.39 m off at 400 / 200 (the voxelised
+                // jamb's whole cell counts as wall); measuring to the true wall needs the obstacle's extent inside
+                // each cell (follow-up CW-SUBCELL-1).
+                ((2 * c.radius_mm.div_ceil(cell)).max(2) - 1) as u16
             } else {
                 // vehicles keep Recast's whole-cell margin: their coarse cells' extra half cell is steering room
                 (2 * c.radius_mm.div_ceil(cell)) as u16

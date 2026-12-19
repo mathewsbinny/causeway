@@ -632,10 +632,26 @@ impl<'a> World<'a> {
     /// ignored: the plan extent is a radius).
     pub fn nearest_in(&self, class: AgentClassId, p: Vec3, ext: Vec3) -> Result<NavPoint, QueryError> {
         let ci = self.class_index(class)?;
-        let mut c = Vec::new();
-        query::candidates(self, ci, to64(p), [ext[0] as f64, ext[0] as f64, ext[2] as f64], &mut c);
-        c.first()
-            .map(|c| NavPoint { pos: to32(c.point), poly: PolyRef { class: ci as u16, id: c.gid } })
+        // a scratch list kept per thread (review BP4 N3: the bots ask this several times per bot per tick)
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<query::Candidate>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let first = |c: &Vec<query::Candidate>| {
+            c.first().map(|c| NavPoint { pos: to32(c.point), poly: PolyRef { class: ci as u16, id: c.gid } })
+        };
+        let ext = [ext[0] as f64, ext[0] as f64, ext[2] as f64];
+        SCRATCH
+            .with(|s| match s.try_borrow_mut() {
+                Ok(mut c) => {
+                    query::candidates(self, ci, to64(p), ext, &mut c);
+                    first(&c)
+                }
+                Err(_) => {
+                    let mut c = Vec::new();
+                    query::candidates(self, ci, to64(p), ext, &mut c);
+                    first(&c)
+                }
+            })
             .ok_or(QueryError::OffMesh)
     }
 

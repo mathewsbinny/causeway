@@ -4,7 +4,8 @@
 //! team (16), `CW_RUSH_SECS` the run (480). Attackers (team 1) are sent to the M-COMs and arm them; defenders (team
 //! 2) to the M-COMs too. The kinematic host has no damage: nobody dies, so what is measured is planning alone. One
 //! `cw-rush-sample {...}` line every 10 s (bots with a goal, with a plan, failures by kind, the goals without a
-//! plan) and a `cw-rush {...}` summary.
+//! plan) and a `cw-rush {...}` summary; the run fails when under 95% of the bots with a goal hold a plan. The level is
+//! EA data and never committed, so without `CW_RUSH_NAV` this skips (CI covers the pieces in `low_ceiling.rs`).
 
 use std::collections::BTreeMap;
 
@@ -195,4 +196,7 @@ fn planned_share_over_a_rush_stage() {
         u.uses_started,
         a.ceiling_stops
     );
+    // the kinematic host has no deaths or destruction: every bot with a goal holds a plan (BOT-PERF-2 measured
+    // 1.000 on MP_012GR); review BP4 N6: the probe asserts it
+    assert!(share >= 0.95, "planned share {share:.3} on {}", l.name);
 }
