@@ -529,6 +529,42 @@ impl<'a> World<'a> {
         self.meshes.get(p.class as usize).is_some_and(|m| m.is_live(p.id))
     }
 
+    /// The strongly connected components of a class under the current link states (round CW-V1-NAV): by polygon id,
+    /// the component's lowest polygon id, or [`mesh::NONE`] for a retired id. Polygons of one component reach each
+    /// other both ways; an island ([`World::island`]) also joins polygons only one-way links lead to or from.
+    /// Computed on each call (O(polygons + connections)): callers keep it per [`World::generation`].
+    pub fn strong_components(&self, class: AgentClassId) -> Vec<u32> {
+        let Ok(ci) = self.class_index(class) else { return Vec::new() };
+        let active = |le: &LinkEnds| self.link_usable(le);
+        mesh::strong_components(&self.meshes[ci], &active)
+    }
+
+    /// [`World::nearest_on_island`] over the polygons whose label in `labels` (e.g. [`World::strong_components`]) is
+    /// `label`.
+    pub fn nearest_labelled(
+        &self,
+        class: AgentClassId,
+        p: Vec3,
+        ext: Vec3,
+        labels: &[u32],
+        label: u32,
+        z_weight: f64,
+    ) -> Result<NavPoint, QueryError> {
+        let ci = self.class_index(class)?;
+        let mut c = Vec::new();
+        let q = to64(p);
+        query::candidates(self, ci, q, [ext[0] as f64, ext[0] as f64, ext[2] as f64], &mut c);
+        let score = |c: &query::Candidate| {
+            let dz = (c.point[2] - q[2]) * z_weight;
+            (c.point[0] - q[0]).powi(2) + (c.point[1] - q[1]).powi(2) + dz * dz
+        };
+        c.iter()
+            .filter(|c| labels.get(c.gid as usize) == Some(&label))
+            .min_by(|a, b| score(a).total_cmp(&score(b)).then(a.gid.cmp(&b.gid)))
+            .map(|c| NavPoint { pos: to32(c.point), poly: PolyRef { class: ci as u16, id: c.gid } })
+            .ok_or(QueryError::OffMesh)
+    }
+
     /// The island (connected component under the current link states) of a polygon.
     pub fn island(&self, p: PolyRef) -> Option<u32> {
         let m = self.meshes.get(p.class as usize)?;

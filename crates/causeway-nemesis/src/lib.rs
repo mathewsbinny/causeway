@@ -84,6 +84,9 @@ const OBJECTIVE_NEAR: f32 = 3.0;
 /// floor before the one below).
 const ISLET_Z_WEIGHT: f64 = 3.0;
 
+/// A polygon id with no strong component (retired): [`causeway_runtime::mesh::NONE`].
+const NO_LABEL: u32 = causeway_runtime::mesh::NONE;
+
 fn v3(p: NVec3) -> [f32; 3] {
     [p.x, p.y, p.z]
 }
@@ -326,8 +329,9 @@ pub struct CausewayNav {
     /// The start and goal `plan_inner` last planned between (after the off-surface snap), and whether its goal was
     /// an islet redirect.
     last_ask: Option<(Start, [f64; 3], bool)>,
-    /// The foot class's largest island, by world epoch (review BP1 N2).
-    largest: std::cell::Cell<(u64, Option<u32>)>,
+    /// Round CW-V1-NAV: the foot class's strong components by world epoch: (epoch, label by polygon id, size by
+    /// label, the largest label), computed when an islet check first needs them.
+    strong: std::cell::RefCell<(u64, Vec<u32>, Vec<u32>, Option<u32>)>,
 }
 
 /// What a fresh failure is put down to (round BOT-PERF-1), in [`BridgeCounters::miss_causes`] order:
@@ -566,7 +570,7 @@ impl CausewayNav {
             plans_deferred: 0,
             islets: (u64::MAX, BTreeMap::new()),
             last_ask: None,
-            largest: std::cell::Cell::new((u64::MAX, None)),
+            strong: std::cell::RefCell::new((u64::MAX, Vec::new(), Vec::new(), None)),
         })
     }
 
@@ -973,6 +977,9 @@ impl CausewayNav {
     /// BP1 S3): for a foot start (one off the mesh, in the water or at an off-mesh spawn, counts as on the level's
     /// largest island), when the goal's walkable point is on another, smaller island than the start's, the point
     /// of the start's island (or else of the level's largest) within [`ISLET_REACH`] of the goal nearest to it,
+    /// Round CW-V1-NAV: "island" here is the strong component ([`World::strong_components`]): a crate top or a
+    /// raised slab one can drop off but not get onto is an islet too, though one-way links tie it to the island
+    /// round it (MP_005's Conquest flags: 6% of the bots' goals there had no path),
     /// height counting [`ISLET_Z_WEIGHT`] times; an objective's goal moves only within its reach (see
     /// [`CausewayNav::set_objectives`]). `None` keeps the goal. Asked only after a plan to the goal itself found no
     /// path (the islet may still be reached by swimming, a boat or a helicopter); with the start island and the
@@ -983,9 +990,13 @@ impl CausewayNav {
         let f32s = |p: [f64; 3]| [p[0] as f32, p[1] as f32, p[2] as f32];
         let snap = |p: [f64; 3], ext: [f32; 3]| self.world.nearest_in(foot, f32s(p), ext).ok();
         let g = snap(goal, [4.0, 4.0, 2.0]).or_else(|| snap(goal, GOAL_REACH))?;
-        let to = self.world.island(g.poly)?;
+        self.refresh_strong();
+        let strong = self.strong.borrow();
+        let (_, labels, sizes, largest) = &*strong;
+        let label = |p: causeway_runtime::PolyRef| labels.get(p.id as usize).copied().filter(|&l| l != NO_LABEL);
+        let to = label(g.poly)?;
         // a start off the foot mesh (in the water, at an off-mesh spawn) has no island: the largest stands in
-        let from = snap(at, [4.0, 4.0, 2.0]).and_then(|n| self.world.island(n.poly));
+        let from = snap(at, [4.0, 4.0, 2.0]).and_then(|n| label(n.poly));
         if from == Some(to) {
             return None;
         }
@@ -1002,15 +1013,15 @@ impl CausewayNav {
             Some(r) => [r.min(ISLET_REACH[0]), r.min(ISLET_REACH[0]), r.min(ISLET_REACH[2])],
             None => ISLET_REACH,
         };
-        let size = |i: u32| self.world.island_size(foot, i);
-        [from, self.largest_island()]
+        let size = |i: u32| sizes.get(i as usize).copied().unwrap_or(0);
+        [from, *largest]
             .into_iter()
             .flatten()
             .filter(|&i| i != to && size(i) > size(to))
             .find_map(|i| {
                 // the polygon search box is loose: the point itself must lie within reach (an objective's in 3-D,
                 // as the game tests a soldier's position, which the mesh's edge already bounds by its radius)
-                self.world.nearest_on_island(foot, g32, ext, i, ISLET_Z_WEIGHT).ok().filter(|n| {
+                self.world.nearest_labelled(foot, g32, ext, labels, i, ISLET_Z_WEIGHT).ok().filter(|n| {
                     let (dx, dy, dz) = (n.pos[0] - g32[0], n.pos[1] - g32[1], (n.pos[2] - g32[2]).abs());
                     let plan = (dx * dx + dy * dy).sqrt();
                     plan <= ext[0] && dz <= ext[2] && used.is_none_or(|r| (plan * plan + dz * dz).sqrt() <= r)
@@ -1021,16 +1032,22 @@ impl CausewayNav {
             })
     }
 
-    /// The foot class's largest island (cached per world epoch).
-    fn largest_island(&self) -> Option<u32> {
+    /// Round CW-V1-NAV: the foot class's strong components for the current world epoch ([`Self::strong`]).
+    fn refresh_strong(&self) {
         let epoch = self.world.epoch();
-        let (e, l) = self.largest.get();
-        if e == epoch {
-            return l;
+        if self.strong.borrow().0 == epoch {
+            return;
         }
-        let l = self.world.largest_island(self.opts.foot);
-        self.largest.set((epoch, l));
-        l
+        let labels = self.world.strong_components(self.opts.foot);
+        let mut sizes = vec![0u32; labels.len()];
+        for &l in labels.iter().filter(|&&l| l != NO_LABEL) {
+            if let Some(n) = sizes.get_mut(l as usize) {
+                *n += 1;
+            }
+        }
+        let largest =
+            (0..sizes.len()).filter(|&i| sizes[i] > 0).max_by(|&a, &b| sizes[a].cmp(&sizes[b]).then(b.cmp(&a)));
+        *self.strong.borrow_mut() = (epoch, labels, sizes, largest.map(|i| i as u32));
     }
 
     /// The redirect recorded for this start and goal on the current world (see [`Self::islets`]).
@@ -1047,16 +1064,20 @@ impl CausewayNav {
         let foot = self.opts.foot;
         let snap =
             |p: [f64; 3]| self.world.nearest_in(foot, [p[0] as f32, p[1] as f32, p[2] as f32], [4.0, 4.0, 2.0]).ok();
-        let from = snap(at).and_then(|n| self.world.island(n.poly));
+        self.refresh_strong();
+        let strong = self.strong.borrow();
+        let labels = &strong.1;
+        let label = |p: causeway_runtime::PolyRef| labels.get(p.id as usize).copied().filter(|&l| l != NO_LABEL);
+        let from = snap(at).and_then(|n| label(n.poly));
         let g = snap(goal).or_else(|| {
             self.world.nearest_in(foot, [goal[0] as f32, goal[1] as f32, goal[2] as f32], GOAL_REACH).ok()
         })?;
         let key = (from.unwrap_or(u32::MAX), g.poly.id);
         let to = *self.islets.1.get(&key)?;
-        // still cut off from the start (the goal not on its island) and the replacement still on another island
-        // than the goal's (the start's, or the largest that stood in for it)
-        let lands = snap(to).and_then(|n| self.world.island(n.poly));
-        let goal_island = self.world.island(g.poly);
+        // still cut off from the start (the goal not in its strong component) and the replacement still in another
+        // component than the goal's (the start's, or the largest that stood in for it)
+        let lands = snap(to).and_then(|n| label(n.poly));
+        let goal_island = label(g.poly);
         let still = from.is_none_or(|f| goal_island != Some(f)) && lands.is_some() && lands != goal_island;
         if !still {
             self.islets.1.remove(&key);

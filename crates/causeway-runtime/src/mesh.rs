@@ -629,6 +629,109 @@ pub fn islands(m: &ClassMesh<'_>, active: &dyn Fn(&LinkEnds) -> bool) -> Vec<u32
     out
 }
 
+/// Strongly connected components over the live polygons (round CW-V1-NAV): polygons that reach each other both
+/// ways through connections (links only when `active` says so), each labelled with its lowest polygon id ([`NONE`]
+/// for retired ids). An island ([`islands`]) joins polygons through one-way links (a drop off a ledge, a crate top
+/// one can jump down from but not up onto) as if they ran both ways; a strong component does not, so a goal on a
+/// polygon one cannot get onto is told from one in reach. Iterative Tarjan, deterministic (polygons and their
+/// connections in id order).
+pub fn strong_components(m: &ClassMesh<'_>, active: &dyn Fn(&LinkEnds) -> bool) -> Vec<u32> {
+    let n = m.poly_total as usize;
+    let mut out = vec![NONE; n];
+    // the directed successors of every live polygon, flattened
+    let mut first = vec![0u32; n + 1];
+    let mut succ: Vec<u32> = Vec::new();
+    let mut live = vec![false; n];
+    for s in m.slots.iter().filter(|s| s.live) {
+        for i in 0..s.poly_count {
+            live[(s.poly_base + i) as usize] = true;
+        }
+    }
+    // slots are in poly_base order: polygon ids come in increasing order, retired ranges between them
+    let mut g_next = 0usize;
+    for s in m.slots.iter().filter(|s| s.live) {
+        for i in 0..s.poly_count {
+            let g = (s.poly_base + i) as usize;
+            while g_next <= g {
+                first[g_next] = succ.len() as u32;
+                g_next += 1;
+            }
+            let (c0, c1) = (s.conn_first[i as usize] as usize, s.conn_first[i as usize + 1] as usize);
+            for c in &s.conns[c0..c1] {
+                if c.dir & FWD == 0 || (c.to as usize) >= n || !live[c.to as usize] {
+                    continue;
+                }
+                if c.is_link() && !m.link_of(c).is_some_and(active) {
+                    continue;
+                }
+                succ.push(c.to);
+            }
+        }
+    }
+    while g_next <= n {
+        first[g_next] = succ.len() as u32;
+        g_next += 1;
+    }
+    const UNSEEN: u32 = u32::MAX;
+    let mut index = vec![UNSEEN; n];
+    let mut low = vec![0u32; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<u32> = Vec::new();
+    let mut next = 0u32;
+    // (polygon, next successor position)
+    let mut call: Vec<(u32, u32)> = Vec::new();
+    for root in 0..n as u32 {
+        if !live[root as usize] || index[root as usize] != UNSEEN {
+            continue;
+        }
+        call.push((root, first[root as usize]));
+        index[root as usize] = next;
+        low[root as usize] = next;
+        next += 1;
+        stack.push(root);
+        on_stack[root as usize] = true;
+        while let Some(top) = call.last_mut() {
+            let v = top.0;
+            let vi = v as usize;
+            if top.1 < first[vi + 1] {
+                let w = succ[top.1 as usize];
+                top.1 += 1;
+                let wi = w as usize;
+                if index[wi] == UNSEEN {
+                    index[wi] = next;
+                    low[wi] = next;
+                    next += 1;
+                    stack.push(w);
+                    on_stack[wi] = true;
+                    call.push((w, first[wi]));
+                } else if on_stack[wi] {
+                    low[vi] = low[vi].min(index[wi]);
+                }
+                continue;
+            }
+            call.pop();
+            if let Some(&(u, _)) = call.last() {
+                low[u as usize] = low[u as usize].min(low[vi]);
+            }
+            if low[vi] == index[vi] {
+                let mut members = Vec::new();
+                while let Some(w) = stack.pop() {
+                    on_stack[w as usize] = false;
+                    members.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                let label = members.iter().copied().min().unwrap_or(v);
+                for w in members {
+                    out[w as usize] = label;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Whether a link is usable in the given world state (breach links need their part breached; doors need to be
 /// open).
 pub fn link_active(rec: &OffMeshLink, breached: &dyn Fn(u32) -> bool, closed_door: &dyn Fn(u32) -> bool) -> bool {
